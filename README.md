@@ -1,0 +1,37 @@
+# ImmortalWrt for TP-Link TL-7DR7299 v1
+
+This build targets the MediaTek Filogic A73 profile and Linux 6.6. It includes MTK Wi-Fi 7, nftables fullcone, ksmbd, MaoFan, Bootstrap, Nikki, OxiDNS and Tailscale.
+
+## Build on GitHub
+
+Open **Actions → Build TL-7DR7299 v1 → Run workflow** on the main branch. The job runs only on manual dispatch. Download the artifact within 14 days and run `sha256sum -c SHA256SUMS` inside the extracted directory. The bundle contains a sysupgrade ITB, the package manifest and build configuration. It never flashes a router or publishes a release.
+
+## Build locally
+
+Use a clean Linux checkout with the packages listed in [the workflow](.github/workflows/firmware.yml) and Go 1.26.2 on PATH. Run these commands from the repository root.
+
+```bash
+./scripts/prepare.sh
+./scripts/gen-config.sh
+JOBS=4 ./scripts/build.sh
+```
+
+Run preparation once. It installs pinned feeds, replaces the Go package definitions and verifies the OxiDNS release archive. Regenerating the configuration replaces `immortalwrt/.config`. Output goes to `immortalwrt/bin/targets/mediatek/filogic_a73/`.
+
+## First boot
+
+Use Ethernet. Wireless starts disabled on a clean install. Set the administrator password and configure Wi-Fi encryption before enabling the radios. Supply your own SSH public key and service configuration. This image contains no personal USB UUID or subscription.
+
+To use the external databases, configure an enabled ext4 mount named `geodata` in `/etc/config/fstab`. Set its UUID to your partition UUID, target to `/mnt/data` and options to `rw,noatime,nosuid,nodev,noexec`. Keep the writable overlay on internal storage. Prepare all three files before enabling the services.
+
+- `/mnt/data/router-data/nikki/geoip.metadb`
+- `/mnt/data/router-data/nikki/GeoSite.dat`
+- `/mnt/data/router-data/oxidns/geosite.dat`
+
+Nikki and OxiDNS require this mount. The DNS fallback applies to dnsmasq configurations with the sole upstream `127.0.0.1#5335`. Test your own configuration before relying on it. Use sysupgrade only on compatible layouts after verifying the image and preserving a recovery path.
+
+## History and credits
+
+The merge retains [Ecattea's port](https://github.com/Ecattea/openwrt-7dr7299/commit/7bc973d4a58943e49360321a5da25c08ff6116f7), including WoChen5770 and jiebao, and [padavanonly's ImmortalWrt tree](https://github.com/padavanonly/immortalwrt-mt798x-mtwifi/commit/60d2c1ed1fad0dcdabfecb6137a721b109aaa89c). The device patches are already applied under `immortalwrt/`. The older build workflows and documents are archived for reference.
+
+Additional upstream projects include [Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki/tree/2f47af550bc2562f103b4966f494e456b0e0b931), [LuCI for OxiDNS](https://github.com/svenshi/luci-app-oxidns/tree/42f83ad080a30edc613047079747289dee28d726), [OxiDNS](https://github.com/svenshi/oxidns/releases/tag/v1.7.1), [Tailscale Community](https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community/tree/f808529b991d3c33c5239d5b468104f22a81d569) and [MaoFan](https://github.com/huladabang/luci-theme-maofan).
