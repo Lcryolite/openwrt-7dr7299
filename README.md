@@ -6,6 +6,14 @@ This build targets the MediaTek Filogic A73 profile and Linux 6.6. It includes M
 
 Open **Actions → Build TL-7DR7299 v1 → Run workflow** on the main branch. The job runs only on manual dispatch. Download the artifact within 14 days and run `sha256sum -c SHA256SUMS` inside the extracted directory. The bundle contains a sysupgrade ITB, the package manifest and build configuration. It never flashes a router or publishes a release.
 
+## Clean backup image
+
+Run [Build TL-7DR7299 v1 (Clean)](.github/workflows/clean.yml) manually for a separate Bootstrap image with LuCI, firewall4, SSH, MTK Wi-Fi 7 and HNAT/WED drivers. The TurboACC UI depends on FullCone and BBR and is excluded. The clean job uses pinned feeds directly and skips the custom Go overlay and OxiDNS download. It checks both the resolved configuration and the package manifest against [the clean profile](configs/tl-7dr7299-v1.clean.config).
+
+Use a fresh checkout without a root filesystem overlay. For local builds, run `(cd immortalwrt && ./scripts/feeds update -a && ./scripts/feeds install -a)`, then `./scripts/clean.sh configure` and `JOBS=4 ./scripts/build.sh`. Do not run the customized preparation script for this profile.
+
+The clean image omits MaoFan, proxy services, Tailscale, file sharing and USB storage integration. Old DNS forwarding rules may break name resolution if you restore settings that depend on OxiDNS. The external database instructions below apply only to the customized build.
+
 ## Build locally
 
 Use a clean Linux checkout with the packages listed in [the workflow](.github/workflows/firmware.yml) and Go 1.26.2 on PATH. Run these commands from the repository root.
