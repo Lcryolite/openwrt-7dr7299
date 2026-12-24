@@ -4,7 +4,7 @@ This build targets the MediaTek Filogic A73 profile and Linux 6.6. It includes M
 
 ## Build on GitHub
 
-Open **Actions → Build TL-7DR7299 v1 → Run workflow** on the main branch. The job runs only on manual dispatch. Download the artifact within 14 days and run `sha256sum -c SHA256SUMS` inside the extracted directory. The bundle contains a sysupgrade ITB, the package manifest and build configuration. It never flashes a router or publishes a release.
+Open **Actions → Build TL-7DR7299 v1 → Run workflow** on the `24.10` branch. The job runs only on manual dispatch. Download the artifact within 14 days and run `sha256sum -c SHA256SUMS` inside the extracted directory. The bundle contains a sysupgrade ITB, the package manifest and build configuration. It never flashes a router or publishes a release.
 
 ## Clean backup image
 
@@ -39,6 +39,10 @@ To use the external databases, configure an enabled ext4 mount named `geodata` i
 Nikki and OxiDNS require this mount. The DNS fallback applies to dnsmasq configurations with the sole upstream `127.0.0.1#5335`. Test your own configuration before relying on it. Use sysupgrade only on compatible layouts after verifying the image and preserving a recovery path.
 
 ## History and credits
+
+[Lcryolite](https://github.com/Lcryolite) maintains the `24.10` device builds. Local contributions include integrating the vendor driver fixes, selecting the RF front ends, adding nftables FullCone and MaoFan, coordinating USB databases with DNS fallback, protecting storage during upgrades, and creating the two independently verified build profiles.
+
+The 6.6 Ethernet backports preserve Felix Fietkau's [LLC VLAN fix](https://github.com/immortalwrt/immortalwrt/commit/9de2da13bf5ee895e8acf5a83f910bbdef46f0d1) and his [backport of Sandeep Haemoon's RX DMA fix](https://github.com/immortalwrt/immortalwrt/commit/8bd78f483e8425358fa51354652a74933a2c9d62). Lcryolite adapted them to the vendor tree alongside Tianling Shen's kernel compression change, Hauke Mehrtens's Dropbear updates and John Audia's dnsmasq backport. Each commit records its upstream source.
 
 The merge retains [Ecattea's port](https://github.com/Ecattea/openwrt-7dr7299/commit/7bc973d4a58943e49360321a5da25c08ff6116f7), including WoChen5770 and jiebao, and [padavanonly's ImmortalWrt tree](https://github.com/padavanonly/immortalwrt-mt798x-mtwifi/commit/60d2c1ed1fad0dcdabfecb6137a721b109aaa89c). The device patches are already applied under `immortalwrt/`. The older build workflows and documents are archived for reference.
 
