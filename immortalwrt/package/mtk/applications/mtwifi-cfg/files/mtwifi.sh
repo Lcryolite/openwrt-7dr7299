@@ -42,6 +42,7 @@ detect_mtwifi() {
 				uci -q batch <<-EOF
 					set wireless.${dev}=wifi-device
 					set wireless.${dev}.type=mtwifi
+					set wireless.${dev}.disabled=1
 					set wireless.${dev}.phy=${ifname}
 					set wireless.${dev}.band=${band}
 					set wireless.${dev}.dbdc_main=${dbdc_main}

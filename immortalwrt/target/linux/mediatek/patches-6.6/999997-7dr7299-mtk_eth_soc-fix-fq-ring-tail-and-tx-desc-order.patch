@@ -1,0 +1,74 @@
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+index 2bf37b8..5495593 100644
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1593,7 +1593,7 @@ static int mtk_init_fq_dma(struct mtk_eth *eth)
+ 
+ 			txd = eth->fq_ring.scratch_ring + (j * MTK_FQ_DMA_LENGTH + i) * soc->tx.desc_size;
+ 			txd->txd1 = dma_addr + i * MTK_QDMA_PAGE_SIZE;
+-			if (j * MTK_FQ_DMA_LENGTH + i < cnt)
++			if (j * MTK_FQ_DMA_LENGTH + i < cnt - 1)
+ 				txd->txd2 = eth->fq_ring.phy_scratch_ring +
+ 					    (j * MTK_FQ_DMA_LENGTH + i + 1) * soc->tx.desc_size;
+ 
+@@ -1756,20 +1756,18 @@ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_tx_dma_v2 *desc = txd;
+ 	struct mtk_eth *eth = mac->hw;
+-	u32 data;
++	u32 data, txd3;
+ 
+ 	WRITE_ONCE(desc->txd1, info->addr);
+ 
+-	data = TX_DMA_PLEN0(info->size);
++	txd3 = TX_DMA_PLEN0(info->size);
+ 	if (info->last)
+-		data |= TX_DMA_LS0;
++		txd3 |= TX_DMA_LS0;
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA))
+-		data |= TX_DMA_PREP_ADDR64(info->addr);
+-
+-	WRITE_ONCE(desc->txd3, data);
++		txd3 |= TX_DMA_PREP_ADDR64(info->addr);
+ 
+-	 /* set forward port */
++	/* set forward port */
+ 	switch (mac->id) {
+ 	case MTK_GMAC1_ID:
+ 		data = PSE_GDM1_PORT << TX_DMA_FPORT_SHIFT_V2;
+@@ -1783,7 +1781,7 @@ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 	}
+ 
+ 	data |= TX_DMA_SWC_V2 | QID_BITS_V2(info->qid);
+-	if(info->ext_ppe) {
++	if (info->ext_ppe) {
+ 		data &= ~(0xf << TX_DMA_FPORT_SHIFT_V2);
+ 		data |= 0x3 << TX_DMA_FPORT_SHIFT_V2;
+ 	}
+@@ -1796,11 +1794,10 @@ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 		/* tx checksum offload */
+ 		if (info->csum)
+ 			data |= TX_DMA_CHKSUM_V2;
+-		if (mtk_is_netsys_v3_or_greater(eth) && netdev_uses_dsa(dev))
+-			{
+-			if (info->ext_ppe!= 1)
++		if (mtk_is_netsys_v3_or_greater(eth) && netdev_uses_dsa(dev)) {
++			if (info->ext_ppe != 1)
+ 				data |= TX_DMA_SPTAG_V3;
+-			}
++		}
+ 	}
+ 	WRITE_ONCE(desc->txd5, data);
+ 
+@@ -1811,6 +1808,10 @@ static void mtk_tx_set_dma_desc_v2(struct net_device *dev, void *txd,
+ 
+ 	WRITE_ONCE(desc->txd7, 0);
+ 	WRITE_ONCE(desc->txd8, 0);
++
++	/* Ensure all descriptor fields are visible before handing to QDMA */
++	dma_wmb();
++	WRITE_ONCE(desc->txd3, txd3);
+ }
+ 
+ static void mtk_tx_set_dma_desc(struct net_device *dev, void *txd,

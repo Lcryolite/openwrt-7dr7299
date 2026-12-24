@@ -75,7 +75,8 @@ local methods = {
 				hasMEDIATEKHNAT   = module_file_exists(kernel, { "mtkhnat", "mediatek_hnat" }) or
 					module_loaded({ "mtkhnat", "mediatek_hnat" }) or
 					fs.stat("/sys/kernel/debug/hnat", "type") == "dir",
-				hasXTFULLCONENAT  = module_file_exists(kernel, { "xt_FULLCONENAT" }) or module_loaded({ "xt_FULLCONENAT" }),
+				hasNFTFullcone  = module_file_exists(kernel, { "nft_fullcone" }) or module_loaded({ "nft_fullcone" }),
+				fullconeEnabled   = sys.exec("uci -q get 'firewall.@defaults[0].fullcone'"):trim() == "1",
 				hasTCPCCA         = readfile("/proc/sys/net/ipv4/tcp_available_congestion_control")
 			}
 			print(json.stringify(features))
@@ -110,12 +111,8 @@ local methods = {
 	getFullConeStat = {
 		call = function()
 			local fctype
-			if fs.access("/sys/module/xt_FULLCONENAT/refcnt") and
-			(readfile("/sys/module/xt_FULLCONENAT/refcnt") or "0") ~= "0" then
-				fctype = "xt_FULLCONENAT"
-			elseif  fs.access("/proc/sys/net/netfilter/nf_conntrack_nat_mode") and
-				(readfile("/proc/sys/net/netfilter/nf_conntrack_nat_mode") or "0") ~= "0" then
-				fctype = "Boardcom Fullcone"
+			if (tonumber(readfile("/sys/module/nft_fullcone/refcnt")) or 0) > 0 then
+				fctype = "nft_fullcone"
 			end
 			print(json.stringify({ type = fctype }))
 		end

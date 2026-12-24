@@ -21,6 +21,13 @@ case "$DISTRIB_TARGET" in
 	cpu_freq="$(( $(vcgencmd measure_clock arm | awk -F '=' '{print $2}') / 1000000 ))Mhz" ;;
 "bcm53xx"/*)
 	cpu_freq="$(nvram get clkfreq | awk -F ',' '{print $1}')MHz" ;;
+"mediatek/filogic_a73")
+	if [ -e "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq" ]; then
+		cpu_freq="$(awk '{printf("%.fMHz", $0 / 1000)}' "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq")"
+	else
+		cpu_freq="1.8GHz"
+	fi
+	;;
 "mediatek"/*|"mvebu"/*)
 	cpu_freq="" ;;
 "mvebu/cortexa72")

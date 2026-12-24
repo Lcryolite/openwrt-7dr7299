@@ -180,8 +180,10 @@ ifneq ($(shell gcc --version 2>&1 | grep -E "Apple.(LLVM|clang)"),)
 endif
 
 GCC_CONFIGURE+= \
-	CFLAGS="$(CFLAGS)" \
-	CXXFLAGS="$(CFLAGS)" \
+	CFLAGS="$(CFLAGS) -std=gnu17" \
+	CXXFLAGS="$(CFLAGS) -fno-char8_t" \
+	CFLAGS_FOR_BUILD="$(CFLAGS) -std=gnu17" \
+	CXXFLAGS_FOR_BUILD="$(CFLAGS) -fno-char8_t" \
 	CFLAGS_FOR_TARGET="$(TARGET_CFLAGS)" \
 	CXXFLAGS_FOR_TARGET="$(TARGET_CFLAGS)" \
 	GOCFLAGS_FOR_TARGET="$(TARGET_CFLAGS)"

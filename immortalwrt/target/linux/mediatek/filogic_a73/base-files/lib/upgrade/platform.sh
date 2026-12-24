@@ -102,10 +102,13 @@ platform_copy_config() {
 }
 
 platform_pre_upgrade() {
-	local board=$(board_name)
-
-	case "$board" in
-	*)
-		;;
-	esac
+	[ "$(board_name)" = "tplink,tl-7dr7299-v1" ] || return 0
+	grep -q ' /mnt/data ' /proc/mounts || return 0
+	sync
+	umount /mnt/data || mount -o remount,ro /mnt/data || {
+		echo "Upgrade aborted: cannot unmount or protect /mnt/data. Rebooting." >&2
+		# stage2 has stopped services and ignores hook return codes.
+		reboot -f
+		exit 1
+	}
 }

@@ -1,0 +1,686 @@
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+index ec1aa63..f5e880b 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -21,6 +21,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/rtnetlink.h>
++#include <linux/workqueue.h>
+ #include <net/netlink.h>
+ 
+ #include "nf_hnat_mtk.h"
+@@ -30,6 +31,7 @@
+ struct mtk_hnat *hnat_priv;
+ static struct socket *_hnat_roam_sock;
+ static struct work_struct _hnat_roam_work;
++static struct delayed_work _hnat_flow_entry_teardown_work;
+ 
+ int (*ra_sw_nat_hook_rx)(struct sk_buff *skb) = NULL;
+ EXPORT_SYMBOL(ra_sw_nat_hook_rx);
+@@ -351,6 +353,68 @@ static void hnat_roaming_disable(void)
+ 	pr_info("hnat roaming work disable\n");
+ }
+ 
++static void hnat_flow_entry_teardown_all(u32 ppe_id)
++{
++	struct hnat_flow_entry *flow_entry;
++	struct hlist_head *head;
++	struct hlist_node *n;
++	u32 index;
++
++	if (ppe_id >= CFG_PPE_NUM || !hnat_priv->foe_flow[ppe_id])
++		return;
++
++	spin_lock_bh(&hnat_priv->flow_entry_lock);
++	for (index = 0; index < hnat_priv->foe_etry_num / 4; index++) {
++		head = &hnat_priv->foe_flow[ppe_id][index];
++		hlist_for_each_entry_safe(flow_entry, n, head, list)
++			hnat_flow_entry_delete(flow_entry);
++	}
++	spin_unlock_bh(&hnat_priv->flow_entry_lock);
++}
++
++static void hnat_flow_entry_teardown_handler(struct work_struct *work)
++{
++	struct hnat_flow_entry *flow_entry;
++	struct hlist_head *head;
++	struct hlist_node *n;
++	u32 index, i;
++	u32 cnt = 0;
++
++	spin_lock_bh(&hnat_priv->flow_entry_lock);
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		if (!hnat_priv->foe_flow[i])
++			continue;
++		for (index = 0; index < hnat_priv->foe_etry_num / 4; index++) {
++			head = &hnat_priv->foe_flow[i][index];
++			hlist_for_each_entry_safe(flow_entry, n, head, list) {
++				/* If the entry has not been used for 30 seconds, teardown it. */
++				if (time_after(jiffies, flow_entry->last_update + 30 * HZ)) {
++					hnat_flow_entry_delete(flow_entry);
++					cnt++;
++				}
++			}
++		}
++	}
++	spin_unlock_bh(&hnat_priv->flow_entry_lock);
++
++	if (debug_level >= 2 && cnt > 0)
++		pr_info("[%s]: Teardown %u entries\n", __func__, cnt);
++
++	schedule_delayed_work(&_hnat_flow_entry_teardown_work, 1 * HZ);
++}
++
++static void hnat_flow_entry_teardown_enable(void)
++{
++	INIT_DELAYED_WORK(&_hnat_flow_entry_teardown_work,
++			  hnat_flow_entry_teardown_handler);
++	schedule_delayed_work(&_hnat_flow_entry_teardown_work, 1 * HZ);
++}
++
++static void hnat_flow_entry_teardown_disable(void)
++{
++	cancel_delayed_work_sync(&_hnat_flow_entry_teardown_work);
++}
++
+ static int hnat_hw_init(u32 ppe_id)
+ {
+ 	if (ppe_id >= CFG_PPE_NUM)
+@@ -459,8 +523,6 @@ static int hnat_hw_init(u32 ppe_id)
+ 
+ 	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
+ 
+-	spin_lock_init(&hnat_priv->cah_lock);
+-	spin_lock_init(&hnat_priv->entry_lock);
+ 	return 0;
+ }
+ 
+@@ -468,6 +530,7 @@ static int hnat_hw_init(u32 ppe_id)
+ struct hnat_ppe_table_bundle {
+ 	struct foe_entry *foe_table_cpu;
+ 	dma_addr_t foe_table_dev;
++	struct hlist_head *foe_flow;
+ 	struct mib_entry *foe_mib_cpu;
+ 	dma_addr_t foe_mib_dev;
+ 	struct hnat_accounting *acct;
+@@ -485,6 +548,7 @@ static void hnat_ppe_bundle_free(void *context, unsigned int ppe_id,
+ 		return;
+ 
+ 	kfree(b->acct);
++	kfree(b->foe_flow);
+ 	if (b->foe_mib_cpu)
+ 		dma_free_coherent(h->dev, foe_mib_tb_sz,
+ 				  b->foe_mib_cpu, b->foe_mib_dev);
+@@ -501,6 +565,7 @@ static int hnat_ppe_bundle_alloc(void *context, unsigned int ppe_id,
+ 	struct hnat_ppe_table_bundle *b;
+ 	u32 foe_table_sz = entries * sizeof(struct foe_entry);
+ 	u32 foe_mib_tb_sz = entries * sizeof(struct mib_entry);
++	u32 i;
+ 
+ 	b = kzalloc(sizeof(*b), GFP_KERNEL);
+ 	if (!b)
+@@ -513,6 +578,14 @@ static int hnat_ppe_bundle_alloc(void *context, unsigned int ppe_id,
+ 		return MTK_HNAT_ALLOC_RETRY;
+ 	}
+ 
++	b->foe_flow = kcalloc(entries / 4, sizeof(*b->foe_flow), GFP_KERNEL);
++	if (!b->foe_flow) {
++		hnat_ppe_bundle_free(h, ppe_id, b, entries);
++		return MTK_HNAT_ALLOC_RETRY;
++	}
++	for (i = 0; i < entries / 4; i++)
++		INIT_HLIST_HEAD(&b->foe_flow[i]);
++
+ 	if (h->data->per_flow_accounting) {
+ 		b->foe_mib_cpu = dma_alloc_coherent(h->dev, foe_mib_tb_sz,
+ 						    &b->foe_mib_dev, GFP_KERNEL);
+@@ -559,6 +632,7 @@ static int hnat_start_all(void)
+ 
+ 		hnat_priv->foe_table_cpu[ppe_id] = b->foe_table_cpu;
+ 		hnat_priv->foe_table_dev[ppe_id] = b->foe_table_dev;
++		hnat_priv->foe_flow[ppe_id] = b->foe_flow;
+ 		hnat_priv->foe_mib_cpu[ppe_id] = b->foe_mib_cpu;
+ 		hnat_priv->foe_mib_dev[ppe_id] = b->foe_mib_dev;
+ 		hnat_priv->acct[ppe_id] = b->acct;
+@@ -668,6 +742,10 @@ static void hnat_stop(u32 ppe_id)
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, UDP_AGE, 0);
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, FIN_AGE, 0);
+ 
++	hnat_flow_entry_teardown_all(ppe_id);
++	kfree(hnat_priv->foe_flow[ppe_id]);
++	hnat_priv->foe_flow[ppe_id] = NULL;
++
+ 	/* free the FOE table */
+ 	foe_table_sz = hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+ 	if (hnat_priv->foe_table_cpu[ppe_id])
+@@ -720,6 +798,9 @@ static struct notifier_block nf_hnat_netevent_nb __read_mostly = {
+ 
+ int hnat_enable_hook(void)
+ {
++	if (hnat_register_nf_hooks())
++		return -1;
++
+ 	/* register hook functions used by WHNAT module.
+ 	 */
+ 	if (hnat_priv->data->whnat) {
+@@ -736,9 +817,6 @@ int hnat_enable_hook(void)
+ 		hnat_set_wdma_pse_port_state = mtk_set_wdma_pse_port_state;
+ 	}
+ 
+-	if (hnat_register_nf_hooks())
+-		return -1;
+-
+ 	ppe_del_entry_by_mac = entry_delete_by_mac;
+ 	hook_toggle = 1;
+ 
+@@ -757,19 +835,23 @@ int hnat_disable_hook(void)
+ 	hnat_get_wdma_rx_port = NULL;
+ 	hnat_set_wdma_pse_port_state = NULL;
+ 	hnat_unregister_nf_hooks();
++	synchronize_net();
+ 
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 			     SMA, SMA_ONLY_FWD_CPU);
+ 
+-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+-			if (entry->bfib1.state == BIND) {
+-				entry->ipv4_hnapt.udib1.state = INVALID;
+-				entry->ipv4_hnapt.udib1.time_stamp =
+-					readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
++		if (hnat_priv->foe_table_cpu[i]) {
++			for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
++				entry = hnat_priv->foe_table_cpu[i] + hash_index;
++				if (entry->bfib1.state == BIND) {
++					entry->ipv4_hnapt.udib1.state = INVALID;
++					entry->ipv4_hnapt.udib1.time_stamp =
++						readl((hnat_priv->fe_base + 0x0010)) & 0xFF;
++				}
+ 			}
+ 		}
++		hnat_flow_entry_teardown_all(i);
+ 	}
+ 
+ 	/* clear HWNAT cache */
+@@ -795,7 +877,10 @@ int hnat_warm_init(void)
+ 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+ 		writel(hnat_priv->foe_table_dev[ppe_id],
+ 		       hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
++		spin_lock_bh(&hnat_priv->entry_lock);
+ 		memset(hnat_priv->foe_table_cpu[ppe_id], 0, foe_table_sz);
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		hnat_flow_entry_teardown_all(ppe_id);
+ 
+ 		if (hnat_priv->data->version == MTK_HNAT_V1_1)
+ 			exclude_boundary_entry(hnat_priv->foe_table_cpu[ppe_id]);
+@@ -842,6 +927,9 @@ static int hnat_probe(struct platform_device *pdev)
+ 	if (!hnat_priv)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&hnat_priv->cah_lock);
++	spin_lock_init(&hnat_priv->entry_lock);
++	spin_lock_init(&hnat_priv->flow_entry_lock);
+ 	hnat_priv->foe_etry_num = DEF_ETRY_NUM;
+ 
+ 	match = of_match_device(of_hnat_match, &pdev->dev);
+@@ -1007,6 +1095,8 @@ static int hnat_probe(struct platform_device *pdev)
+ 	if (err)
+ 		pr_info("hnat roaming work fail\n");
+ 
++	hnat_flow_entry_teardown_enable();
++
+ 	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
+ 
+ 	return 0;
+@@ -1032,6 +1122,7 @@ static int hnat_remove(struct platform_device *pdev)
+ 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
+ 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+ 	hnat_disable_hook();
++	hnat_flow_entry_teardown_disable();
+ 
+ 	if (hnat_priv->data->mcast)
+ 		hnat_mcast_disable();
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+index 2e8441d..4fffd9f 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <linux/debugfs.h>
++#include <linux/list.h>
+ #include <linux/string.h>
+ #include <linux/if.h>
+ #include <linux/if_ether.h>
+@@ -921,6 +922,15 @@ struct map46 {
+ 	struct list_head list;
+ };
+ 
++struct hnat_flow_entry {
++	struct hlist_node list;
++	struct foe_entry data;
++	unsigned long last_update;
++	u16 ppe_index;
++	u16 hash;
++	u8 orig_pkt_type;
++};
++
+ struct xlat_conf {
+ 	struct list_head map_list;
+ 	struct in6_addr prefix;
+@@ -933,6 +943,7 @@ struct mtk_hnat {
+ 	void __iomem *ppe_base[MAX_PPE_NUM];
+ 	struct foe_entry *foe_table_cpu[MAX_PPE_NUM];
+ 	dma_addr_t foe_table_dev[MAX_PPE_NUM];
++	struct hlist_head *foe_flow[MAX_PPE_NUM];
+ 	u8 enable;
+ 	u8 enable1;
+ 	struct dentry *root;
+@@ -972,6 +983,7 @@ struct mtk_hnat {
+ 	spinlock_t		cah_lock;
+ 	struct xlat_conf xlat;
+ 	spinlock_t		entry_lock;
++	spinlock_t		flow_entry_lock;
+ 	bool ipv6_en;
+ 	bool guest_en;
+ 	bool dscp_en;
+@@ -1251,7 +1263,6 @@ enum FoeIpAct {
+ #endif
+ 
+ #define UDF_PINGPONG_IFIDX GENMASK(6, 0)
+-#define UDF_HNAT_PRE_FILLED BIT(7)
+ 
+ #define HQOS_FLAG(dev, skb, qid)			\
+ 	((IS_HQOS_UL_MODE && IS_WAN(dev)) ||		\
+@@ -1269,18 +1280,6 @@ enum FoeIpAct {
+ extern const struct of_device_id of_hnat_match[];
+ extern struct mtk_hnat *hnat_priv;
+ 
+-static inline int is_hnat_pre_filled(struct foe_entry *entry)
+-{
+-	u32 udf = 0;
+-
+-	if (IS_IPV4_GRP(entry))
+-		udf = entry->ipv4_hnapt.act_dp;
+-	else
+-		udf = entry->ipv6_5t_route.act_dp;
+-
+-	return !!(udf & UDF_HNAT_PRE_FILLED);
+-}
+-
+ int hnat_dsa_fill_stag(const struct net_device *netdev,
+ 		       struct foe_entry *entry,
+ 		       struct flow_offload_hw_path *hw_path,
+@@ -1316,6 +1315,7 @@ extern int qos_toggle;
+ 
+ int ext_if_add(struct extdev_entry *ext_entry);
+ int ext_if_del(struct extdev_entry *ext_entry);
++void hnat_flow_entry_delete(struct hnat_flow_entry *flow_entry);
+ void cr_set_field(void __iomem *reg, u32 field, u32 val);
+ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no);
+ int mtk_sw_nat_hook_rx(struct sk_buff *skb);
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+index 2ad968f..52a1288 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -225,6 +225,85 @@ int ext_if_add(struct extdev_entry *ext_entry)
+ 	return len;
+ }
+ 
++static bool hnat_flow_entry_match(const struct foe_entry *cand,
++				  u8 cand_orig_pkt_type,
++				  const struct foe_entry *hw,
++				  u8 hw_orig_pkt_type)
++{
++	size_t offset, len;
++
++	BUILD_BUG_ON(offsetof(struct foe_entry, ipv4_hnapt.sip) !=
++		     offsetof(struct foe_entry, ipv6_5t_route.ipv6_sip0));
++
++	if (cand_orig_pkt_type != hw_orig_pkt_type)
++		return false;
++
++	if (cand->udib1.udp != hw->udib1.udp)
++		return false;
++
++#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (cand->udib1.sp != hw->udib1.sp)
++		return false;
++#endif
++
++	switch (cand_orig_pkt_type) {
++	case IPV4_HNAPT:
++	case IPV4_HNAT:
++	case IPV4_DSLITE:
++	case IPV4_MAP_T:
++	case IPV4_MAP_E:
++		offset = offsetof(struct foe_entry, ipv4_hnapt.sip);
++		len = offsetof(struct hnat_ipv4_hnapt, info_blk2) -
++		      offsetof(struct hnat_ipv4_hnapt, sip);
++		break;
++	case IPV6_3T_ROUTE:
++	case IPV6_5T_ROUTE:
++	case IPV6_6RD:
++	case IPV6_HNAPT:
++	case IPV6_HNAT:
++		offset = offsetof(struct foe_entry, ipv6_5t_route.ipv6_sip0);
++		len = offsetof(struct hnat_ipv6_5t_route, resv1) -
++		      offsetof(struct hnat_ipv6_5t_route, ipv6_sip0);
++		break;
++	default:
++		return false;
++	}
++
++	return !memcmp((const u8 *)cand + offset, (const u8 *)hw + offset, len);
++}
++
++void hnat_flow_entry_delete(struct hnat_flow_entry *flow_entry)
++{
++	hlist_del_init(&flow_entry->list);
++	kfree(flow_entry);
++}
++
++static struct hnat_flow_entry *hnat_flow_entry_search(const struct foe_entry *data,
++						      u8 orig_pkt_type,
++						      u16 ppe_index,
++						      u16 hash)
++{
++	struct hnat_flow_entry *flow_entry;
++	struct hlist_head *head;
++	struct hlist_node *n;
++
++	if (ppe_index >= CFG_PPE_NUM || hash >= hnat_priv->foe_etry_num ||
++	    !hnat_priv->foe_flow[ppe_index])
++		return NULL;
++
++	head = &hnat_priv->foe_flow[ppe_index][hash / 4];
++	hlist_for_each_entry_safe(flow_entry, n, head, list) {
++		if ((flow_entry->ppe_index == ppe_index) &&
++		    (flow_entry->hash == hash) &&
++		    hnat_flow_entry_match(&flow_entry->data,
++					  flow_entry->orig_pkt_type,
++					  data, orig_pkt_type))
++			return flow_entry;
++	}
++
++	return NULL;
++}
++
+ static void foe_clear_ethdev_bind_entries(struct net_device *dev)
+ {
+ 	struct net_device *master_dev = dev;
+@@ -1501,6 +1580,28 @@ static void hnat_copy_foe_info(struct foe_entry *dst,
+ 	       sizeof(*dst) - offset);
+ }
+ 
++static void hnat_foe_entry_commit(struct foe_entry *foe,
++				  struct foe_entry *entry)
++{
++	entry->bfib1.time_stamp = (hnat_priv->data->version == MTK_HNAT_V2 ||
++				   hnat_priv->data->version == MTK_HNAT_V3) ?
++		(readl(hnat_priv->fe_base + 0x0010) & 0xFF) :
++		(readl(hnat_priv->fe_base + 0x0010) & 0x7FFF);
++	entry->bfib1.ttl = 1;
++	entry->bfib1.state = BIND;
++	/* We must ensure all info has been updated before set to hw */
++	wmb();
++	/* Before entry enter BIND state, write other fields first,
++	 * prevent racing with hardware accesses.
++	 */
++	hnat_copy_foe_info(foe, entry);
++	/* We must ensure all info has been updated before set to hw */
++	wmb();
++	/* After other fields have been written, write info1 to BIND the entry */
++	memcpy(&foe->bfib1, &entry->bfib1, sizeof(entry->bfib1));
++	dma_wmb();
++}
++
+ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 				     const struct net_device *dev,
+ 				     struct foe_entry *foe,
+@@ -1508,6 +1609,7 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ {
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct foe_entry entry = { 0 };
++	struct hnat_flow_entry *flow_entry;
+ 	struct mtk_mac *mac;
+ 	int whnat = IS_WHNAT(dev);
+ 	struct ethhdr *eth;
+@@ -1524,6 +1626,7 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 	u32 payload_len = 0;
+ 	int mape = 0;
+ 	u8  dscp = 0;
++	u8 orig_pkt_type;
+ 
+ 
+ 	ct = nf_ct_get(skb, &ctinfo);
+@@ -1538,10 +1641,8 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 	if (!hnat_priv->data->mcast && is_multicast_ether_addr(eth->h_dest))
+ 		return 0;
+ 
+-	if (whnat && is_hnat_pre_filled(foe))
+-		return 0;
+-
+-	entry.bfib1.pkt_type = foe->udib1.pkt_type; /* Get packte type state*/
++	orig_pkt_type = foe->udib1.pkt_type;
++	entry.bfib1.pkt_type = orig_pkt_type; /* Get packte type state*/
+ 	entry.bfib1.state = foe->udib1.state;
+ 
+ 	if (unlikely(entry.bfib1.state != UNBIND))
+@@ -2166,41 +2267,76 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 	 * by Wi-Fi whnat engine. These data and INFO2.dp will be updated and
+ 	 * the entry is set to BIND state in mtk_sw_nat_hook_tx().
+ 	 */
+-	if (!whnat) {
+-		entry.bfib1.ttl = 1;
+-		entry.bfib1.state = BIND;
+-	} else {
+-		if (IS_IPV4_GRP(foe))
+-			entry.ipv4_hnapt.act_dp |= UDF_HNAT_PRE_FILLED;
+-		else
+-			entry.ipv6_5t_route.act_dp |= UDF_HNAT_PRE_FILLED;
++	if (whnat) {
++		u16 ppe_id = skb_hnat_ppe(skb);
++		u16 hash = skb_hnat_entry(skb);
++
++		if (unlikely(foe->udib1.state != UNBIND))
++			return 0;
++
++		if (ppe_id >= CFG_PPE_NUM || hash >= hnat_priv->foe_etry_num ||
++		    !hnat_priv->foe_flow[ppe_id])
++			return 0;
++
++		spin_lock_bh(&hnat_priv->flow_entry_lock);
++
++		flow_entry = hnat_flow_entry_search(&entry, orig_pkt_type,
++						    ppe_id, hash);
++		if (!flow_entry) {
++			flow_entry = kzalloc(sizeof(*flow_entry), GFP_ATOMIC);
++			if (!flow_entry) {
++				spin_unlock_bh(&hnat_priv->flow_entry_lock);
++				return 0;
++			}
++			INIT_HLIST_NODE(&flow_entry->list);
++			flow_entry->ppe_index = ppe_id;
++			flow_entry->hash = hash;
++			hlist_add_head(&flow_entry->list,
++				       &hnat_priv->foe_flow[ppe_id][hash / 4]);
++		}
++		memcpy(&flow_entry->data, &entry, sizeof(entry));
++		flow_entry->orig_pkt_type = orig_pkt_type;
++		flow_entry->last_update = jiffies;
++
++		/* We must ensure all info has been updated */
++		wmb();
++		skb_hnat_filled(skb) = HNAT_INFO_FILLED;
++
++		spin_unlock_bh(&hnat_priv->flow_entry_lock);
++
++		return 0;
+ 	}
+ 
+-	/* We must ensure all info has been updated before set to hw */
+-	wmb();
+-	/* Before entry enter BIND state, write other fields first,
+-	 * prevent racing with hardware accesses.
+-	 */
+-	hnat_copy_foe_info(foe, &entry);
+-	/* We must ensure all info has been updated before set to hw */
+-	wmb();
+-	/* After other fields have been written, write info1 to BIND the entry */
+-	memcpy(&foe->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-	dma_wmb();
+-	/*reset statistic for this entry*/
++	if (!spin_trylock_bh(&hnat_priv->entry_lock))
++		return 0;
++	/* Final check if the entry is still in UNBIND state for the same flow */
++	if (unlikely(foe->udib1.state != UNBIND ||
++		     !hnat_flow_entry_match(&entry, orig_pkt_type,
++					    foe, foe->udib1.pkt_type))) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		return 0;
++	}
++	hnat_foe_entry_commit(foe, &entry);
++	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	/* reset statistic for this entry */
+ 	if (hnat_priv->data->per_flow_accounting &&
+ 	    skb_hnat_entry(skb) < hnat_priv->foe_etry_num &&
+-	    skb_hnat_ppe(skb) < CFG_PPE_NUM)
+-		memset(&hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)],0, sizeof(struct mib_entry));
++	    skb_hnat_ppe(skb) < CFG_PPE_NUM &&
++	    hnat_priv->acct[skb_hnat_ppe(skb)])
++		memset(&hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)],
++		       0, sizeof(*hnat_priv->acct[0]));
+ 	return 0;
+ }
+ 
+ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ {
+ 	struct foe_entry *hw_entry, entry;
++	struct hnat_flow_entry *flow_entry;
+ 	struct ethhdr *eth;
++	u8 orig_pkt_type;
+ 
+-	if (skb_hnat_alg(skb) ||
++	if (skb_hnat_alg(skb) || !is_hnat_info_filled(skb) ||
+ 	    !is_magic_tag_valid(skb) || !IS_SPACE_AVAILABLE_HEAD(skb))
+ 		return NF_ACCEPT;
+ 
+@@ -2224,16 +2360,35 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ 	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
+ 		return NF_ACCEPT;
+ 
+-	hw_entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+-	memcpy(&entry, hw_entry, sizeof(entry));
+-	if (entry.bfib1.state == BIND)
++	if (!hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)] ||
++	    !hnat_priv->foe_flow[skb_hnat_ppe(skb)])
+ 		return NF_ACCEPT;
+ 
+ 	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
+ 		return NF_ACCEPT;
+ 
+-	if (!is_hnat_pre_filled(&entry))
++	hw_entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
++
++	spin_lock_bh(&hnat_priv->flow_entry_lock);
++	/* Get the flow_entry prepared in skb_to_hnat_info */
++	flow_entry = hnat_flow_entry_search(hw_entry, hw_entry->udib1.pkt_type,
++					    skb_hnat_ppe(skb),
++					    skb_hnat_entry(skb));
++
++	if (unlikely(hw_entry->udib1.state != UNBIND || !flow_entry ||
++		     time_after_eq(jiffies, flow_entry->last_update + 3 * HZ))) {
++		/* If the flow_entry is older than 3 seconds (UNBIND AGE), delete it */
++		if (flow_entry)
++			hnat_flow_entry_delete(flow_entry);
++		spin_unlock_bh(&hnat_priv->flow_entry_lock);
+ 		return NF_ACCEPT;
++	}
++
++	memcpy(&entry, &flow_entry->data, sizeof(entry));
++	orig_pkt_type = flow_entry->orig_pkt_type;
++	hnat_flow_entry_delete(flow_entry);
++
++	spin_unlock_bh(&hnat_priv->flow_entry_lock);
+ 
+ 	eth = eth_hdr(skb);
+ 
+@@ -2247,8 +2402,6 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ 		else
+ 			entry.ipv6_5t_route.iblk2.mcast = 0;
+ 	}
+-
+-	spin_lock(&hnat_priv->entry_lock);
+ 	/* Some mt_wifi virtual interfaces, such as apcli,
+ 	 * will change the smac for specail purpose.
+ 	 */
+@@ -2450,23 +2603,22 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ 		entry.ipv6_5t_route.iblk2.dp = gmac_no;
+ 	}
+ 
+-	entry.bfib1.ttl = 1;
+-	entry.bfib1.state = BIND;
+-	if (IS_IPV4_GRP(&entry))
+-		entry.ipv4_hnapt.act_dp &= ~UDF_HNAT_PRE_FILLED;
+-	else
+-		entry.ipv6_5t_route.act_dp &= ~UDF_HNAT_PRE_FILLED;
+-	/* We must ensure all info has been updfated before set to hw */
+-	wmb();
+-	/* Before entry enter BIND state, write other fields first,
+-         * prevent racing with hardware accesses.
+-         */
+-	hnat_copy_foe_info(hw_entry, &entry);
+-        /* We must ensure all info has been updated before set to hw */
+-        wmb();
+-        /* After other fields have been writtefn, write info1 to BIND the entry */
+-        memcpy(&hw_entry->bfib1, &entry.bfib1, sizeof(entry.bfib1));
+-        dma_wmb();
++	spin_lock_bh(&hnat_priv->entry_lock);
++	/* Final check if the entry is still in UNBIND state for the same flow */
++	if (unlikely(hw_entry->udib1.state != UNBIND ||
++		     !hnat_flow_entry_match(&entry, orig_pkt_type,
++					    hw_entry, hw_entry->udib1.pkt_type))) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		return NF_ACCEPT;
++	}
++	hnat_foe_entry_commit(hw_entry, &entry);
++	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	/* reset statistic for this entry */
++	if (hnat_priv->data->per_flow_accounting &&
++	    hnat_priv->acct[skb_hnat_ppe(skb)])
++		memset(&hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)],
++		       0, sizeof(*hnat_priv->acct[0]));
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	if (debug_level >= 7) {
+@@ -2521,7 +2673,6 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
+ 		}
+ 	}
+ #endif
+-	spin_unlock(&hnat_priv->entry_lock);
+ 	return NF_ACCEPT;
+ }
+ 
+@@ -2533,6 +2684,7 @@ int mtk_sw_nat_hook_rx(struct sk_buff *skb)
+ 	}
+ 
+ 	skb_hnat_alg(skb) = 0;
++	skb_hnat_filled(skb) = 0;
+ 	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+ 
+ 	if (skb_hnat_iface(skb) == FOE_MAGIC_WED0)
+@@ -3023,9 +3175,7 @@ static unsigned int mtk_hnat_nf_post_routing(
+ 		if (fn && fn(skb, arp_dev, &hw_path))
+ 			break;
+ 
+-		spin_lock(&hnat_priv->entry_lock);
+ 		skb_to_hnat_info(skb, out, entry, &hw_path);
+-		spin_unlock(&hnat_priv->entry_lock);
+ 		break;
+ 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
+ 		/* update hnat count to nf_conntrack by keepalive */

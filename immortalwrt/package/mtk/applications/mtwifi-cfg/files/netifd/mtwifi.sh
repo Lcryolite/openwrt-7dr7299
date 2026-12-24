@@ -91,6 +91,26 @@ mtwifi_vif_sta_set_data() {
 	json_add_string "$MTWIFI_CFG_IFNAME_KEY" "$ifname"
 }
 
+mtwifi_lock() {
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>"$LOCK_FILE"
+		flock -x 9
+	else
+		lock "$LOCK_FILE"
+		trap 'lock -u "$LOCK_FILE"' EXIT INT TERM HUP
+	fi
+}
+
+mtwifi_unlock() {
+	if command -v flock >/dev/null 2>&1; then
+		flock -u 9 2>/dev/null || true
+		exec 9>&- 2>/dev/null || true
+	else
+		lock -u "$LOCK_FILE"
+		trap - EXIT INT TERM HUP
+	fi
+}
+
 drv_mtwifi_setup() {
 	ubus -t 120 wait_for network.interface.lan
 
@@ -98,7 +118,7 @@ drv_mtwifi_setup() {
 
 	json_add_string device "$dev"
 
-	lock $LOCK_FILE
+	mtwifi_lock
 
 	logger -t "netifd-mtwifi" "up: $dev"
 
@@ -118,19 +138,19 @@ drv_mtwifi_setup() {
 
 	wireless_set_up
 
-	lock -u $LOCK_FILE
+	mtwifi_unlock
 }
 
 drv_mtwifi_teardown() {
 	local dev="$1"
 
-	lock $LOCK_FILE
+	mtwifi_lock
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
 	/sbin/mtwifi_cfg down "$dev"
 
-	lock -u $LOCK_FILE
+	mtwifi_unlock
 }
 
 add_driver mtwifi
