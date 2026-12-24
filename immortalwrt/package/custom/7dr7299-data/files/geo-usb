@@ -1,0 +1,73 @@
+#!/bin/sh
+base=/mnt/data/router-data
+
+ready() {
+  dev=$(awk '$2 == "/mnt/data" && $3 == "ext4" { print $1 }' /proc/mounts)
+  [ -n "$dev" ] || return 1
+  uuid=$(uci -q get fstab.geodata.uuid) || return 1
+  block info "$dev" | grep -Fq " UUID=\"$uuid\"" || return 1
+  for dir in "$base" "$base/nikki" "$base/oxidns"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  done
+  for db in "$base/nikki/geoip.metadb" "$base/nikki/GeoSite.dat" "$base/oxidns/geosite.dat"; do
+    [ -f "$db" ] && [ -s "$db" ] && [ ! -L "$db" ] || return 1
+  done
+}
+
+link_db() {
+  local src="$base/$1" dest="$2"
+  [ "$(readlink "$dest")" = "$src" ] && return 0
+  # A LuCI restore can install a regular file over the link.
+  if [ -L "$dest" ] || { [ -e "$dest" ] && ! cmp -s "$dest" "$src"; }; then
+    logger -t geo-usb "Refusing to overwrite conflicting database: $dest"
+    return 1
+  fi
+  mkdir -p "${dest%/*}" && ln -sf "$src" "$dest"
+}
+
+online() {
+  ready && pidof oxidns >/dev/null && pidof mihomo >/dev/null
+}
+
+case "$1" in
+  prepare)
+    ready || exit 1
+    echo "$dev" > /tmp/geo-usb.device
+    case "$2" in
+      nikki)
+        link_db nikki/geoip.metadb /etc/nikki/run/geoip.metadb &&
+          link_db nikki/GeoSite.dat /etc/nikki/run/GeoSite.dat
+        ;;
+      oxidns) link_db oxidns/geosite.dat /etc/oxidns/rules/geosite.dat ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  online) online ;;
+  started)
+    # Let dnsmasq take its own procd lock.
+    exec 1000>&-
+    for n in 1 2 3 4 5; do
+      if online; then
+        if ! grep -q '^server=127.0.0.1#5335$' /var/etc/dnsmasq.conf.*; then
+          /etc/init.d/dnsmasq reload
+        fi
+        exit $?
+      fi
+      sleep 1
+    done
+    logger -t geo-usb "Proxy or DNS unavailable, keeping WAN DNS"
+    ;;
+  add)
+    [ -f /tmp/geo-usb.booted ] && ready && [ "$dev" = "/dev/$2" ] || exit 0
+    /etc/init.d/oxidns enabled && /etc/init.d/oxidns start
+    /etc/init.d/nikki enabled && /etc/init.d/nikki start
+    ;;
+  remove)
+    [ -f /tmp/geo-usb.device ] && [ "$(cat /tmp/geo-usb.device)" = "/dev/$2" ] || exit 0
+    ready && exit 0
+    /etc/init.d/nikki stop
+    /etc/init.d/oxidns stop
+    /etc/init.d/dnsmasq reload
+    ;;
+  *) exit 2 ;;
+esac

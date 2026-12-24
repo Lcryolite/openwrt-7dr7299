@@ -405,7 +405,8 @@ install_bin /sbin/upgraded
 v "Commencing upgrade. Closing all shell sessions."
 ifconfig rai0 down
 ifconfig ra0 down
-rmmod xhci-mtk-hcd
+# The TL-7DR7299 may still be using USB until stage2 stops its services.
+[ "$(board_name)" = "tplink,tl-7dr7299-v1" ] || rmmod xhci-mtk-hcd
 if [ -n "$FAILSAFE" ]; then
 	printf '%s\x00%s\x00%s' "$RAM_ROOT" "$IMAGE" "$COMMAND" >/tmp/sysupgrade
 	lock -u /tmp/.failsafe

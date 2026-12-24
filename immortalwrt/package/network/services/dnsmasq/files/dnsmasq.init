@@ -908,6 +908,12 @@ dnsmasq_start()
 	local disabled user_dhcpscript logfacility
 	local resolvfile resolvdir localuse=1
 
+	# Use the WAN resolver file until both USB-backed services are running.
+	if [ -x /etc/geo-usb ] && [ "$(config_get "$cfg" server)" = "127.0.0.1#5335" ] && ! /etc/geo-usb online; then
+		config_set "$cfg" server_LENGTH 0
+		config_set "$cfg" noresolv 0
+	fi
+
 	config_get_bool disabled "$cfg" disabled 0
 	[ "$disabled" -gt 0 ] && return 0
 

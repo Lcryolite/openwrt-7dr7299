@@ -1,0 +1,5 @@
+case "$DEVTYPE:$ACTION:$DEVNAME" in
+  partition:add:sd*|partition:remove:sd*)
+    /etc/geo-usb "$ACTION" "$DEVNAME" </dev/null >/dev/null 2>&1 &
+    ;;
+esac

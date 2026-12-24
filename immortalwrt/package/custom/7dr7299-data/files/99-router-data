@@ -1,0 +1,3 @@
+#!/bin/sh
+uci -q set luci.main.lang='zh_cn'
+uci -q commit luci

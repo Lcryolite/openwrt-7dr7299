@@ -12,6 +12,7 @@ if ! uci -q get system.@imm_init[0].system_chn > "/dev/null"; then
 		add_list system.ntp.server="ntp1.aliyun.com"
 		add_list system.ntp.server="ntp.ntsc.ac.cn"
 		add_list system.ntp.server="cn.ntp.org.cn"
+		add_list system.ntp.server="162.159.200.1"
 
 		set system.@imm_init[0].system_chn="1"
 		commit system
