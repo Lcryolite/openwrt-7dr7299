@@ -2,6 +2,7 @@
 #include <linux/version.h>
 #include <linux/regmap.h>
 #include <linux/if_bridge.h>
+#include <linux/if_vlan.h>
 #include <linux/unaligned.h>
 
 #include "rtl837x.h"
@@ -235,13 +236,29 @@ struct rtl8372n_pcs
 	int index;
 };
 
+static const struct {
+	u32 reg;
+	bool action;
+} rtl8372n_flood_regs[] = {
+	{ RTL8373_L2_UNKN_UC_FLD_PMSK_ADDR, false },
+	{ RTL8373_L2_UNKN_MC_FLD_PMSK_ADDR, false },
+	{ RTL8373_IPV4_UNKN_MC_FLD_PMSK_ADDR, false },
+	{ RTL8373_IPV6_UNKN_MC_FLD_PMSK_ADDR, false },
+	{ RTL8373_L2_BC_FLD_PMSK_ADDR, false },
+	{ RTL8373_L2_PORT_UC_LM_ACT_ADDR(0), true },
+	{ RTL8373_L2_PORT_MC_LM_ACT_ADDR(0), true },
+	{ RTL8373_IPV4_PORT_MC_LM_ACT_ADDR(0), true },
+	{ RTL8373_IPV6_PORT_MC_LM_ACT_ADDR(0), true },
+};
+
 struct rtl8372n {
 	struct rtl8372n_pcs pcs[RTL8372N_NUM_PORTS];
-	netdev_features_t csum_feature_backup;
 	/* DSA FDB work and RTNL VLAN updates share the indirect data window. */
 	struct mutex table_lock;
 	u16 pvid[RTL8372N_NUM_PORTS];
-	bool dsa_tag_8021q_vid[RTL8372N_VLAN_MAX+1];
+	u16 tagged_ports;
+	u32 flood_saved[ARRAY_SIZE(rtl8372n_flood_regs)];
+	u8 flood_count;
 };
 
 static int rtl8372n_detect(struct rtl837x_priv *priv)
@@ -253,6 +270,8 @@ static int rtl8372n_detect(struct rtl837x_priv *priv)
     switch_chip_t sw_chip;
 
 	ret = rtl837x_reg_read(priv, RTL8373_MODEL_NAME_INFO_ADDR, &val);
+	if (ret)
+		return ret;
     dev_info(dev, "CHIP_ID: 0x%08x \n", val);
 
 	switch (val >> 8)
@@ -368,25 +387,6 @@ static int rtl8372n_set_vlan_4k(struct rtl837x_priv *priv,
 		return ret;
 	}
 	return 0;
-}
-
-static int rtl8372n_vlan_update(struct rtl837x_priv *priv, int vid, u32 member,
-		     u32 untag, u32 fid)
-{
-	int ret;
-	struct rtl837x_vlan_4k vlan4k;
-
-	ret = priv->ops->get_vlan_4k(priv, vid, &vlan4k);
-	if (ret)
-		return ret;
-
-	vlan4k.member |= member;
-	vlan4k.untag = (vlan4k.untag & ~member) | untag;
-	vlan4k.fid = fid;
-	vlan4k.vid = vid;
-	ret = priv->ops->set_vlan_4k(priv, &vlan4k);
-
-	return ret;
 }
 
 static int rtl8372n_set_pvid(struct rtl837x_priv *priv, int port,
@@ -753,9 +753,7 @@ static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
 {
 	int ret;
     struct rtl837x_priv *priv = ds->priv;
-	struct rtl8372n *chip_data = priv->chip_data;
 	struct dsa_port *dp, *cpu_dp = NULL;
-	struct net_device *master_dev = NULL;
 	dev_dbg(priv->dev, "[%s]\n", __func__);
 
 	// Only support one CPU port
@@ -764,20 +762,8 @@ static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
 		break;
 	}
 
-	if (cpu_dp == NULL)
+	if (!cpu_dp || !cpu_dp->conduit)
 		return -ENODEV;
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,44)
-	master_dev = cpu_dp->master;
-#else
-	master_dev = cpu_dp->conduit;
-#endif
-
-	if (!master_dev)
-	{
-		dev_err(priv->dev, "Cannot get master netdev from cpu port\n");
-		return -ENODEV;
-	}
 
 	// Set external CPU port
 	ret = rtl837x_reg_bits_write(priv, RTL8373_EXT_CPU_CTRL_ADDR,
@@ -802,17 +788,12 @@ static int rtl8372n_set_tag_rtl(struct dsa_switch *ds)
 		return ret;
 	}
 
-	chip_data->csum_feature_backup = master_dev->wanted_features & NETIF_F_CSUM_MASK;
-	master_dev->wanted_features &= ~NETIF_F_CSUM_MASK;
-	netdev_update_features(master_dev);
-
 	return 0;
 }
 
 static int rtl8372n_teardown_tag_rtl(struct dsa_switch *ds)
 {
 	struct rtl837x_priv *priv = ds->priv;
-	struct rtl8372n *chip = priv->chip_data;
 	struct dsa_port *dp;
 	int ret, err;
 
@@ -825,257 +806,201 @@ static int rtl8372n_teardown_tag_rtl(struct dsa_switch *ds)
 					     BIT(dp->index), 0);
 		if (!ret)
 			ret = err;
-		if (dp->conduit) {
-			dp->conduit->wanted_features |= chip->csum_feature_backup;
-			netdev_update_features(dp->conduit);
-		}
 	}
-	chip->csum_feature_backup = 0;
 	return ret;
+}
+
+/* Standalone ports do not learn. Lookup misses must reach the flood
+ * masks, then S-VLAN membership and isolation select the sole egress.
+ * All four miss actions use the same two bits per ingress port.
+ */
+static int rtl8372n_set_mxl_flood(struct dsa_switch *ds)
+{
+	struct rtl837x_priv *priv = ds->priv;
+	struct rtl8372n *chip = priv->chip_data;
+	u32 ports = chip->tagged_ports | dsa_cpu_ports(ds);
+	u32 actions = 0;
+	int i, ret;
+
+	for (i = 0; i < RTL8372N_NUM_PORTS; i++)
+		if (ports & BIT(i))
+			actions |= RTL8373_L2_PORT_UC_LM_ACT_ACT_MASK(i);
+
+	for (i = 0; i < ARRAY_SIZE(rtl8372n_flood_regs); i++) {
+		u32 reg = rtl8372n_flood_regs[i].reg;
+		u32 val;
+
+		ret = rtl837x_reg_read(priv, reg, &val);
+		if (ret)
+			return ret;
+		/* An MDIO error may occur after a partial write. */
+		chip->flood_saved[i] = val;
+		chip->flood_count = i + 1;
+		if (rtl8372n_flood_regs[i].action)
+			val &= ~actions;
+		else
+			val = (val & ~RTL8373_L2_UNKN_UC_FLD_PMSK_PORTMASK_MASK) | ports;
+		ret = rtl837x_reg_write(priv, reg, val);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static void rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+{
+	struct rtl837x_priv *priv = ds->priv;
+	struct rtl8372n *chip = priv->chip_data;
+	struct dsa_port *dp;
+
+	if (rtl837x_reg_bits_write(priv, RTL8373_VLAN_CTRL_ADDR,
+				   RTL8373_VLAN_CTRL_CVLAN_FILTER_MASK, 1))
+		dev_err(priv->dev, "cannot restore C-VLAN filtering\n");
+	if (rtl837x_reg_write(priv, RTL8373_VS_UPLINK_PORT_ADDR, 0))
+		dev_err(priv->dev, "cannot disable service port\n");
+
+	while (chip->flood_count) {
+		int i = --chip->flood_count;
+		u32 reg = rtl8372n_flood_regs[i].reg;
+
+		if (rtl837x_reg_write(priv, reg, chip->flood_saved[i]))
+			dev_err(priv->dev, "cannot restore flood register %#x\n", reg);
+	}
+
+	/* A port can have been marked unused if user netdev setup failed. */
+	dsa_switch_for_each_port(dp, ds) {
+		int port = dp->index;
+		struct rtl837x_vlan_4k vlan = {};
+
+		if (!(chip->tagged_ports & BIT(port)))
+			continue;
+
+		vlan.vid = dsa_tag_8021q_standalone_vid(dp);
+		if (rtl837x_reg_bits_write(priv, RTL8373_VS_PORT_DFLT_SVID_ADDR(port),
+					  RTL8373_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(port), 0))
+			dev_err(priv->dev, "port %d: cannot clear default SVID\n", port);
+		if (priv->ops->set_vlan_4k(priv, &vlan))
+			dev_err(priv->dev, "cannot clear SVID %u\n", vlan.vid);
+		vlan_vid_del(dsa_port_to_conduit(dp), htons(ETH_P_8021Q), vlan.vid);
+		chip->tagged_ports &= ~BIT(port);
+	}
 }
 
 static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
 {
-	int ret;
-    struct rtl837x_priv *priv = ds->priv;
-	struct dsa_port *dp = NULL;
-	dev_dbg(priv->dev, "[%s]\n", __func__);
+	struct rtl837x_priv *priv = ds->priv;
+	struct rtl8372n *chip = priv->chip_data;
+	u32 cpu = dsa_cpu_ports(ds);
+	struct dsa_port *dp;
+	int i, ret;
 
-	u32 cpu_port_mask = 0;
-
-	dsa_switch_for_each_cpu_port(dp, ds) {
-		cpu_port_mask |= BIT(dp->index);
-	}
-
-	// Set S-VLAN upstream priority reference setting.
-	/*
-     *	REF_INTERNAL_PRI = 0,
-     *	REF_CTAG_PRI,
-     *	REF_SVLAN_PRI,
-     *	REF_PB_PRI,
-     *	REF_PRI_END
-	*/
-	ret = rtl837x_reg_bits_write(priv, RTL8373_VS_CTRL_ADDR,
-			  RTL8373_VS_CTRL_SPRISEL_MASK, 1
-			);
+	/* Report traps to the external CPU. Drop untagged service input,
+	 * take priority from the C-tag and use each downlink's default SVID.
+	 */
+	ret = rtl837x_reg_bits_write(priv, RTL8373_SVLAN_TRAP_CTRL_ADDR,
+				     RTL8373_SVLAN_TRAP_CTRL_CPU_PMSK_MASK, BIT(1));
 	if (ret)
 		return ret;
-
-	// Drop package when recv a package with out s-tag from cpu port
-	/*
-     *	UNTAG_DROP = 0,
-     *	UNTAG_TRAP,
-     *	UNTAG_ASSIGN,
-     *	UNTAG_END
-	*/
-	ret = rtl837x_reg_bits_write(priv, RTL8373_VS_CTRL_ADDR,
-			  RTL8373_VS_CTRL_UNTAG_MASK, 0
-		);
+	ret = regmap_update_bits(priv->map, RTL8373_VS_CTRL_ADDR,
+				 RTL8373_VS_CTRL_SPRISEL_MASK | RTL8373_VS_CTRL_UNTAG_MASK |
+				 RTL8373_VS_CTRL_UIFSEG_MASK,
+				 FIELD_PREP(RTL8373_VS_CTRL_SPRISEL_MASK, 1));
 	if (ret)
 		return ret;
-
-	// Set Custome TPID
 	ret = rtl837x_reg_write(priv, RTL8373_VS_GLB_CTRL_ADDR, ETH_P_8021Q);
 	if (ret)
 		return ret;
 
-	// Set cpu port as service port
-	ret = rtl837x_reg_write(priv, RTL8373_VS_UPLINK_PORT_ADDR, cpu_port_mask);
-	if (ret)
-		return ret;
-
-	for (int idx = 0; idx <= RTL837x_C2SIDXMAX;  idx++)
-    {
-        ret = rtl837x_reg_write(priv, RTL8373_VLAN_C2S_ENTRY_ADDR(idx)+4, 0);
+	/* Disable C-to-S translation so a customer tag cannot select a port. */
+	for (i = 0; i <= RTL837x_C2SIDXMAX; i++) {
+		ret = rtl837x_reg_write(priv, RTL8373_VLAN_C2S_ENTRY_ADDR(i) + 4, 0);
 		if (ret)
 			return ret;
-
-        ret = rtl837x_reg_write(priv, RTL8373_VLAN_C2S_ENTRY_ADDR(idx), 0);
+		ret = rtl837x_reg_write(priv, RTL8373_VLAN_C2S_ENTRY_ADDR(i), 0);
 		if (ret)
 			return ret;
-    }
-
-	// Set Port Ingress Tag Action
-	/*
-	 *	UNASSIGN_PBSVID = 0,
-	 *	UNASSIGN_TRAP,
-	 *	UNASSIGN_END
-	*/
-	ret = rtl837x_reg_bits_write(priv, RTL8373_VS_CTRL_ADDR,
-			  RTL8373_VS_CTRL_UIFSEG_MASK, 0
-		);
-	if (ret)
-		return ret;
-
-	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
-	if (ret)
-		return ret;
-
-	return 0;
-}
-
-static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
-{
-    struct rtl837x_priv *priv = ds->priv;
-    struct rtl8372n *chip_data = priv->chip_data;
-	struct dsa_port *dp = NULL;
-	dev_dbg(priv->dev, "[%s]\n", __func__);
-
-	if (ds->tag_8021q_ctx) {
-		dsa_tag_8021q_unregister(ds);
 	}
 
-	// Clean service port
-	rtl837x_reg_write(priv, RTL8373_VS_UPLINK_PORT_ADDR, 0);
-
-	struct rtl837x_vlan_4k vlan4k;
-	memset(&vlan4k, 0, sizeof(vlan4k));
-	vlan4k.member = 0;
-	vlan4k.untag = 0;
-	vlan4k.fid = 0;
-
-	// Remove s-tag vlan entrys
-	for (int i=0; i<=RTL8372N_VLAN_MAX; i++)
-	{
-		if (chip_data->dsa_tag_8021q_vid[i])
-		{
-			vlan4k.vid = i;
-			chip_data->dsa_tag_8021q_vid[i] = false;
-			priv->ops->set_vlan_4k(priv, &vlan4k);
-		}
-	}
-
+	/* These are fixed per-port service tags, independent of bridge PVIDs.
+	 * Install each CPU/user pair in one write to the shared 4K table.
+	 */
 	dsa_switch_for_each_user_port(dp, ds) {
-		rtl837x_reg_bits_write(priv, RTL8373_VS_PORT_DFLT_SVID_ADDR(dp->index), 
-				  RTL8373_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(dp->index), 0
-				);
-	}
-	return 0;
-}
+		int port = dp->index;
+		struct rtl837x_vlan_4k vlan = {
+			.vid = dsa_tag_8021q_standalone_vid(dp),
+			.member = cpu | BIT(port),
+			.untag = BIT(port),
+		};
 
-static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
-				       u16 vid, u16 flags)
-{
-	int ret = 0;
-    struct rtl837x_priv *priv = ds->priv;
-	struct rtl8372n *chip_data = priv->chip_data;
+		ret = vlan_vid_add(dsa_port_to_conduit(dp), htons(ETH_P_8021Q), vlan.vid);
+		if (ret)
+			goto rollback;
+		chip->tagged_ports |= BIT(port);
 
-	dev_dbg(priv->dev, "[%s]: port: %d, vid:%u, flags: %u\n", __func__, port, vid, flags);
-
-	// Set Port SVID
-	if (flags & BRIDGE_VLAN_INFO_PVID)
-		ret = rtl837x_reg_bits_write(priv, RTL8373_VS_PORT_DFLT_SVID_ADDR(port), 
-				  RTL8373_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(port), vid
-				);
-	if (ret)
-		return ret;
-
-	u32 member = 0, untag = 0;
-	member |= BIT(port);
-	if (dsa_is_user_port(ds, port))
-	{
-		untag |= BIT(port);
+		ret = priv->ops->set_vlan_4k(priv, &vlan);
+		if (ret)
+			goto rollback;
+		ret = rtl837x_reg_bits_write(priv, RTL8373_VS_PORT_DFLT_SVID_ADDR(port),
+					     RTL8373_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(port),
+					     vlan.vid);
+		if (ret)
+			goto rollback;
 	}
 
-	ret = rtl8372n_vlan_update(priv, vid, member, untag, 0);
+	ret = rtl8372n_set_mxl_flood(ds);
 	if (ret)
-		goto fail_rollback;
+		goto rollback;
 
-	chip_data->dsa_tag_8021q_vid[vid] = true;
-	return 0;
+	/* A software bridge does not install customer VLAN memberships.
+	 * Leave C-tags transparent. S-VLAN filtering is always enforced.
+	 */
+	ret = rtl837x_reg_bits_write(priv, RTL8373_VLAN_CTRL_ADDR,
+				     RTL8373_VLAN_CTRL_CVLAN_FILTER_MASK, 0);
+	if (ret)
+		goto rollback;
 
-fail_rollback:
-	dev_err(priv->dev, "failed to add 8021q tag for port(%d) vid: %u\n", port, vid);
+	/* Activate stacking only once every user and RX filter is ready. */
+	ret = rtl837x_reg_write(priv, RTL8373_VS_UPLINK_PORT_ADDR, cpu);
+	if (!ret)
+		return 0;
 
-	if (flags & BRIDGE_VLAN_INFO_PVID)
-		rtl837x_reg_bits_write(priv, RTL8373_VS_PORT_DFLT_SVID_ADDR(port), 
-				  RTL8373_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(port), 0
-				);
+rollback:
+	rtl8372n_teardown_tag_8021q(ds);
 	return ret;
-}
-
-static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
-				       u16 vid)
-{
-	int ret;
-    struct rtl837x_priv *priv = ds->priv;
-	struct rtl8372n *chip_data = priv->chip_data;
-
-	struct rtl837x_vlan_4k vlan4k;
-	dev_dbg(priv->dev, "[%s]: port: %d, vid: %u\n", __func__, port, vid);
-
-	ret = priv->ops->get_vlan_4k(priv, vid, &vlan4k);
-	if (ret)
-		return ret;
-
-	vlan4k.member &= ~BIT(port);
-	vlan4k.untag &= ~BIT(port);
-
-	if (!vlan4k.member) {
-		vlan4k.vid = vid;
-		vlan4k.untag = 0;
-		vlan4k.fid = 0;
-	}
-
-	ret = priv->ops->set_vlan_4k(priv, &vlan4k);
-	if (ret) {
-		dev_err(priv->dev,
-			"failed to remove SVLAN %u\n",
-			vid);
-		return ret;
-	}
-
-	chip_data->dsa_tag_8021q_vid[vid] = false;
-
-	// Clean Port SVID
-	if (dsa_is_user_port(ds, port))
-		ret = rtl837x_reg_bits_write(priv, RTL8373_VS_PORT_DFLT_SVID_ADDR(port), 
-				  RTL8373_VS_PORT_DFLT_SVID_PORT_DFLT_SVID_MASK(port), 0
-				);
-	if (ret) {
-		dev_err(priv->dev,
-			"failed to clean port(%d) SVID %u\n",
-			port, vid);
-		return ret;
-	}
-
-	return 0;
 }
 
 static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
 					enum dsa_tag_protocol proto)
 {
+	struct rtl837x_priv *priv = ds->priv;
 	int ret;
-    struct rtl837x_priv *priv = ds->priv;
 
-	dev_dbg(priv->dev, "[%s]: proto: %d\n", __func__, proto);
-
-
-	switch (proto) {
-#ifdef CONFIG_NET_DSA_TAG_MXL_862XX_8021Q
-	case DSA_TAG_PROTO_MXL862_8021Q:
-		ret = rtl8372n_teardown_tag_rtl(ds);
-		if (ret)
-			return ret;
-		ret = rtl8372n_set_tag_8021q(ds);
-		if (ret)
-			return ret;
-		break;
-#endif
-	case DSA_TAG_PROTO_RTL8_4:
-		ret = rtl8372n_teardown_tag_8021q(ds);
-		if (ret)
-			return ret;
-		ret = rtl8372n_set_tag_rtl(ds);
-		if (ret)
-			return ret;
-		break;
-	default:
+	if (proto == priv->tag_proto)
+		return 0;
+	/* Only DT selection before DSA exposes the ports is safe. A live
+	 * change would also require draining PPE entries and bridge VLANs.
+	 */
+	if (ds->setup)
+		return -EBUSY;
+	if (!IS_ENABLED(CONFIG_NET_DSA_TAG_MXL862_8021Q) ||
+	    proto != DSA_TAG_PROTO_MXL862_8021Q)
 		return -EPROTONOSUPPORT;
-	}
-	priv->tag_proto = proto;
 
+	ret = rtl8372n_teardown_tag_rtl(ds);
+	if (ret)
+		return ret;
+	ret = rtl8372n_set_tag_8021q(ds);
+	if (ret)
+		return ret;
+
+	priv->tag_proto = proto;
 	return 0;
+}
+
+static bool rtl8372n_reserved_vid(struct rtl837x_priv *priv, u16 vid)
+{
+	return priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q && vid_is_dsa_8021q(vid);
 }
 
 static int rtl8372n_port_set_isolation(struct rtl837x_priv *priv, int port,
@@ -1365,7 +1290,8 @@ static int rtl8372n_fdb_update(struct dsa_switch *ds, int port,
 	u32 low, mid, high;
 	int ret;
 
-	if (vid > RTL8372N_VLAN_MAX || !is_valid_ether_addr(addr))
+	if (vid > RTL8372N_VLAN_MAX || rtl8372n_reserved_vid(priv, vid) ||
+	    !is_valid_ether_addr(addr))
 		return -EINVAL;
 
 	/* Unfiltered ports force FID 0. VLAN entries select IVL. */
@@ -1592,14 +1518,13 @@ static int rtl8372n_vlan_add(struct dsa_switch *ds, int port,
 			     struct netlink_ext_ack *extack)
 {
 	struct rtl837x_priv *priv = ds->priv;
-	struct rtl8372n *chip = priv->chip_data;
 
 	if (vlan->vid > RTL8372N_VLAN_MAX) {
 		NL_SET_ERR_MSG_MOD(extack, "VLAN ID not valid");
 		return -EINVAL;
 	}
-	if (chip->dsa_tag_8021q_vid[vlan->vid]) {
-		NL_SET_ERR_MSG_MOD(extack, "VLAN ID is used by DSA tag");
+	if (rtl8372n_reserved_vid(priv, vlan->vid)) {
+		NL_SET_ERR_MSG_MOD(extack, "VLAN IDs 3072-4095 are reserved for DSA service tags");
 		return -EINVAL;
 	}
 
@@ -1609,6 +1534,9 @@ static int rtl8372n_vlan_add(struct dsa_switch *ds, int port,
 static int rtl8372n_vlan_del(struct dsa_switch *ds, int port,
 			     const struct switchdev_obj_port_vlan *vlan)
 {
+	if (vlan->vid > RTL8372N_VLAN_MAX || rtl8372n_reserved_vid(ds->priv, vlan->vid))
+		return -EINVAL;
+
 	return rtl8372n_port_vlan_change(ds, port, vlan, false);
 }
 
@@ -1622,10 +1550,16 @@ rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
 			   bool *tx_fwd_offload,
 			   struct netlink_ext_ack *extack)
 {
-    struct rtl837x_priv *priv = ds->priv;
+	struct rtl837x_priv *priv = ds->priv;
 	struct dsa_port *dp;
 	unsigned int port_bitmap = 0;
 	int ret;
+
+	/* Each SVID reaches only one user port and the CPU. Leave dp->bridge
+	 * clear so DSA does not mark frames as forwarded by hardware.
+	 */
+	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q)
+		return -EOPNOTSUPP;
 
 	/* Loop over all other ports than the current one */
 	dsa_switch_for_each_user_port(dp, ds) {
@@ -2018,10 +1952,10 @@ static int rtl8372n_setup(struct dsa_switch *ds)
 		return ret;
 
 #if defined(RTL837X_PHY_PATCH)
-	if (priv->chip_ver == 2)
-	{
-		patch_phys_v008(priv, 0xf0);
-		patch_phys_v008_rls_lockmain(priv, 0xf0);
+	if (priv->chip_ver == 2) {
+		ret = patch_phys_v008(priv, 0xf0);
+		if (ret)
+			return ret;
 	}
 #endif
 
@@ -2190,24 +2124,13 @@ static int rtl8372n_setup(struct dsa_switch *ds)
 	if (ret)
 		return ret;
 
-	rtnl_lock();
-	switch (priv->tag_proto) {
-#ifdef CONFIG_NET_DSA_TAG_MXL_862XX_8021Q
-	case DSA_TAG_PROTO_MXL862_8021Q:
-		ret = rtl8372n_set_tag_8021q(ds);
-		break;
-#endif
-	case DSA_TAG_PROTO_RTL8_4:
-		ret = rtl8372n_set_tag_rtl(ds);
-		break;
-	default:
-		ret = -EPROTONOSUPPORT;
-	}
-	rtnl_unlock();
+	/* DSA applies any DT protocol override after setup under RTNL. */
+	priv->tag_proto = DSA_TAG_PROTO_RTL8_4;
+	ret = rtl837x_reg_write(priv, RTL8373_VS_UPLINK_PORT_ADDR, 0);
 	if (ret)
 		return ret;
 
-    return 0;
+	return rtl8372n_set_tag_rtl(ds);
 }
 
 static void rtl8372n_teardown(struct dsa_switch *ds)
@@ -2219,8 +2142,9 @@ static void rtl8372n_teardown(struct dsa_switch *ds)
 	if (priv->tag_proto == DSA_TAG_PROTO_RTL8_4) {
 		if (rtl8372n_teardown_tag_rtl(ds))
 			dev_err(priv->dev, "cannot disable RTL8_4 CPU tagging\n");
-	} else if (ds->tag_8021q_ctx) {
+	} else {
 		rtl8372n_teardown_tag_8021q(ds);
+		priv->tag_proto = DSA_TAG_PROTO_RTL8_4;
 	}
 }
 
@@ -2252,9 +2176,6 @@ static const struct dsa_switch_ops rtl8372n_switch_ops_mdio = {
 
 	.port_bridge_join = rtl8372n_port_bridge_join,
 	.port_bridge_leave = rtl8372n_port_bridge_leave,
-
-	.tag_8021q_vlan_add = rtl8372n_tag_8021q_vlan_add,
-	.tag_8021q_vlan_del = rtl8372n_tag_8021q_vlan_del,
 
 	.port_enable = rtl8372n_port_enable,
 	.port_disable = rtl8372n_port_disable

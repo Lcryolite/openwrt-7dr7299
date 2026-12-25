@@ -30,8 +30,25 @@ OpenWrt download and hash checks.
 The verification step checks the reviewed sources, both FITs, board layout,
 installed drivers, configuration and package versions. It writes a new
 `artifacts/` directory with the sysupgrade and recovery images, manifest,
-`config.buildinfo`, metadata and checksums. Keep the complete `.config`,
-signing keys and build outputs private.
+`config.buildinfo`, metadata, verified `dsa-tag-protocol`, HNAT counter
+decoder and checksums. Keep the complete `.config`, signing keys and build
+outputs private.
+
+### Seven-port routing
+
+The default image uses MTK tags on LAN1–2 and `mxl862_8021q` on LAN3–6
+and SFP. All seven ports can participate in HNAT for eligible unicast
+flows to and from the eth1 WAN. Keep the active ports of each switch on
+one unfiltered bridge. Linux bridges traffic between Realtek ports.
+Splitting a switch across bridges or enabling VLAN filtering returns
+that switch to software routing. Filtering a shared bridge affects both
+switches. Check `/sys/kernel/debug/hnat/hnat_stats` for the live GDMA
+targets and verify flow counters under load. Hardware validation is pending. See the
+[port checks and fallback build](docs/25.12-compatibility.md#mxl-acceptance-checks).
+
+For RTL8_4 local switching and software routing on LAN3–6 and SFP, build
+with `make -j4 TL_7DR7299_MXL=0 world` and verify with
+`bash scripts/verify-25.12.sh . rtl8-4-artifacts rtl8_4`.
 
 ## Source layout
 

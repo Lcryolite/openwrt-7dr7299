@@ -1,0 +1,27 @@
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -2681,7 +2681,15 @@
+ 
+ 	p->xmit = cpu_dp->tag_ops->xmit;
+ 
+-	user->features = conduit->vlan_features | NETIF_F_HW_TC;
++	/* MTK can parse its own switch tag, but the RTL8_4 header puts
++	 * 0x8899 in front of the inner EtherType. skb->protocol still
++	 * describes the inner packet on the conduit. Finish checksums
++	 * and segmentation on the user port before inserting the tag.
++	 */
++	user->vlan_features = conduit->vlan_features;
++	if (cpu_dp->tag_ops->proto == DSA_TAG_PROTO_RTL8_4)
++		user->vlan_features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
++	user->features = user->vlan_features | NETIF_F_HW_TC;
+ 	user->hw_features |= NETIF_F_HW_TC;
+ 	if (user->needed_tailroom)
+ 		user->features &= ~(NETIF_F_SG | NETIF_F_FRAGLIST);
+@@ -2770,7 +2778,6 @@
+ 	SET_NETDEV_DEV(user_dev, port->ds->dev);
+ 	SET_NETDEV_DEVLINK_PORT(user_dev, &port->devlink_port);
+ 	user_dev->dev.of_node = port->dn;
+-	user_dev->vlan_features = conduit->vlan_features;
+ 
+ 	p = netdev_priv(user_dev);
+ 	user_dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;

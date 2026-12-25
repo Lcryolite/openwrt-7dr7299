@@ -11,6 +11,9 @@ import zlib
 
 import libfdt
 
+drivers = ("rtl8372n_dsa", "mtkhnat", "mtk_warp", "mtk_wed", "mtk_pci",
+           "mtk_hwifi", "mt7992", "connac_if", "mt_wifi")
+
 
 def verify_wo(path, offset, dtb):
     tree = libfdt.FdtRo(dtb)
@@ -53,6 +56,7 @@ def check_build_path(name, data):
 def verify(path, recovery):
     raw = Path(path).read_bytes()
     fit = libfdt.FdtRo(raw)
+    modules = {}
     config = fit.getprop(fit.path_offset("/configurations"), "default").as_str()
     node = fit.path_offset("/configurations/" + config)
     images = {"kernel": "kernel-1", "fdt": "fdt-1"}
@@ -88,20 +92,38 @@ def verify(path, recovery):
             if b" (builder@buildhost) " not in kernel:
                 sys.exit(f"{path}: unexpected kernel build identity")
         elif role == "ramdisk":
-            check_build_path(name, lzma.decompress(data))
+            ramdisk = lzma.decompress(data)
+            check_build_path(name, ramdisk)
         elif role == "fdt":
             dtb = data
         elif role == "loadables":
-            verify_wo(path, start, dtb)
-            # Check diagnostics compiled from __FILE__ in the driver and C++ runtime.
-            for pattern in ("lib/modules/*/mt_wifi.ko", "usr/lib/libstdc++.so.*.*.*"):
-                binary = subprocess.check_output(["unsquashfs", "-cat", "-o", str(start), path, pattern])
-                if not binary:
-                    sys.exit(f"Missing {pattern}")
-                check_build_path(pattern, binary)
-    return dtb
+            root_offset = str(start)
+            verify_wo(path, root_offset, dtb)
+            pattern = "usr/lib/libstdc++.so.*.*.*"
+            binary = subprocess.check_output(["unsquashfs", "-cat", "-o", root_offset, path, pattern])
+            if not binary:
+                sys.exit(f"Missing {pattern}")
+            check_build_path(pattern, binary)
+
+    for driver in drivers:
+        module = f"lib/modules/6.12.123/{driver}.ko"
+        if recovery:
+            binary = subprocess.check_output(
+                ["cpio", "-i", "--quiet", "--to-stdout", module, "./" + module], input=ramdisk)
+        else:
+            binary = subprocess.check_output(["unsquashfs", "-cat", "-o", root_offset, path, module])
+        if not binary:
+            sys.exit(f"{path}: missing {module}")
+        check_build_path(module, binary)
+        modules[module] = hashlib.sha256(binary).digest()
+    return dtb, modules
 
 
 build_path = str(Path(sys.argv[3]).resolve()).encode() + b"/"
-if verify(sys.argv[1], False) != verify(sys.argv[2], True):
+board, normal = verify(sys.argv[1], False)
+rescue_board, rescue = verify(sys.argv[2], True)
+if board != rescue_board:
     sys.exit("Sysupgrade and recovery device trees differ")
+for module, digest in normal.items():
+    if rescue[module] != digest:
+        sys.exit(f"Sysupgrade and recovery differ for {module}")

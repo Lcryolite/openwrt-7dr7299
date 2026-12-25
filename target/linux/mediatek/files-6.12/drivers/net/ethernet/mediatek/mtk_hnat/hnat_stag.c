@@ -4,6 +4,7 @@
  * Author: Landen Chao <landen.chao@mediatek.com>
  */
 
+#include <linux/dsa/8021q.h>
 #include <linux/of_device.h>
 #include <net/netfilter/nf_flow_table.h>
 
@@ -56,6 +57,10 @@ int hnat_dsa_fill_stag(const struct net_device *netdev,
 	dp = dsa_port_from_netdev(ndev);
 	if (IS_ERR(dp))
 		return -ENODEV;
+	if (!netif_running(ndev) || !netif_carrier_ok(ndev))
+		return -ENETDOWN;
+	if (port_index != dp->index)
+		return -EINVAL;
 
 	entry->bfib1.vpm = 0;
 
@@ -63,7 +68,9 @@ int hnat_dsa_fill_stag(const struct net_device *netdev,
 		return -EINVAL;
 
 	if (IS_DSA_TAG_PROTO_8021Q(dp)) {
-		dsa_tag = port_index | GENMASK(11, 10);
+		if (port_index > 15 || dp->ds->index > 7)
+			return -EINVAL;
+		dsa_tag = dsa_tag_8021q_standalone_vid(dp);
 
 		if (entry->bfib1.vlan_layer) {
 			/* PPE entry can only be filled up to 2 VLAN layers,
@@ -73,7 +80,8 @@ int hnat_dsa_fill_stag(const struct net_device *netdev,
 				return -EINVAL;
 
 			/* The inner VLAN should be 802.1Q VLAN tag */
-			if (*sp_tag != ETH_P_8021Q)
+			if (*sp_tag != ETH_P_8021Q ||
+			    vid_is_dsa_8021q(*vlan1 & VLAN_VID_MASK))
 				return -EINVAL;
 			/* Move to inner VLAN if it's already set */
 			*vlan2 = *vlan1;
@@ -83,6 +91,8 @@ int hnat_dsa_fill_stag(const struct net_device *netdev,
 
 		entry->bfib1.vlan_layer += 1;
 	} else if (IS_DSA_TAG_PROTO_MTK(dp)) {
+		if (port_index >= 8)
+			return -EINVAL;
 		dsa_tag = BIT(port_index);
 
 		if (!entry->bfib1.vlan_layer) {

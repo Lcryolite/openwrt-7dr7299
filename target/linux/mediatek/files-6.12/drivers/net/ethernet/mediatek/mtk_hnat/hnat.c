@@ -247,7 +247,8 @@ void set_gmac_ppe_fwd(int port, int enable)
 	if (!eth || !eth->mac[gmac_id])
 		return;
 
-	if (enable && !mtk_rtl8_4_conduit(eth->netdev[gmac_id])) {
+	if (enable && !mtk_rtl8_4_conduit(eth->netdev[gmac_id]) &&
+	    !READ_ONCE(eth->mac[gmac_id]->dsa_ppe_bypass)) {
 #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
 		if (l4s_toggle)
 			cr_set_field(reg, GDM_ALL_FRC_MASK, BITS_GDM_ALL_FRC_P_TDMA);
@@ -812,7 +813,7 @@ static int hnat_roam_switchdev_event(struct notifier_block *nb,
 	struct hnat_roam_event *roam;
 	struct net_device *dev;
 
-	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE)
+	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE || !READ_ONCE(hook_toggle))
 		return NOTIFY_DONE;
 
 	dev = switchdev_notifier_info_to_dev(ptr);
@@ -1482,7 +1483,8 @@ static int hnat_hw_init(u32 ppe_id)
 	writel(0, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT); /* pdma */
 	/* writel(0x55555555, hnat_priv->ppe_base[ppe_id] + PPE_DFT_CPORT); */ /* qdma */
 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, TTL0_DRP, 0);
-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 1);
+	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN,
+		     !hnat_priv->dual_dsa);
 
 	/* setup caching */
 	__hnat_cache_ebl(ppe_id, 1);
@@ -1806,10 +1808,15 @@ int hnat_warm_init(void)
 	ASSERT_RTNL();
 	if (enabled)
 		hnat_quiesce_hooks();
+	/* synchronize_net() drained switchdev producers. Finish their table
+	 * walks before clearing the FOE and accounting tables.
+	 */
+	flush_work(&hnat_roam_work);
 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
 	hnat_neigh_update_cleanup();
 
-	hnat_mcast_ser_handle();
+	if (hnat_priv->pmcast)
+		hnat_mcast_ser_handle();
 
 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
 		hnat_flow_entry_teardown_all(ppe_id);
@@ -1896,7 +1903,12 @@ static int hnat_probe(struct platform_device *pdev)
 		goto err_out2;
 	}
 
-	hnat_priv->data = (struct mtk_hnat_data *)match->data;
+	hnat_priv->data = match->data;
+	/* The vendor MDB maps every lan* port to an MTK bit on GDMA1.
+	 * LAN3-6 and SFP require per-port tags on GDMA3 in both modes.
+	 * Leave replication to DSA and the bridge, including after FE reset.
+	 */
+	hnat_priv->dual_dsa = of_machine_is_compatible("tplink,tl-7dr7299-v1");
 
 	hnat_priv->dev = &pdev->dev;
 	np = hnat_priv->dev->of_node;
@@ -2098,9 +2110,12 @@ static int hnat_probe(struct platform_device *pdev)
 	/* Registration replays existing devices under RTNL. Publish the
 	 * hooks only after the device table and both notifiers are ready.
 	 */
-	err = register_netdevice_notifier(&nf_hnat_netdevice_nb);
+	err = register_switchdev_blocking_notifier(&hnat_dsa_nb);
 	if (err)
 		goto err_out;
+	err = register_netdevice_notifier(&nf_hnat_netdevice_nb);
+	if (err)
+		goto err_switchdev;
 	err = register_netevent_notifier(&nf_hnat_netevent_nb);
 	if (err)
 		goto err_netdev;
@@ -2108,7 +2123,7 @@ static int hnat_probe(struct platform_device *pdev)
 	if (err)
 		goto err_netevent;
 
-	if (hnat_priv->data->mcast) {
+	if (hnat_priv->data->mcast && !hnat_priv->dual_dsa) {
 		for (i = 0; i < CFG_PPE_NUM; i++)
 			hnat_mcast_enable(i);
 	}
@@ -2140,6 +2155,8 @@ err_netevent:
 	hnat_neigh_update_cleanup();
 err_netdev:
 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
+err_switchdev:
+	unregister_switchdev_blocking_notifier(&hnat_dsa_nb);
 err_out:
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_stop(i);
@@ -2159,6 +2176,7 @@ static void hnat_remove(struct platform_device *pdev)
 	hnat_api_deinit();
 	hnat_roaming_disable();
 	hnat_flow_entry_teardown_disable();
+	unregister_switchdev_blocking_notifier(&hnat_dsa_nb);
 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
 	hnat_neigh_update_cleanup();
@@ -2177,7 +2195,7 @@ static void hnat_remove(struct platform_device *pdev)
 	if (IS_HQOS_MODE && IS_GMAC1_MODE)
 		dev_remove_pack(&mtk_pack_type);
 
-	if (hnat_priv->data->mcast)
+	if (hnat_priv->pmcast)
 		hnat_mcast_disable();
 
 	for (i = 0; i < CFG_PPE_NUM; i++)

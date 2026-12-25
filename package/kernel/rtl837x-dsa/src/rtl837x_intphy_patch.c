@@ -873,7 +873,7 @@ static int data_ram_write_8b(struct rtl837x_priv *priv, int phy, u16 addr, u16 v
 	return 0;
 }
 
-int patch_phy_v008(struct rtl837x_priv *priv, int phy)
+static int patch_phy_v008(struct rtl837x_priv *priv, int phy, u16 *ready)
 {
 	int ret=0, ret1=0;
 	u16 tmp16;
@@ -881,6 +881,8 @@ int patch_phy_v008(struct rtl837x_priv *priv, int phy)
 	u16 ic_ver, fw_ver;
 
 	ret = uc1_sram_read_8b(priv, phy, 0x0005, &ic_ver);
+	if (ret)
+		return ret;
 	if (ic_ver != 2)
 		return 0;
 
@@ -898,7 +900,7 @@ int patch_phy_v008(struct rtl837x_priv *priv, int phy)
 
 	// wait patch ready
 	ret = read_poll_timeout(rtl837x_phy_bits_read_c45, ret1, 
-			  (tmp16==1)||(ret1),
+			  ret1 || tmp16 == 1,
 			  50, 250*1000, true,
 			  priv, phy, 31, 0xb800, 1<<6, &tmp16);
 	if (ret) return ret;
@@ -1009,7 +1011,7 @@ int patch_phy_v008(struct rtl837x_priv *priv, int phy)
 
 	// Wait patch ready==0
 	ret = read_poll_timeout(rtl837x_phy_bits_read_c45, ret1, 
-			  (tmp16==0)||(ret1),
+			  ret1 || tmp16 == 0,
 			  50, 250*1000, true,
 			  priv, phy, 31, 0xb800, 1<<6, &tmp16);
 	if (ret) return ret;
@@ -1021,7 +1023,7 @@ int patch_phy_v008(struct rtl837x_priv *priv, int phy)
 
 	// Wait pcs status == 1
 	ret = read_poll_timeout(rtl837x_phy_bits_read_c45, ret1, 
-			  (tmp16==1)||(ret1),
+			  ret1 || tmp16 == 1,
 			  50, 250*1000, true,
 			  priv, phy, 31, 0xa600, 0xff, &tmp16);
 	if (ret) return ret;
@@ -1101,10 +1103,11 @@ int patch_phy_v008(struct rtl837x_priv *priv, int phy)
 	ret = rtl837x_phy_bits_write_c45(priv, phy, 31, 0xa428, 1<<9, 0); 
 	if (ret) return ret;
 
+	*ready |= BIT(phy);
 	return 0;
 }
 
-int patch_phy_v008_rls_lockmain(struct rtl837x_priv *priv, int phy)
+static int patch_phy_v008_rls_lockmain(struct rtl837x_priv *priv, int phy)
 {
 	int ret=0, ret1=0;
 	u16 tmp16;
@@ -1115,7 +1118,7 @@ int patch_phy_v008_rls_lockmain(struct rtl837x_priv *priv, int phy)
 
 	// Wait pcs status != 1
 	ret = read_poll_timeout(rtl837x_phy_bits_read_c45, ret1, 
-			  (tmp16!=1)||(ret1),
+			  ret1 || tmp16 != 1,
 			  100, 1000*1000, true,
 			  priv, phy, 31, 0xa600, 0xff, &tmp16);
 	if (ret) return ret;
@@ -1129,34 +1132,36 @@ int patch_phy_v008_rls_lockmain(struct rtl837x_priv *priv, int phy)
 
 int patch_phys_v008(struct rtl837x_priv *priv, u16 phy_mask)
 {
-	int ret;
-	for (int p=0; p<8;p++)
-	{
-		if (!(phy_mask&BIT(p)))
+	int ret, err = 0;
+	u16 ready = 0;
+
+	for (int p = 0; p < 8; p++) {
+		if (!(phy_mask & BIT(p)))
 			continue;
 
-		ret = patch_phy_v008(priv, p);
-		if (ret)
-			dev_err(priv->dev, "Failed to apply patch_phy_v008 port(%d)\n", p);
+		err = patch_phy_v008(priv, p, &ready);
+		if (err) {
+			dev_err(priv->dev, "port %d: PHY patch failed (%d)\n", p, err);
+			break;
+		}
 	}
-	dev_info(priv->dev, "Apply patch_phy_v008 Finish\n");
-	return 0;
-}
 
-int patch_phys_v008_rls_lockmain(struct rtl837x_priv *priv, u16 phy_mask)
-{
-	int ret;
-	for (int p=0; p<8;p++)
-	{
-		if (!(phy_mask&BIT(p)))
+	/* Release completed PHYs even if a later port failed. This phase
+	 * also publishes the firmware version, so never run it on a PHY
+	 * that skipped or only partially received the patch.
+	 */
+	for (int p = 0; p < 8; p++) {
+		if (!(ready & BIT(p)))
 			continue;
 
 		ret = patch_phy_v008_rls_lockmain(priv, p);
-		if (ret)
-			dev_err(priv->dev, "Failed to apply patch_phys_v008_rls_lockmain port(%d) %d\n", p, ret);
+		if (ret) {
+			dev_err(priv->dev, "port %d: PHY patch release failed (%d)\n", p, ret);
+			if (!err)
+				err = ret;
+		}
 	}
-	dev_info(priv->dev, "Apply patch_phys_v008_rls_lockmain Finish\n");
-	return 0;
+	return err;
 }
 
 int patch_phy_v009(struct rtl837x_priv *priv, int phy)

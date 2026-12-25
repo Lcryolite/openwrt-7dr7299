@@ -324,10 +324,11 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			port@3 {
+			rtl8372n_cpu: port@3 {
 				reg = <3>;
 				label = "cpu";
 				ethernet = <&gmac2>;
+				dsa-tag-protocol = "rtl8_4";
 				phy-mode = "10gbase-r";
 
 				fixed-link {

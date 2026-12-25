@@ -28,6 +28,9 @@ expect "$factory" label Factory
 fdtget "$dtb" "$factory" read-only >/dev/null
 expect "$wifi" compatible mediatek,mt7992
 expect "$wifi" mediatek,mtd-eeprom "$(fdtget "$dtb" "$factory" phandle) 0"
+eeprom=$(fdtget "$dtb" /__symbols__ eeprom_factory_0)
+expect "$wifi" nvmem-cells "$(fdtget "$dtb" "$eeprom" phandle)"
+[[ $(fdtget -tx "$dtb" "$eeprom" reg) == "0 1e00" ]]
 
 wed=$(fdtget "$dtb" /__symbols__ wed)
 expect "$wed" wed_num 3
@@ -53,10 +56,16 @@ expect "$boot" compatible mediatek,wocpu_boot
 [[ $(fdtget -tx "$dtb" "$boot" reg) == "0 15194000 0 1000 0 15294000 0 1000 0 15394000 0 1000" ]]
 
 eth=$(fdtget "$dtb" /__symbols__ eth)
+for dev in "$eth" "$eth"/mac@{0,1,2}; do
+  expect "$dev" status okay
+done
 if fdtget -p "$dtb" "$eth" | grep -Fxq mediatek,wed; then
   echo "Ethernet must leave the WED instances to WARP" >&2
   exit 1
 fi
+gsw=$(fdtget "$dtb" /__symbols__ switch)
+expect "$gsw" dsa,member "0 0"
+expect "$gsw/ports/port@6" ethernet "$(fdtget "$dtb" "$eth/mac@0" phandle)"
 switch=$eth/mdio-bus/switch@1d
 expect "$(fdtget "$dtb" /__symbols__ gsw_port2)" label lan1
 expect "$(fdtget "$dtb" /__symbols__ gsw_port3)" label lan2
@@ -74,6 +83,26 @@ fdtget -tx "$dtb" "$switch" extra-init | awk '
   }
 ' || { echo "Unexpected RTL8372N LED polarity masks" >&2; exit 1; }
 expect "$switch/ports/port@3" ethernet "$(fdtget "$dtb" "$eth/mac@2" phandle)"
+tag=${3:-mxl862_8021q}
+expect "$switch/ports/port@3" dsa-tag-protocol "$tag"
+expect "$switch" dsa,member "1 0"
+hnat=$(fdtget "$dtb" /__symbols__ hnat)
+expect "$hnat" status okay
+expect "$hnat" mtketh-soc "$(fdtget "$dtb" "$eth" phandle)"
+expect "$hnat" mtketh-ppe-num 3
+expect "$hnat" mtketh-max-gmac 3
+expect "$hnat" mtketh-wan eth1
+expect "$hnat" mtketh-lan lan
+case "$tag" in
+  rtl8_4) expect "$hnat" mtketh-lan2 eth2 ;;
+  mxl862_8021q) expect "$hnat" mtketh-lan2 sfp ;;
+  *) echo "Unexpected DSA protocol $tag" >&2; exit 1 ;;
+esac
+kernel_config=$source_dir/build_dir/target-aarch64_cortex-a53_musl/linux-mediatek_filogic/linux-6.12.123/.config
+for symbol in MEDIATEK_NETSYS_V3 NET_DSA_TAG_MTK "NET_DSA_TAG_${tag^^}" DEBUG_FS; do
+  grep -Fx "CONFIG_$symbol=y" "$kernel_config"
+done
+grep -Fx 'CONFIG_NET_MEDIATEK_HNAT=m' "$kernel_config"
 expect "$switch/ports/port@3/fixed-link" speed 10000
 for port in 4 5 6 7; do
   expect "$switch/ports/port@$port" label "lan$((port - 1))"
@@ -88,10 +117,17 @@ read_image_file() {
 
 read_image_file etc/board.d/02_network | grep -A1 -F 'tplink,tl-7dr7299-v1)' |
   grep -F 'ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"'
+read_image_file etc/config/mtkhnat | awk '
+  $1 == "config" { global = ($2 == "global" && $3 == "global") }
+  global && $1 == "option" && $2 == "enable" { enabled = $3 }
+  END { exit enabled != 1 }
+' || { echo "HNAT must be enabled on first boot" >&2; exit 1; }
+read_image_file etc/modules.d/42-dsa-rtl837x | grep -Fx rtl8372n_dsa
+read_image_file etc/uci-defaults/99-hnat-detect | grep -F '/usr/share/hnat-detect/firewall.sh'
 l1=$(read_image_file etc/wireless/l1profile.dat)
 grep -Fx 'INDEX0=MT7992' <<< "$l1"
 grep -Fx 'INDEX0_EEPROM_offset=0x0' <<< "$l1"
-grep -Fx 'INDEX0_EEPROM_size=0x15c000' <<< "$l1"
+grep -Fx 'INDEX0_EEPROM_size=0x15c800' <<< "$l1"
 grep -Fx 'INDEX0_main_ifname=ra0;rai0' <<< "$l1"
 grep -Fx 'INDEX0_apcli_ifname=apcli;apclii' <<< "$l1"
 profile=/etc/wireless/mediatek/mt7992
@@ -110,7 +146,7 @@ read_image_file lib/wifi/mtwifi.uc | grep -Fx '        "noscan": 0,'
 for path in lib/wifi/mtwifi.uc usr/share/ucode/mtwifi/converter.uc; do
   read_image_file "$path" | cmp - "$source_dir/package/mtk/applications/mtwifi-cfg-ucode/files/$path"
 done
-for path in usr/share/ucode/hnat/{detect,utils/sysnet}.uc; do
+for path in usr/share/ucode/hnat/{detect,utils/sysnet,utils/fw4_parser}.uc; do
   read_image_file "$path" | cmp - "$source_dir/package/mtk/applications/hnat-detect/files/$path"
 done
 

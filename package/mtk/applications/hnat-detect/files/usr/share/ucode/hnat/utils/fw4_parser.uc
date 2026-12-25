@@ -126,6 +126,20 @@ export function zone_has_iface(zone, ifname) {
     return false;
 };
 
+/* netifd omits l3_device once the interface goes down. Match the name
+ * passed to pppd by ppp_generic_setup() in that case.
+ */
+export function pppoe_unit(zone, interfaces, ifname) {
+    if (!zone || !zone_has_iface(zone, ifname))
+        return null;
+    for (let iface in interfaces) {
+        if (iface.interface == ifname && iface.proto == 'pppoe')
+            return iface.l3_device || uci.cursor()?.get('network', ifname, 'pppname') ||
+                   `pppoe-${ifname}`;
+    }
+    return null;
+};
+
 export function pick_nat_zone(state, ifname) {
     let masq = filter(state.zones || [], z => z.masq || z.masq6);
     if (!length(masq)) return null;

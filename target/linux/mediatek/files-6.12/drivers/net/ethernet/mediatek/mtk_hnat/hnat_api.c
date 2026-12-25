@@ -5,6 +5,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/dsa/8021q.h>
 #include <linux/if_vlan.h>
 #include <linux/module.h>
 
@@ -606,13 +607,22 @@ static int hnat_entry_set_vlan(struct foe_entry *entry, void *data)
 	if (hnat_entry_vlan_fields(entry, &vlan1, &vlan2, &sp_tag))
 		return HNAT_FAIL;
 
+	/* A VID-only API cannot select another DSA port. Leave the FOE
+	 * unchanged rather than replacing the service tag with a user VID.
+	 */
+	if (entry->bfib1.vlan_layer && *sp_tag == ETH_P_8021Q &&
+	    vid_is_dsa_8021q(*vlan1 & VLAN_VID_MASK) &&
+	    hnat_entry_output(entry) == NR_GMAC3_PORT &&
+	    hnat_priv->eth->netdev[MTK_GMAC3_ID] &&
+	    netdev_uses_dsa(hnat_priv->eth->netdev[MTK_GMAC3_ID]))
+		return HNAT_FAIL;
+
 	vlan_layer = (d->vlan1 != 0) + (d->vlan2 != 0);
 	new_sp_tag = *sp_tag;
 
 	/* Update VIDs only, keep the existing TPID. sp_tag is the outer TPID,
 	 * the ethertype (untagged) or the MTK special tag (shares a layer with
 	 * vlan1, see hnat_dsa_fill_stag()).
-	 * NOTE: tag_8021q DSA is not handled.
 	 */
 	if (!eth_type_vlan(htons(*sp_tag))) {
 		if (!entry->bfib1.vlan_layer) {

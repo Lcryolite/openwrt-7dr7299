@@ -3483,10 +3483,13 @@ define Device/tplink_tl-7dr-common
   ARTIFACTS := preloader.bin bl31-uboot.fip
 endef
 
+# Use per-port service tags for PPE forwarding. Set to 0 for RTL8_4 switching.
+TL_7DR7299_MXL ?= 1
+
 define Device/tplink_tl-7dr7299-v1
   DEVICE_MODEL := TL-7DR7299
   DEVICE_VARIANT := v1
-  DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1
+  DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1$(if $(filter 1,$(TL_7DR7299_MXL)),-mxl)
   $(call Device/tplink_tl-7dr-common)
   DEVICE_DTS_LOADADDR := 0x47f00000
   KERNEL_LOADADDR := 0x48000000

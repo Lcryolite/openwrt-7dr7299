@@ -1095,6 +1095,7 @@ struct mtk_hnat {
 	u8 ppe_num;
 	u8 gmac_num;
 	u8 wan_dsa_port;
+	bool dual_dsa;
 	struct ppe_mcast_table *pmcast;
 
 	u32 foe_etry_num;
@@ -1140,6 +1141,7 @@ struct mtk_hnat {
 struct hnat_flow_entry {
 	struct hlist_node list;
 	struct foe_entry data;
+	unsigned long skb_id;
 	unsigned long last_update;
 	u32 generation;
 	u16 hash;
@@ -1494,6 +1496,18 @@ extern const struct of_device_id of_hnat_match[];
 extern struct mtk_hnat *hnat_priv;
 
 extern struct net_device *g_rx_ppdev;
+extern struct notifier_block hnat_dsa_nb;
+
+static inline int hnat_entry_output(const struct foe_entry *entry)
+{
+	if (IS_L2_BRIDGE(entry))
+		return entry->l2_bridge.iblk2.dp;
+	if (IS_IPV4_GRP(entry))
+		return entry->ipv4_hnapt.iblk2.dp;
+	if (IS_IPV6_GRP(entry))
+		return entry->ipv6_5t_route.iblk2.dp;
+	return -EINVAL;
+}
 
 static inline int hnat_entry_vlan_fields(struct foe_entry *entry, u16 **vlan1,
 					 u16 **vlan2, u16 **sp_tag)

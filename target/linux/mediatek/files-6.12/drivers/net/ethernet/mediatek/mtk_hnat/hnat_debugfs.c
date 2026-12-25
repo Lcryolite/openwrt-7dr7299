@@ -1331,9 +1331,37 @@ struct hnat_accounting *hnat_get_count(struct mtk_hnat *h, u32 ppe_id,
 }
 EXPORT_SYMBOL(hnat_get_count);
 
-#define PRINT_COUNT(m, acct) {if (acct) \
-		seq_printf(m, "bytes=%llu|packets=%llu|", \
-			   acct->bytes, acct->packets); }
+static void hnat_print_count(struct seq_file *m, const struct hnat_accounting *acct,
+			     const struct foe_entry *entry)
+{
+	if (!acct)
+		return;
+	seq_printf(m, "bytes=%llu|packets=%llu|", acct->bytes, acct->packets);
+
+#if defined(CONFIG_MEDIATEK_NETSYS_V3) && defined(CONFIG_NET_DSA)
+	/* The hardware key only identifies the GMAC. A keepalive may also
+	 * have been delivered to a DSA user on that same conduit.
+	 */
+	if (entry_hnat_is_bound(entry)) {
+		int iif = READ_ONCE(acct->iif);
+		struct net_device *dev;
+		int port;
+
+		if (!iif)
+			return;
+		guard(rcu)();
+		dev = dev_get_by_index_rcu(&init_net, iif);
+		if (!dev)
+			return;
+		port = hnat_dsa_get_port(&dev);
+		if (port >= 0 &&
+		    ((entry->bfib1.sp == NR_GMAC1_PORT && dev == hnat_priv->eth->netdev[MTK_GMAC1_ID]) ||
+		     (entry->bfib1.sp == NR_GMAC3_PORT && dev == hnat_priv->eth->netdev[MTK_GMAC3_ID])))
+			seq_printf(m, "ka_dsa_port=%d|", port);
+	}
+#endif
+}
+
 static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 {
 	struct mtk_hnat *h = hnat_priv;
@@ -1367,7 +1395,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv4_hnapt.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv4_hnapt.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%pI4(sp=%d)->DIP=%pI4(dp=%d)=>NSIP=%pI4(sp=%d)->NDIP=%pI4(dp=%d)|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d|dscp=%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -1396,7 +1424,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv4_hnapt.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv4_hnapt.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%pI4->DIP=%pI4=>NSIP=%pI4->NDIP=%pI4|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d|dscp=%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -1426,7 +1454,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv6_5t_route.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv6_5t_route.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%08x:%08x:%08x:%08x(sp=%d)->DIP=%08x:%08x:%08x:%08x(dp=%d)|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d|dscp=%d\n",
 				   entry, ppe_id, ei(entry, end), es(entry), pt(entry),
@@ -1458,7 +1486,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv6_5t_route.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv6_5t_route.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%08x:%08x:%08x:%08x->DIP=%08x:%08x:%08x:%08x|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d|dscp=%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -1491,7 +1519,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv6_6rd.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv6_6rd.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%08x:%08x:%08x:%08x(sp=%d)->DIP=%08x:%08x:%08x:%08x(dp=%d)|TSIP=%pI4->TDIP=%pI4|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d|dscp=%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -1529,7 +1557,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv6_hnapt.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv6_hnapt.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 
 			if (entry->ipv6_hnapt.eg_ipv6_dir == IPV6_SNAT) {
 				seq_printf(m,
@@ -1602,7 +1630,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv6_hnapt.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv6_hnapt.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 
 			if (entry->ipv6_hnapt.eg_ipv6_dir == IPV6_SNAT) {
 				seq_printf(m,
@@ -1665,7 +1693,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u16 *)&new_h_dest[4]) =
 				swab16(entry->l2_bridge.new_dmac_lo);
 
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|smac=%pM->dmac=%pM=>nsmac=%pM->ndmac=%pM|eth=0x%04x|sp_tag=%04x|info1=0x%x|info2=0x%x|vlan1=%d=>%d|vlan2=%d=>%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -1698,7 +1726,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv4_dslite.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv4_dslite.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%pI4->DIP=%pI4|TSIP=%08x:%08x:%08x:%08x->TDIP=%08x:%08x:%08x:%08x|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -1733,7 +1761,7 @@ static int __hnat_debug_show(struct seq_file *m, void *private, u32 ppe_id)
 			*((u32 *)h_dest) = swab32(entry->ipv4_mape.dmac_hi);
 			*((u16 *)&h_dest[4]) =
 				swab16(entry->ipv4_mape.dmac_lo);
-			PRINT_COUNT(m, acct);
+			hnat_print_count(m, acct, entry);
 			seq_printf(m,
 				   "addr=0x%p|ppe=%d|index=%d|state=%s|type=%s|prot=%d|SIP=%pI4(sp=%d)->DIP=%pI4(dp=%d)=>NSIP=%pI4(sp=%d)->NDIP=%pI4(dp=%d)|TSIP=%08x:%08x:%08x:%08x->TDIP=%08x:%08x:%08x:%08x|smac=%pM->dmac=%pM|sp_tag=0x%04x|info1=0x%x|info2=0x%x|vlan1=%d|vlan2=%d\n",
 				   entry, ppe_id, ei(entry, end),
@@ -2338,6 +2366,28 @@ static int __hnat_stats_read(struct seq_file *m, void *private, u32 ppe_id)
 	return 0;
 }
 
+static const char *hnat_gdma_target(u32 cfg)
+{
+	switch (cfg & GDM_ALL_FRC_MASK) {
+	case BITS_GDM_ALL_FRC_P_CPU_PDMA:
+		return "PDMA";
+	case BITS_GDM_ALL_FRC_P_PPE:
+		return "PPE0";
+#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+	case BITS_GDM_ALL_FRC_P_PPE1:
+		return "PPE1";
+	case BITS_GDM_ALL_FRC_P_PPE2:
+		return "PPE2";
+	case BITS_GDM_ALL_FRC_P_TDMA:
+		return "TDMA";
+#endif
+	case BITS_GDM_ALL_FRC_P_DISCARD:
+		return "DROP";
+	default:
+		return "OTHER";
+	}
+}
+
 static int hnat_stats_read(struct seq_file *m, void *private)
 {
 	int i;
@@ -2346,6 +2396,20 @@ static int hnat_stats_read(struct seq_file *m, void *private)
 
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		__hnat_stats_read(m, private, i);
+	}
+
+	/* The configured PPE index survives fallback. Report the actual
+	 * hardware forwarding targets separately from per-PPE counts.
+	 */
+	if (hnat_priv->dual_dsa) {
+		static const u32 regs[] = { GDMA1_FWD_CFG, GDMA2_FWD_CFG, GDMA3_FWD_CFG };
+
+		seq_printf(m, "hooks=%d\n", READ_ONCE(hook_toggle));
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			u32 cfg = readl(hnat_priv->fe_base + regs[i]);
+
+			seq_printf(m, "GDMA%d=%s\n", i + 1, hnat_gdma_target(cfg));
+		}
 	}
 
 	return 0;
@@ -4480,16 +4544,18 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 			    &hnat_stats_fops);
 	debugfs_create_file("hnat_setting", 0444, root, h,
 			    &hnat_setting_fops);
-	debugfs_create_file("mcast_table", 0444, root, h,
-			    &hnat_mcast_fops);
 	debugfs_create_file("hook_toggle", 0444, root, h,
 			    &hnat_hook_toggle_fops);
-	debugfs_create_file("mcast_hook_toggle", 0444, root, h,
-			    &hnat_mcast_hook_toggle_fops);
-	debugfs_create_file("mcast_blist", 0444, root, h,
-			    &hnat_mcast_blist_fops);
-	debugfs_create_file("mcast_member", 0444, root, h,
-			    &hnat_mcast_member_fops);
+	if (h->pmcast) {
+		debugfs_create_file("mcast_table", 0444, root, h,
+				    &hnat_mcast_fops);
+		debugfs_create_file("mcast_hook_toggle", 0444, root, h,
+				    &hnat_mcast_hook_toggle_fops);
+		debugfs_create_file("mcast_blist", 0444, root, h,
+				    &hnat_mcast_blist_fops);
+		debugfs_create_file("mcast_member", 0444, root, h,
+				    &hnat_mcast_member_fops);
+	}
 	debugfs_create_file("mape_toggle", 0444, root, h,
 			    &hnat_mape_toggle_fops);
 	debugfs_create_file("qos_toggle", 0444, root, h,

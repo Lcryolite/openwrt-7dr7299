@@ -180,7 +180,7 @@ if (lan_name) {
 }
 
 /* PPD (Ping-Pong Device) selection (must be an exact GMAC root):
- * - Source zone is switch ports -> PPD = switch's GMAC root
+ * - Prefer the native MTK conduit for mixed bridges regardless of brif order.
  * - Source zone is PHY -> PPD = that PHY's GMAC root
  * - Source zone is PHY + switch ports -> prefer switch GMAC root
  * - Multiple PHY roots -> use the first GMAC endpoint in the source zone
@@ -189,7 +189,8 @@ if (lan_name) {
 let lan_ports = filter(lan_eps, dev => sysnet.is_switch_port_on_gmac(dev, roots));
 let ppd_name = null;
 if (length(lan_ports)) {
-	ppd_name = sysnet.resolve_gmac_endpoint(lan_ports[0], roots);
+	let conduits = uniq(map(lan_ports, dev => sysnet.resolve_gmac_endpoint(dev, roots)));
+	ppd_name = filter(conduits, dev => sysnet.dsa_tag_protocol(dev) == 'mtk')[0] || conduits[0];
 } else {
 	ppd_name = filter(lan_eps, dev => index(roots, dev) >= 0)[0] || null;
 }
@@ -251,8 +252,8 @@ function run_command(cmd) {
 
 /* Apply:
  * - Write resolved GMAC attributes and execute queued Rx PPD commands.
- * - Suspend enabled hooks during updates, then restore their original state.
- * - Report failed operations. Applied changes are not rolled back.
+ * - Resume previously enabled hooks only after all changes are verified.
+ * - Leave partial updates in software until an operator verifies recovery.
  */
 let hook_state = debugfs.hook_toggle.read();
 if (hook_state != 'enabled' && hook_state != 'disabled') {
@@ -283,51 +284,50 @@ if (lan_name) {
 	}
 }
 
-if (!length(changes) && !length(rx_ppd_cmd))
-	exit(0);
+if (!length(changes) && !length(rx_ppd_cmd)) {
+	/* A retained PPP unit can lose its channel without NETDEV_GOING_DOWN.
+	 * Invalidate both directions even when the GMAC mapping is unchanged.
+	 */
+	if (hook_state != 'enabled' || ACTION != 'ifdown' ||
+	    !sysnet.is_up_ppp(fw4.pppoe_unit(nat_zone, network.interface, INTERFACE)))
+		exit(0);
+}
 
-let failed = false;
 /* Disable enabled hooks to clear stale FOE entries before applying changes. */
-if (hook_state == 'enabled') {
-	if (!debugfs.hook_toggle.write('0'))
-		failed = true;
+if (hook_state == 'enabled' && !debugfs.hook_toggle.write('0'))
+	exit(1);
+
+function update_failed() {
+	if (hook_state == 'enabled')
+		log.error('HNAT hooks left disabled. Retry firewall reload and verify mappings before manually enabling hooks.');
+	exit(1);
 }
 
-if (!failed) {
-	/* Apply GMAC attribute changes. */
-	for (let change in changes) {
-		if (!debugfs[change.key].write(change.value)) {
-			log.error(`cannot apply HNAT ${change.key}`);
-			failed = true;
-		}
-	}
-
-	/* Apply Rx PPD commands in dependency order. */
-	for (let cmd in rx_ppd_cmd) {
-		if (!run_command(cmd)) {
-			failed = true;
-			break;
-		}
-	}
-
-	/* Verify the final Rx PPD bridge and link state. */
-	if (length(rx_ppd_cmd)) {
-		if (sysnet.get_master(RX_PPD_NAME) != rx_ppd_bridge) {
-			log.error('Rx PPD bridge did not match the requested configuration');
-			failed = true;
-		} else if (rx_ppd_bridge && !sysnet.is_up(RX_PPD_NAME)) {
-			log.error('Rx PPD is not UP on the target bridge');
-			failed = true;
-		} else {
-			log.info(`ext devices: ${ext_devs}, ${RX_PPD_NAME} bridge: ${rx_ppd_bridge || '(none)'}`);
-		}
+for (let change in changes) {
+	if (!debugfs[change.key].write(change.value)) {
+		log.error(`cannot apply HNAT ${change.key}`);
+		update_failed();
 	}
 }
 
-/* Restore the initial hook state even when an update failed. */
-if (hook_state == 'enabled') {
-	if (!debugfs.hook_toggle.write('1'))
-		failed = true;
+/* Apply Rx PPD commands in dependency order. */
+for (let cmd in rx_ppd_cmd)
+	if (!run_command(cmd))
+		update_failed();
+
+if (length(rx_ppd_cmd)) {
+	if (sysnet.get_master(RX_PPD_NAME) != rx_ppd_bridge) {
+		log.error('Rx PPD bridge did not match the requested configuration');
+		update_failed();
+	}
+	if (rx_ppd_bridge && !sysnet.is_up(RX_PPD_NAME)) {
+		log.error('Rx PPD is not UP on the target bridge');
+		update_failed();
+	}
+	log.info(`ext devices: ${ext_devs}, ${RX_PPD_NAME} bridge: ${rx_ppd_bridge || '(none)'}`);
 }
 
-exit(failed ? 1 : 0);
+if (hook_state == 'enabled' && !debugfs.hook_toggle.write('1'))
+	exit(1);
+
+exit(0);

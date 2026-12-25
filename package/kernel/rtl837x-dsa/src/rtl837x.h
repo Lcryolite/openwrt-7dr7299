@@ -227,7 +227,6 @@ extern int rtl837x_serdes_set_mode(struct rtl837x_priv *priv, u8 sds_idx, rtk_sd
 
 #if defined(RTL837X_PHY_PATCH)
 extern int patch_phys_v008(struct rtl837x_priv *priv, u16 phy_mask);
-extern int patch_phys_v008_rls_lockmain(struct rtl837x_priv *priv, u16 phy_mask);
 extern int patch_phys_v009(struct rtl837x_priv *priv, u16 phy_mask);
 extern int patch_phys_v009_rls_lockmain(struct rtl837x_priv *priv, u16 phy_mask);
 #endif

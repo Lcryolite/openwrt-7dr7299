@@ -57,6 +57,11 @@ export function is_up(dev) {
     return !!(int(fs.readfile(net_path(dev, 'flags')), 16) & 1);
 };
 
+export function is_up_ppp(dev) {
+    return !!dev && index(dev, '/') < 0 &&
+        int(fs.readfile(net_path(dev, 'type'))) == 512 /* ARPHRD_PPP */ && is_up(dev);
+};
+
 export function get_master(dev) {
     let link = fs.readlink(net_path(dev, 'master'));
     return link ? fs.basename(link) : null;
@@ -147,6 +152,11 @@ export function resolve_gmac_endpoint(dev, roots) {
     return null;
 };
 
+export function dsa_tag_protocol(root) {
+    let tag = fs.readfile(net_path(root, 'dsa/tagging'));
+    return tag == null ? null : trim(tag);
+};
+
 /*
  * Map an upper device to physical devices.
  * - bridge: resolve physical devices respectively
@@ -163,16 +173,16 @@ export function resolve_endpoints(dev, roots, depth) {
         return uniq(merge(...map(mem, m => resolve_endpoints(m, roots, depth + 1))));
     }
 
-    /* The external switch bypasses the PPE. Never select its conduit
-     * for ping-pong traffic, even when it is first in brif. Keep all
-     * GMAC roots visible to resolve_ext_devices() to prevent loops.
+    /* Only the DSA user device identifies the MxL destination port.
+     * Keep unsupported conduits visible to resolve_ext_devices() to
+     * avoid treating a local GMAC as an external interface.
      */
     let root = resolve_gmac_endpoint(dev, roots);
     if (root) {
-        let tag = fs.readfile(net_path(root, 'dsa/tagging'));
+        let tag = dsa_tag_protocol(root);
         if (tag == null)
             return root == dev ? [ dev ] : [];
-        return trim(tag) == 'mtk' ? [ dev ] : [];
+        return tag == 'mtk' || (tag == 'mxl862_8021q' && root != dev) ? [ dev ] : [];
     }
 
     let lowers = get_lower_devs(dev);

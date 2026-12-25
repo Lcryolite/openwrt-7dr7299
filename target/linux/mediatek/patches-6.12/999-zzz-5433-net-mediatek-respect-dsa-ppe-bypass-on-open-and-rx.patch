@@ -1,0 +1,93 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1924,6 +1924,7 @@
+ 	int				hwlro_ip_cnt;
+ 	unsigned int			syscfg0;
+ 	struct notifier_block		device_notifier;
++	bool				dsa_ppe_bypass;
+ 	u8				dsa_queue_base;
+ 	u8				dsa_port_rank[MTK_DSA_USER_PORT_MAX];
+ 	int				dsa_port_speed[MTK_DSA_USER_PORT_MAX];
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2921,7 +2921,7 @@
+ 		u32 sport = 0;
+ 		u16 cdrt = 0;
+ 		int mac = 0;
+-		bool to_ppd = false, rtl8_4;
++		bool to_ppd = false, ppe_bypass;
+ 
+ 		/* The release paths below hand the descriptor back with the
+ 		 * buffer it still holds, so only overwrite its address when
+@@ -2979,7 +2979,12 @@
+ 
+ 		if (!netdev)
+ 			netdev = eth->netdev[mac];
+-		rtl8_4 = mtk_rtl8_4_conduit(netdev);
++		/* QDMA reinjection and WDMA returns can borrow mac 0. Keep
++		 * their PPE metadata when the native switch is on PDMA.
++		 */
++		ppe_bypass = mtk_rtl8_4_conduit(netdev) ||
++			     (sport == PSE_GDM_PORT(mac) &&
++			      READ_ONCE(eth->mac[mac]->dsa_ppe_bypass));
+ 		ppe_idx = eth->mac[mac]->ppe_idx;
+ 		/* NPU tunnel decap: CLS steers the packet to NPU, and NPU
+ 		 * forwards it to the PPE that matches the ingress GMAC
+@@ -3086,7 +3091,7 @@
+ 			skb_hnat_alg(skb) = 0;
+ 			skb_hnat_filled(skb) = 0;
+ 			skb_hnat_set_cdrt(skb, cdrt);
+-			skb_hnat_magic_tag(skb) = rtl8_4 ? 0 : HNAT_MAGIC_TAG;
++			skb_hnat_magic_tag(skb) = ppe_bypass ? 0 : HNAT_MAGIC_TAG;
+ 			skb_hnat_set_tops(skb, 0);
+ 			skb_hnat_set_is_decap(skb, 0);
+ 			skb_hnat_set_is_decrypt(skb, (skb_hnat_cdrt(skb) ? 1 : 0));
+@@ -3143,7 +3148,7 @@
+ 			/* RTL8_4 goes directly to PDMA. There is no PPE flow
+ 			 * index to hash. Let RPS dissect the inner protocol.
+ 			 */
+-			hash = rtl8_4 ? MTK_RXD5_FOE_ENTRY :
++			hash = ppe_bypass ? MTK_RXD5_FOE_ENTRY :
+ 				trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
+ 			if (hash != MTK_RXD5_FOE_ENTRY)
+ 				skb_set_hash(skb, jhash_1word(hash, 0),
+@@ -5279,7 +5284,8 @@
+ 			else
+ 				gdm_config = soc->reg_map->gdma_to_ppe[target_mac->ppe_idx];
+ 
+-			if (mtk_rtl8_4_conduit(eth->netdev[i]))
++			if (mtk_rtl8_4_conduit(eth->netdev[i]) ||
++			    READ_ONCE(target_mac->dsa_ppe_bypass))
+ 				gdm_config = MTK_GDMA_TO_PDMA;
+ 			else if (eth->l4s_toggle)
+ 				gdm_config = MTK_GDMA_TO_TDMA;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -11,6 +11,7 @@
+ #include <linux/pcs/pcs-mtk-usxgmii.h>
+ #include <linux/phylink.h>
+ #include <linux/proc_fs.h>
++#include <linux/rtnetlink.h>
+ 
+ #include "mtk_eth_soc.h"
+ #include "mtk_eth_dbg.h"
+@@ -2776,9 +2777,19 @@
+ 		val = i;
+ 	}
+ 
++	/* Serialize the override with DSA bridge and VLAN transitions. */
++	if (!rtnl_trylock())
++		return -EBUSY;
++	if (mtk_rtl8_4_conduit(eth->netdev[gmac_id]) ||
++	    READ_ONCE(mac->dsa_ppe_bypass)) {
++		rtnl_unlock();
++		return -EBUSY;
++	}
++
+ 	mac->ppe_idx = val;
+ 	gdm_config = eth->l4s_toggle ? MTK_GDMA_TO_TDMA : gdma_to_ppe[val];
+ 	mtk_m32(eth, 0xffff, gdm_config, MTK_GDMA_FWD_CFG(mac->id));
++	rtnl_unlock();
+ 
+ 	return count;
+ }
