@@ -86,8 +86,11 @@ def main():
     patches = Path(__file__).resolve().parents[1] / "patches/25.12"
     bmc = patches.parent / "6.6/mt_hwifi/070-mt_hwifi-skip-wed-hnat-hook-on-bmc-tx.patch"
     files["package/mtk/drivers/mt_wifi7/patches/028-skip-wed-on-bmc-tx.patch"] = bmc.read_text()
-    switch_patch = "003-sfp-poll-and-vlan-state.patch"
-    files[f"{DSA}/patches/{switch_patch}"] = (patches / switch_patch).read_text()
+    warp = "010-warp-wed-instance-config.patch"
+    files[f"package/mtk/drivers/warp/patches/{warp}"] = (patches / warp).read_text()
+    for name in ("003-sfp-poll-and-vlan-state.patch", "004-bridge-join-rollback.patch",
+                 "005-mdio-and-vlan-errors.patch"):
+        files[f"{DSA}/patches/{name}"] = (patches / name).read_text()
     for name in ("999-zzz-5400-7992-factory.patch", "999-zzz-5401-dsa-special-tag.patch",
                  "999-zzz-5402-hnat-device-refs.patch"):
         files[f"{SOC}/patches-6.12/{name}"] = (patches / name).read_text()

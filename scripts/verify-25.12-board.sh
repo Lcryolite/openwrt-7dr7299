@@ -28,6 +28,13 @@ fdtget "$dtb" "$factory" read-only >/dev/null
 expect "$wifi" compatible mediatek,mt7992
 expect "$wifi" mediatek,mtd-eeprom "$(fdtget "$dtb" "$factory" phandle) 0"
 
+wed=$(fdtget "$dtb" /__symbols__ wed)
+expect "$wed" wed_num 3
+expect "$wed" pci_slot_map "0 1 2"
+expect "$wed" compatible mediatek,wed
+expect "$(fdtget "$dtb" /__symbols__ wed1)" compatible mediatek,wed2
+expect "$(fdtget "$dtb" /__symbols__ wed2)" compatible mediatek,wed3
+
 eth=$(fdtget "$dtb" /__symbols__ eth)
 switch=$eth/mdio-bus/switch@1d
 expect "$(fdtget "$dtb" /__symbols__ gsw_port2)" label lan1
@@ -49,8 +56,21 @@ read_image_file() {
 
 read_image_file etc/board.d/02_network | grep -A1 -F 'tplink,tl-7dr7299-v1)' |
   grep -F 'ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"'
-read_image_file etc/wireless/l1profile.dat | grep -Fx 'INDEX0_EEPROM_offset=0x0'
-read_image_file etc/wireless/l1profile.dat | grep -Fx 'INDEX0_EEPROM_size=0x15c000'
-read_image_file etc/wireless/mediatek/mt7992.1.dat | grep -Fx 'WHNAT=1'
+l1=$(read_image_file etc/wireless/l1profile.dat)
+grep -Fx 'INDEX0=MT7992' <<< "$l1"
+grep -Fx 'INDEX0_EEPROM_offset=0x0' <<< "$l1"
+grep -Fx 'INDEX0_EEPROM_size=0x15c000' <<< "$l1"
+grep -Fx 'INDEX0_main_ifname=ra0;rai0' <<< "$l1"
+grep -Fx 'INDEX0_apcli_ifname=apcli;apclii' <<< "$l1"
+profile=/etc/wireless/mediatek/mt7992
+grep -Fx "INDEX0_profile_path=$profile.1.dat" <<< "$l1"
+wrapper=$(read_image_file "${profile#/}.1.dat")
+grep -Fx 'WHNAT=1' <<< "$wrapper"
+for band in 0 1; do
+  path=$profile.b$band.dat
+  grep -Fx "BN${band}_profile_path=$path" <<< "$wrapper"
+  mode=$((22 + band))
+  read_image_file "${path#/}" | grep -E "^WirelessMode=$mode(;$mode)*$"
+done
 read_image_file etc/modules.d/66-mt7992 | grep -F 'mt7992 option_type=5 rro_mode=4'
 read_image_file lib/wifi/mtwifi.uc | grep -A1 -F '"type": "mtwifi"' | grep -F '"disabled": "1"'
