@@ -1,15 +1,22 @@
 #!/bin/sh
 base=/mnt/data/router-data
+state=$base/oxidns-state
+rules=$base/oxidns
+
+mounted_device() {
+  awk '$2 == "/mnt/data" && $3 == "ext4" && $4 ~ /^rw,/ { print $1 }' /proc/mounts
+}
 
 ready() {
-  dev=$(awk '$2 == "/mnt/data" && $3 == "ext4" { print $1 }' /proc/mounts)
+  local uuid dir db
+  dev=$(mounted_device)
   [ -n "$dev" ] || return 1
   uuid=$(uci -q get fstab.geodata.uuid) || return 1
-  block info "$dev" | grep -Fq " UUID=\"$uuid\"" || return 1
-  for dir in "$base" "$base/nikki" "$base/oxidns"; do
+  [ -n "$uuid" ] && block info "$dev" | grep -Fq " UUID=\"$uuid\"" || return 1
+  for dir in "$base" "$base/nikki" "$rules"; do
     [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
   done
-  for db in "$base/nikki/geoip.metadb" "$base/nikki/GeoSite.dat" "$base/oxidns/geosite.dat"; do
+  for db in "$base/nikki/geoip.metadb" "$base/nikki/GeoSite.dat" "$rules/geosite.dat"; do
     [ -f "$db" ] && [ -s "$db" ] && [ ! -L "$db" ] || return 1
   done
 }
@@ -17,7 +24,6 @@ ready() {
 link_db() {
   local src="$base/$1" dest="$2"
   [ "$(readlink "$dest")" = "$src" ] && return 0
-  # A LuCI restore can install a regular file over the link.
   if [ -L "$dest" ] || { [ -e "$dest" ] && ! cmp -s "$dest" "$src"; }; then
     logger -t geo-usb "Refusing to overwrite conflicting database: $dest"
     return 1
@@ -25,8 +31,64 @@ link_db() {
   mkdir -p "${dest%/*}" && ln -sf "$src" "$dest"
 }
 
+# Resolve old single-file links and identical restored files before switching
+# the directory. Never merge two different SQLite databases or WAL sets.
+link_dir() {
+  local src="$1" dest="$2" file target
+  [ "$(readlink "$dest")" = "$src" ] && return 0
+  [ ! -L "$dest" ] || return 1
+  if [ -d "$dest" ]; then
+    set --
+    for file in "$dest"/* "$dest"/.[!.]* "$dest"/..?*; do
+      [ -e "$file" ] || [ -L "$file" ] || continue
+      # Never remove local SQLite state, unknown files or hidden entries.
+      [ "$src" = "$rules" ] || return 1
+      case "${file##*/}" in geosite.dat|adguard.txt|awavenue.txt) ;; *) return 1 ;; esac
+      target="$src/${file##*/}"
+      [ -f "$target" ] && [ ! -L "$target" ] || return 1
+      if [ -L "$file" ]; then
+        [ "$(readlink "$file")" = "$target" ] || return 1
+      else
+        [ -f "$file" ] && cmp -s "$file" "$target" || return 1
+      fi
+      set -- "$@" "$file"
+    done
+    for file in "$@"; do
+      rm "$file" || return 1
+    done
+    rmdir "$dest" || return 1
+  fi
+  mkdir -p "${dest%/*}" && ln -s "$src" "$dest"
+}
+
+prepare_oxidns() {
+  local file
+  [ ! -L "$state" ] || return 1
+  [ -d "$state" ] || mkdir -m 700 "$state" || return 1
+  for file in "$state"/queries.db* "$state/cache.dump" "$rules"/*; do
+    [ ! -L "$file" ] || return 1
+    [ ! -e "$file" ] || [ -f "$file" ] || return 1
+  done
+  if [ -e "$state/queries.db-wal" ] || [ -e "$state/queries.db-shm" ]; then
+    [ -s "$state/queries.db" ] || return 1
+  fi
+  for file in adguard.txt awavenue.txt; do
+    [ -f "$rules/$file" ] && [ -s "$rules/$file" ] || return 1
+  done
+  link_dir "$state" /srv/oxidns && link_dir "$rules" /etc/oxidns/rules
+}
+
 online() {
-  ready && pidof oxidns >/dev/null && pidof mihomo >/dev/null
+  local device
+  pidof oxidns >/dev/null && pidof mihomo >/dev/null || return 1
+  [ "$(readlink /srv/oxidns)" = "$state" ] &&
+    [ "$(readlink /etc/oxidns/rules)" = "$rules" ] || return 1
+  # UDP port 5335 must be bound, including on dual-stack listeners.
+  grep -Eqs '^[[:space:]]*[0-9]+: +[[:xdigit:]]+:14D7 ' /proc/net/udp /proc/net/udp6 || return 1
+  # The UUID was validated before starting the services. Avoid probing the
+  # block device on every poll.
+  read -r device < /tmp/geo-usb.device || return 1
+  [ -n "$device" ] && [ "$(mounted_device)" = "$device" ]
 }
 
 case "$1" in
@@ -38,24 +100,23 @@ case "$1" in
         link_db nikki/geoip.metadb /etc/nikki/run/geoip.metadb &&
           link_db nikki/GeoSite.dat /etc/nikki/run/GeoSite.dat
         ;;
-      oxidns) link_db oxidns/geosite.dat /etc/oxidns/rules/geosite.dat ;;
+      oxidns)
+        prepare_oxidns || {
+          logger -t geo-usb "Check USB rules, state and conflicting files under /srv/oxidns or /etc/oxidns/rules"
+          exit 1
+        }
+        ;;
       *) exit 2 ;;
     esac
     ;;
   online) online ;;
-  started)
-    # Let dnsmasq take its own procd lock.
-    exec 1000>&-
-    for n in 1 2 3 4 5; do
-      if online; then
-        if ! grep -q '^server=127.0.0.1#5335$' /var/etc/dnsmasq.conf.*; then
-          /etc/init.d/dnsmasq reload
-        fi
-        exit $?
-      fi
-      sleep 1
+  watch)
+    while sleep 5; do
+      pidof dnsmasq >/dev/null || continue
+      grep -qs '^# geo-usb: ' /var/etc/dnsmasq.conf.* || continue
+      if online; then mode=local; else mode=wan; fi
+      grep -Fqsx "# geo-usb: $mode" /var/etc/dnsmasq.conf.* || /etc/init.d/dnsmasq reload
     done
-    logger -t geo-usb "Proxy or DNS unavailable, keeping WAN DNS"
     ;;
   add)
     [ -f /tmp/geo-usb.booted ] && ready && [ "$dev" = "/dev/$2" ] || exit 0

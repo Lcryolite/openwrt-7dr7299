@@ -305,7 +305,6 @@ start_service() {
 }
 
 service_started() {
-	[ -x /etc/geo-usb ] && [ -f "$STARTED_FLAG_PATH" ] && /etc/geo-usb started
 	# check if started
 	if [ ! -f "$STARTED_FLAG_PATH" ]; then
 		return

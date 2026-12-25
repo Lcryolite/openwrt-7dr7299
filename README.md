@@ -30,13 +30,19 @@ Run preparation once. It installs pinned feeds, replaces the Go package definiti
 
 Use Ethernet. Wireless starts disabled on a clean install. Set the administrator password and configure Wi-Fi encryption before enabling the radios. Supply your own SSH public key and service configuration. This image contains no personal USB UUID or subscription.
 
-To use the external databases, configure an enabled ext4 mount named `geodata` in `/etc/config/fstab`. Set its UUID to your partition UUID, target to `/mnt/data` and options to `rw,noatime,nosuid,nodev,noexec`. Keep the writable overlay on internal storage. Prepare all three files before enabling the services.
+### USB data for the customized build
 
-- `/mnt/data/router-data/nikki/geoip.metadb`
-- `/mnt/data/router-data/nikki/GeoSite.dat`
-- `/mnt/data/router-data/oxidns/geosite.dat`
+Configure an enabled ext4 mount named `geodata` in `/etc/config/fstab`. Set its UUID to your partition UUID, target to `/mnt/data` and options to `rw,noatime,nosuid,nodev,noexec`. Keep the writable overlay on internal storage. Prepare the following under `/mnt/data/router-data/`.
 
-Nikki and OxiDNS require this mount. The DNS fallback applies to dnsmasq configurations with the sole upstream `127.0.0.1#5335`. Test your own configuration before relying on it. Use sysupgrade only on compatible layouts after verifying the image and preserving a recovery path.
+| USB directory | Contents |
+| --- | --- |
+| `nikki/` | `geoip.metadb` and `GeoSite.dat` |
+| `oxidns/` | `geosite.dat`, `adguard.txt` and `awavenue.txt` |
+| `oxidns-state/` | Private directory for `queries.db`, SQLite sidecars and `cache.dump`. Created on first use. |
+
+Keep OxiDNS configured to use `/srv/oxidns/queries.db`, `/srv/oxidns/cache.dump` and `/etc/oxidns/rules/`. The startup guard links both directories to USB so atomic rule updates stay on the disk. Stop OxiDNS before migrating existing state. Copy the database and sidecars together, verify the copies, then move the local originals out of the way. Nonempty local state, conflicting rules or an invalid mount block startup. Protect the query history as private data.
+
+When the sole dnsmasq upstream is `127.0.0.1#5335`, the monitor checks the mount, OxiDNS and Mihomo processes and UDP port 5335 every five seconds. On failure, dnsmasq uses WAN resolvers until the checks pass again. Queries during fallback bypass local filtering. The checks do not test upstream connectivity.
 
 ## History and credits
 

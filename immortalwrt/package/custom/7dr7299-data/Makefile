@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=7dr7299-data
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 include $(INCLUDE_DIR)/package.mk
 
 define Package/7dr7299-data
@@ -15,8 +15,9 @@ define Build/Compile
 endef
 
 define Package/7dr7299-data/install
-	$(INSTALL_DIR) $(1)/etc/uci-defaults $(1)/etc/hotplug.d/block
+	$(INSTALL_DIR) $(1)/etc/uci-defaults $(1)/etc/hotplug.d/block $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/geo-usb $(1)/etc/geo-usb
+	$(INSTALL_BIN) ./files/geo-usb.init $(1)/etc/init.d/geo-usb
 	$(INSTALL_BIN) ./files/99-router-data $(1)/etc/uci-defaults/99-router-data
 	$(INSTALL_DATA) ./files/95-geo-usb $(1)/etc/hotplug.d/block/95-geo-usb
 endef
