@@ -83,7 +83,10 @@ def verify(path, recovery):
             if checks.pop(algo, None) != fit.getprop(check, "value"):
                 sys.exit(f"{path}: invalid {name} {algo} checksum")
         if role == "kernel":
-            check_build_path(name, lzma.decompress(data) if recovery else gzip.decompress(data))
+            kernel = lzma.decompress(data) if recovery else gzip.decompress(data)
+            check_build_path(name, kernel)
+            if b" (builder@buildhost) " not in kernel:
+                sys.exit(f"{path}: unexpected kernel build identity")
         elif role == "ramdisk":
             check_build_path(name, lzma.decompress(data))
         elif role == "fdt":
