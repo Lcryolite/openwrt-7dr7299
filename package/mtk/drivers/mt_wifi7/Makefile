@@ -365,6 +365,7 @@ endif
 endif
 endif
 
+KCFLAGS += $(IREMAP_CFLAGS)
 KCFLAGS += $(addprefix -Wno-error=,missing-prototypes missing-declarations)
 KCFLAGS += -DMT_WIFI_COMMON_SUPPORT -DMT_WIFI_OSAL_SUPPORT -I$(STAGING_DIR)/usr/include/mt_wifi -I$(STAGING_DIR)/usr/include/mt_wifi/os
 

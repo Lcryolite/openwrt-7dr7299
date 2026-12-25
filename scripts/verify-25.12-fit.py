@@ -1,6 +1,8 @@
 """Check the boot payloads and compare the board descriptions in both FITs."""
 
+import gzip
 import hashlib
+import lzma
 from pathlib import Path
 import struct
 import subprocess
@@ -43,6 +45,11 @@ def verify_wo(path, offset, dtb):
             sys.exit(f"Missing MT7988 EMI or ILM payload in {name}")
 
 
+def check_build_path(name, data):
+    if build_path in data:
+        sys.exit(f"Build directory embedded in {name}")
+
+
 def verify(path, recovery):
     raw = Path(path).read_bytes()
     fit = libfdt.FdtRo(raw)
@@ -75,12 +82,23 @@ def verify(path, recovery):
             algo = fit.getprop(check, "algo").as_str()
             if checks.pop(algo, None) != fit.getprop(check, "value"):
                 sys.exit(f"{path}: invalid {name} {algo} checksum")
-        if role == "fdt":
+        if role == "kernel":
+            check_build_path(name, lzma.decompress(data) if recovery else gzip.decompress(data))
+        elif role == "ramdisk":
+            check_build_path(name, lzma.decompress(data))
+        elif role == "fdt":
             dtb = data
-        if role == "loadables":
+        elif role == "loadables":
             verify_wo(path, start, dtb)
+            # Check diagnostics compiled from __FILE__ in the driver and C++ runtime.
+            for pattern in ("lib/modules/*/mt_wifi.ko", "usr/lib/libstdc++.so.*.*.*"):
+                binary = subprocess.check_output(["unsquashfs", "-cat", "-o", str(start), path, pattern])
+                if not binary:
+                    sys.exit(f"Missing {pattern}")
+                check_build_path(pattern, binary)
     return dtb
 
 
+build_path = str(Path(sys.argv[3]).resolve()).encode() + b"/"
 if verify(sys.argv[1], False) != verify(sys.argv[2], True):
     sys.exit("Sysupgrade and recovery device trees differ")

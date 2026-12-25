@@ -359,6 +359,7 @@ ifeq ($(CONFIG_MTK_HWIFI_FW_HDR_SUPPORT),y)
 	MTK_HWIFI_C_FLAGS+=CONFIG_HWIFI_FW_HDR_SUPPORT=y
 endif
 
+KCFLAGS += $(IREMAP_CFLAGS)
 KCFLAGS += $(addprefix -Wno-error=,missing-prototypes missing-declarations)
 KCFLAGS += -DMT_WIFI_COMMON_SUPPORT -I$(STAGING_DIR)/usr/include/mt_wifi
 

@@ -50,7 +50,7 @@ if grep -Ei '^(swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7d
   echo "Unexpected package in clean firmware" >&2
   exit 1
 fi
-/usr/bin/python3 "$scripts/verify-25.12-fit.py" "$image" "$recovery"
+/usr/bin/python3 "$scripts/verify-25.12-fit.py" "$image" "$recovery" "$source_dir"
 bash "$scripts/verify-25.12-board.sh" "$image" "$source_dir"
 install -m 600 "$source_dir/.config" build.config
 cmp build.config "$source_dir/.config"
