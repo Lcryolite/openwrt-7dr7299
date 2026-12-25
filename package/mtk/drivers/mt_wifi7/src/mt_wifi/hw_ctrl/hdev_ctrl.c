@@ -2488,7 +2488,12 @@ VOID hc_fwdl_action(
 		ctrl->hdev_ops->fwdl(mac_ad, TRUE);
 		break;
 	case FWDL_ACTION_RFCAL:
-		rtmp_read_eeprom_for_cal(mac_ad);
+		if (rtmp_read_eeprom_for_cal(mac_ad)) {
+			MTWF_DBG(mac_ad, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_ERROR,
+				"RF calibration failed, stopping firmware\n");
+			PD_SET_STOP_OPT(mac_ad->physical_dev, 0);
+			ctrl->hdev_ops->fwdl(mac_ad, TRUE);
+		}
 		break;
 	case FWDL_ACTION_OPT_OFF:
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_HDEV_CTRL, DBG_LVL_NOTICE,

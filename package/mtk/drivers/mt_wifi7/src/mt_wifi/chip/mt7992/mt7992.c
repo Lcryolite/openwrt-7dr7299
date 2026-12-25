@@ -562,6 +562,23 @@ static UINT32 mt7992_get_mib_bcn_tx_cnt(RTMP_ADAPTER *pAd, UINT8 band_idx)
 }
 
 #ifdef PRE_CAL_MT7992_SUPPORT
+/* Recompute offsets for this device whenever its calibration image changes. */
+static void mt7992_dpd_layout(struct _prek_ee_info *info, bool all_channels)
+{
+	info->per_ch_2g_num = all_channels ? MT7992_PER_CH_G_BW20_ALL_CH_SIZE :
+		MT7992_PER_CH_G_BW20_SIZE;
+	info->total_chan_for_per_ch = info->per_ch_6g_num + info->per_ch_5g_num +
+		info->per_ch_2g_num;
+	info->dpd_cal_2g_total_size = (info->per_legaycy_ch_cal_size +
+		info->per_ch_cal_OTFG0_size) * info->per_ch_2g_num;
+	info->dpd_flash_offset_g_begin = 0;
+	info->dpd_flash_offset_a5_begin = info->dpd_cal_2g_total_size;
+	info->dpd_flash_offset_a6_begin = info->dpd_flash_offset_a5_begin +
+		info->dpd_cal_5g_total_size;
+	info->dpd_cal_total_size = info->dpd_flash_offset_a6_begin +
+		info->dpd_cal_6g_total_size;
+}
+
 void mt7992_apply_dpd_flatness_data(
 	RTMP_ADAPTER          *pAd,
 	MT_SWITCH_CHANNEL_CFG SwChCfg
@@ -577,7 +594,8 @@ void mt7992_apply_dpd_flatness_data(
 	UINT16			Freqofst = 0;
 	UINT16			upper_bound = 0;
 	UINT32			eeprom_ofst = 0;
-	UINT32			BW80_160_ofst = 0;
+	UINT32 first_chunk, cal_id, legacy_size, legacy_channels;
+	bool is_5g;
 	RTMP_CHIP_OP *chip_ops = hc_get_chip_ops(pAd->hdev_ctrl);
 	struct _RTMP_CHIP_CAP *cap = NULL;
 	UINT16 *perk_g_freq = MT7992_PER_CH_G_BW20_FREQ;
@@ -662,11 +680,12 @@ void mt7992_apply_dpd_flatness_data(
 	/* Find if CentralFreq is exist in DPD+Flatness pre-k table */
 	if (Band == GBAND) {/* 2G */
 		upper_bound = MT7992_PER_CH_G_BW20_FREQ_SIZE;
+		if (doCal_ext & BIT(DPD2G_EXT_PRECAL_INDN_BIT)) {
+			perk_g_freq = MT7992_PER_CH_G_BW20_FREQ_ALL_CH;
+			upper_bound = MT7992_PER_CH_G_BW20_FREQ_ALL_CH_SIZE;
+		}
 		eeprom_ofst = cap->prek_ee_info.dpd_flash_offset_g_begin;
 		for (i = 0; i < upper_bound; i++) {
-			if (doCal_ext & (1 << DPD2G_EXT_PRECAL_INDN_BIT))
-				perk_g_freq = MT7992_PER_CH_G_BW20_FREQ_ALL_CH;
-
 			if (perk_g_freq[i] == CentralFreq) {
 				MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_INFO,
 					"%d is in DPD-Flatness cal table, index = %d\n",
@@ -707,29 +726,41 @@ void mt7992_apply_dpd_flatness_data(
 			"Unexpected freq (%d)\n", CentralFreq);
 		return;
 	}
-	if (Band == GBAND)
-		sendNum = (cap->prek_ee_info.per_legaycy_ch_cal_size +  cap->prek_ee_info.per_ch_cal_OTFG0_size) / PRE_CAL_SET_MAX_LENGTH;
-	else {
-		if (SwChCfg.Bw == BW_80 ||  SwChCfg.Bw == BW_160)
-			sendNum = (cap->prek_ee_info.per_mem_ch_cal_size + cap->prek_ee_info.per_ch_cal_OTFG0_size) / PRE_CAL_SET_MAX_LENGTH;
-		else
-			sendNum = (cap->prek_ee_info.per_legaycy_ch_cal_size + cap->prek_ee_info.per_ch_cal_OTFG0_size) / PRE_CAL_SET_MAX_LENGTH;
+	is_5g = Freqofst == 5000;
+	legacy_channels = is_5g ? MT7992_PER_CH_A5_BW20_SIZE : MT7992_PER_CH_A6_BW20_SIZE;
+	if (Band == ABAND && (SwChCfg.Bw == BW_80 || SwChCfg.Bw == BW_160)) {
+		if (i < legacy_channels)
+			return;
+		legacy_size = is_5g ? cap->prek_ee_info.dpd_cal_5g_legacy_size :
+			cap->prek_ee_info.dpd_cal_6g_legacy_size;
+		sendNum = (cap->prek_ee_info.per_mem_ch_cal_size +
+			cap->prek_ee_info.per_ch_cal_OTFG0_size) / PRE_CAL_SET_MAX_LENGTH;
+		first_chunk = legacy_size / PRE_CAL_SET_MAX_LENGTH + (i - legacy_channels) * sendNum;
+		cal_id = is_5g ? TX_DPD_FLATNESS_CAL_A5_MEM : TX_DPD_FLATNESS_CAL_A6_MEM;
+	} else {
+		if (Band == ABAND && i >= legacy_channels)
+			return;
+		sendNum = (cap->prek_ee_info.per_legaycy_ch_cal_size +
+			cap->prek_ee_info.per_ch_cal_OTFG0_size) / PRE_CAL_SET_MAX_LENGTH;
+		first_chunk = i * sendNum;
+		cal_id = Band == GBAND ? TX_DPD_FLATNESS_CAL :
+			(is_5g ? TX_DPD_FLATNESS_CAL_A5 : TX_DPD_FLATNESS_CAL_A6);
 	}
-	while (ofst < sendNum) {
-		if (Band == GBAND)
-			MtCmdSetDpdFlatnessCal_7992(pAd, i * sendNum + ofst, PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, TX_DPD_FLATNESS_CAL);
-		else if (((SwChCfg.Bw == BW_80) || (SwChCfg.Bw == BW_160)) && (pAd->BandSel == BAND_SELECT_5G || pAd->BandSel == BAND_SELECT_5GLOW || pAd->BandSel == BAND_SELECT_5GHIGH)) {
-			BW80_160_ofst = (cap->prek_ee_info.dpd_cal_5g_legacy_size / PRE_CAL_SET_MAX_LENGTH) + (i - MT7992_PER_CH_A5_BW20_SIZE) * sendNum;
-			MtCmdSetDpdFlatnessCal_7992(pAd, BW80_160_ofst + ofst, PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, TX_DPD_FLATNESS_CAL_A5_MEM);
-		} else if (((SwChCfg.Bw == BW_80) || (SwChCfg.Bw == BW_160)) && (pAd->BandSel == BAND_SELECT_6G || pAd->BandSel == BAND_SELECT_6GLOW || pAd->BandSel == BAND_SELECT_6GHIGH)) {
-			BW80_160_ofst = (cap->prek_ee_info.dpd_cal_6g_legacy_size / PRE_CAL_SET_MAX_LENGTH) + (i - MT7992_PER_CH_A6_BW20_SIZE) * sendNum;
-			MtCmdSetDpdFlatnessCal_7992(pAd, BW80_160_ofst + ofst, PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, TX_DPD_FLATNESS_CAL_A6_MEM);
-		} else if ((SwChCfg.Bw < BW_160) && (pAd->BandSel == BAND_SELECT_5G || pAd->BandSel == BAND_SELECT_5GLOW || pAd->BandSel == BAND_SELECT_5GHIGH)) {
-			MtCmdSetDpdFlatnessCal_7992(pAd, i * sendNum + ofst, PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, TX_DPD_FLATNESS_CAL_A5);
-		} else {
-			MtCmdSetDpdFlatnessCal_7992(pAd, i * sendNum + ofst, PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, TX_DPD_FLATNESS_CAL_A6);
+
+	/* Check the whole channel before sending its first chunk. */
+	if ((UINT64)cap->prek_ee_info.dpd_flash_offset + eeprom_ofst +
+	    (first_chunk + sendNum) * PRE_CAL_SET_MAX_LENGTH > get_dev_eeprom_size(pAd->physical_dev)) {
+		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_ERROR,
+			"DPD data outside EEPROM for frequency %u\n", CentralFreq);
+		return;
+	}
+	for (ofst = 0; ofst < sendNum; ofst++) {
+		if (MtCmdSetDpdFlatnessCal_7992(pAd, first_chunk + ofst,
+				PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, cal_id)) {
+			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_ERROR,
+				"DPD command failed at chunk %u\n", first_chunk + ofst);
+			return;
 		}
-		ofst++;
 	}
 }
 
@@ -851,7 +882,7 @@ static inline VOID bufferModeDataFill(RTMP_ADAPTER *pAd, union _EXT_CMD_EFUSE_BU
 static VOID bufferModeCmdFill(RTMP_ADAPTER *pAd, union _EXT_CMD_EFUSE_BUFFER_MODE_T *cmd, uint16_t ctrl_msg)
 {
 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
-	uint16_t addr = 0, page_size = 0x400;
+	uint16_t addr = 0, page_size = EEPROM_BUFFER_MODE_DATA_LIMIT;
 	uint8_t total_page = 0, page_idx = 0, format = 0;
 
 	format = ((ctrl_msg & 0xff00) >> 8);
@@ -864,13 +895,11 @@ static VOID bufferModeCmdFill(RTMP_ADAPTER *pAd, union _EXT_CMD_EFUSE_BUFFER_MOD
 		total_page = (format & BUFFER_BIN_TOTAL_PAGE_MASK) >> BUFFER_BIN_TOTAL_PAGE_SHIFT;
 		page_idx = (format & BUFFER_BIN_PAGE_INDEX_MASK) >> BUFFER_BIN_PAGE_INDEX_SHIFT;
 
-		if (page_idx == total_page) {
-			if ((cap->EFUSE_BUFFER_CONTENT_SIZE % 0x400) != 0)
-				page_size = (cap->EFUSE_BUFFER_CONTENT_SIZE % 0x400);
-		}
+		if (page_idx == total_page && cap->EFUSE_BUFFER_CONTENT_SIZE % EEPROM_BUFFER_MODE_DATA_LIMIT)
+			page_size = cap->EFUSE_BUFFER_CONTENT_SIZE % EEPROM_BUFFER_MODE_DATA_LIMIT;
 
 		for (addr = 0; addr < page_size; addr++)
-			bufferModeDataFill(pAd, cmd, (addr + (page_idx*0x400)));
+			bufferModeDataFill(pAd, cmd, addr + page_idx * EEPROM_BUFFER_MODE_DATA_LIMIT);
 	}
 
 	cmd->v2.ucCount = cpu2le16(cmd->v2.ucCount);
@@ -3341,7 +3370,6 @@ static VOID mt7992_rssi_get(RTMP_ADAPTER *pAd, uint16_t Wcid, CHAR *RssiSet)
 
 #ifdef CONFIG_WLAN_SERVICE
 #ifdef PRE_CAL_MT7992_SUPPORT
-USHORT gbn_prek_ext;
 void mt7992_prek_preinit(struct _RTMP_ADAPTER *ad)
 {
 	struct _RTMP_CHIP_CAP *chip_cap = PD_GET_CHIP_CAP_PTR(ad->physical_dev);
@@ -3365,46 +3393,8 @@ void mt7992_prek_preinit(struct _RTMP_ADAPTER *ad)
 				"\x1b[42m[EEPROMImage - RXGainCal]\x1b[m\n"
 				"\x1b[42m[0x%p - 0x%p]\x1b[m\n", ph_dev->EEPROMImage, ph_dev->RXGainCal);
 
-	if (gbn_prek_ext != 1)
-		gbn_prek_ext = ((ph_dev->EEPROMImage[PRECAL_EXT_INDICATION] &
-			BIT(DPD2G_EXT_PRECAL_INDN_BIT)) ? 1 : 0);
-
-	MTWF_DBG(ad, DBG_CAT_INIT, CATINIT_EEPROM, DBG_LVL_NOTICE,
-		"\x1b[42mgbn_prek_ext:%d\x1b[m\n", gbn_prek_ext);
-
-	if (gbn_prek_ext == 1) {
-		/* update 2g ext channels */
-		MT7992_PER_CH_G_BW20_FREQ_SIZE = MT7992_PER_CH_G_BW20_FREQ_ALL_CH_SIZE;
-		MT7992_PER_CH_G_BW20_SIZE = MT7992_PER_CH_G_BW20_ALL_CH_SIZE;
-
-		/* DPD & Flatness item re-layout because Gband pre cal channel all */
-		chip_cap->prek_ee_info.per_ch_2g_num = MT7992_PER_CH_G_BW20_ALL_CH_SIZE;
-
-		chip_cap->prek_ee_info.total_chan_for_per_ch =
-			chip_cap->prek_ee_info.per_ch_6g_num +
-			chip_cap->prek_ee_info.per_ch_5g_num +
-			chip_cap->prek_ee_info.per_ch_2g_num;
-
-		chip_cap->prek_ee_info.dpd_cal_2g_total_size =
-			(chip_cap->prek_ee_info.per_legaycy_ch_cal_size +
-			chip_cap->prek_ee_info.per_ch_cal_OTFG0_size) *
-			chip_cap->prek_ee_info.per_ch_2g_num;
-
-		chip_cap->prek_ee_info.dpd_cal_total_size =
-			chip_cap->prek_ee_info.dpd_cal_6g_total_size +
-			chip_cap->prek_ee_info.dpd_cal_5g_total_size +
-			chip_cap->prek_ee_info.dpd_cal_2g_total_size;
-
-		/* Flash offset */
-		chip_cap->prek_ee_info.dpd_flash_offset_g_begin = 0;
-		chip_cap->prek_ee_info.dpd_flash_offset_a5_begin =
-			chip_cap->prek_ee_info.dpd_flash_offset_g_begin +
-			chip_cap->prek_ee_info.dpd_cal_2g_total_size;
-		chip_cap->prek_ee_info.dpd_flash_offset_a6_begin =
-			chip_cap->prek_ee_info.dpd_flash_offset_a5_begin +
-			chip_cap->prek_ee_info.dpd_cal_5g_total_size;
-	}
-
+	mt7992_dpd_layout(&chip_cap->prek_ee_info,
+		ph_dev->EEPROMImage[PRECAL_EXT_INDICATION] & BIT(DPD2G_EXT_PRECAL_INDN_BIT));
 
 	MTWF_PRINT("<--%s()\n", __func__);
 }
@@ -3579,14 +3569,18 @@ INT32 mt7992_ate_dpd_prek(RTMP_ADAPTER *pAd, UINT8 op)
 		return FALSE;
 	}
 
-	ph_dev->bPreCalMode = TRUE;
-
 	if (op == PREK_DPD_2G_EXT_PROC) {
-		gbn_prek_ext = 1;
-		mt7992_prek_preinit(pAd);
+		mt7992_dpd_layout(&cap->prek_ee_info, true);
 		op = PREK_DPD_2G_PROC;
 	}
 
+	if ((UINT64)cap->prek_ee_info.dpd_flash_offset +
+	    ((op == PREK_DPD_6G_PROC || op == PREK_DPD_DUMP_6G || op == PREK_DPD_CLEAN) ?
+	     cap->prek_ee_info.dpd_cal_total_size : cap->prek_ee_info.dpd_flash_offset_a6_begin)
+	    > get_dev_eeprom_size(ph_dev))
+		return FALSE;
+
+	ph_dev->bPreCalMode = TRUE;
 	if (op == PREK_DPD_CLEAN) {
 		/* Clear TXDPD Image */
 		ph_dev->TxDPDOfst = 0;
@@ -3759,11 +3753,11 @@ INT32 mt7992_ate_dpd_prek(RTMP_ADAPTER *pAd, UINT8 op)
 
 		/* If want to debug */
 		/* we can use only ch6 to verify and need pay attention to the index */
-		for (i = 0; i < MT7992_PER_CH_G_BW20_SIZE; i++) {
+		for (i = 0; i < cap->prek_ee_info.per_ch_2g_num; i++) {
 			/* set channel command */
 			/* per group calibration - set to channel 1, 6, 11, BW20 */
 			ch_cfg.Bw = BW_20;
-			if (gbn_prek_ext) {
+			if (cap->prek_ee_info.per_ch_2g_num == MT7992_PER_CH_G_BW20_ALL_CH_SIZE) {
 				ch_cfg.CentralChannel = MT7992_PER_CH_G_BW20_ALL_CH[i];
 				ch_cfg.ControlChannel = MT7992_PER_CH_G_BW20_ALL_CH[i];
 				dpd_pre_ch_data_len = MT7992_PER_CH_G_BW_DATA_LEN[PREK_BW20];
@@ -3805,7 +3799,7 @@ INT32 mt7992_ate_dpd_prek(RTMP_ADAPTER *pAd, UINT8 op)
 		chip_ops->eewrite(pAd, PRECAL_INDICATION_BYTE, doCal1);
 
 		chip_ops->eeread(pAd, PRECAL_EXT_INDICATION, &doCal_ext);
-		if (gbn_prek_ext) {
+		if (cap->prek_ee_info.per_ch_2g_num == MT7992_PER_CH_G_BW20_ALL_CH_SIZE) {
 			doCal_ext |= (1 << DPD2G_EXT_PRECAL_INDN_BIT);
 			chip_ops->eewrite(pAd, PRECAL_EXT_INDICATION, doCal_ext);
 		}
@@ -11840,8 +11834,13 @@ static VOID mt7992_chipCap_init(
 	chip_cap->efuse_content_start = 0x0;
 	chip_cap->efuse_content_end = 0xdff;
 	chip_cap->EEPROM_DEFAULT_BIN = mt7992_get_default_bin_image(ph_dev);
+#ifdef CONFIG_CPE_SUPPORT
+	chip_cap->EEPROM_DEFAULT_BIN_SIZE = sizeof(MT7992_E2PImage_ePAeLNA);
+#else
 	chip_cap->EEPROM_DEFAULT_BIN_SIZE = sizeof(MT7992_E2PImage_iPAiLNA);
-	chip_cap->EFUSE_BUFFER_CONTENT_SIZE = sizeof(MT7992_E2PImage_iPAiLNA);
+#endif
+	/* Only the EEPROM preceding the pre-calibration header goes to EFUSE_CONTROL. */
+	chip_cap->EFUSE_BUFFER_CONTENT_SIZE = MT7992_EEPROM_SIZE;
 	chip_cap->efuse_free_block_ver = EFUSE_FREE_BLOCK_FORMAT_V2;
 	chip_cap->efuse_total_bank_num = 17;
 	chip_cap->ddie_lvts_num = 4;
@@ -12034,10 +12033,6 @@ static VOID mt7992_chipCap_init(
 
 	chip_cap->prek_ee_info.per_ch_6g_num = MT7992_PER_CH_A6_BW20_BW80_BW160_SIZE;
 	chip_cap->prek_ee_info.per_ch_5g_num = MT7992_PER_CH_A5_BW20_BW80_BW160_SIZE;
-	chip_cap->prek_ee_info.per_ch_2g_num = MT7992_PER_CH_G_BW20_SIZE;
-
-	chip_cap->prek_ee_info.total_chan_for_per_ch =
-	chip_cap->prek_ee_info.per_ch_6g_num + chip_cap->prek_ee_info.per_ch_5g_num + chip_cap->prek_ee_info.per_ch_2g_num;
 
 	chip_cap->prek_ee_info.dpd_cal_6g_legacy_size =
 	(chip_cap->prek_ee_info.per_legaycy_ch_cal_size + chip_cap->prek_ee_info.per_ch_cal_OTFG0_size)  * MT7992_PER_CH_A6_BW20_SIZE;
@@ -12058,12 +12053,6 @@ static VOID mt7992_chipCap_init(
 	chip_cap->prek_ee_info.dpd_cal_5g_legacy_size + chip_cap->prek_ee_info.dpd_cal_5g_mem_size;
 
 
-	chip_cap->prek_ee_info.dpd_cal_2g_total_size =
-	(chip_cap->prek_ee_info.per_legaycy_ch_cal_size + chip_cap->prek_ee_info.per_ch_cal_OTFG0_size) * chip_cap->prek_ee_info.per_ch_2g_num;
-
-	chip_cap->prek_ee_info.dpd_cal_total_size =
-	chip_cap->prek_ee_info.dpd_cal_6g_total_size + chip_cap->prek_ee_info.dpd_cal_5g_total_size + chip_cap->prek_ee_info.dpd_cal_2g_total_size;
-
 	/* Flash offset */
 	chip_cap->prek_ee_info.pre_cal_flash_offset = CAL_FLASH_OFFSET;
 	chip_cap->prek_ee_info.group_flash_offset_g_begin = 0;
@@ -12074,11 +12063,7 @@ static VOID mt7992_chipCap_init(
 
 	chip_cap->prek_ee_info.dpd_flash_offset = CAL_FLASH_OFFSET + chip_cap->prek_ee_info.pre_cal_total_size;
 
-	chip_cap->prek_ee_info.dpd_flash_offset_g_begin = 0;
-	chip_cap->prek_ee_info.dpd_flash_offset_a5_begin =
-	chip_cap->prek_ee_info.dpd_flash_offset_g_begin + chip_cap->prek_ee_info.dpd_cal_2g_total_size;
-	chip_cap->prek_ee_info.dpd_flash_offset_a6_begin =
-	chip_cap->prek_ee_info.dpd_flash_offset_a5_begin + chip_cap->prek_ee_info.dpd_cal_5g_total_size;
+	mt7992_dpd_layout(&chip_cap->prek_ee_info, false);
 #endif
 #ifdef OCE_SUPPORT
        chip_cap->FdFrameFwOffloadEnabled = TRUE;

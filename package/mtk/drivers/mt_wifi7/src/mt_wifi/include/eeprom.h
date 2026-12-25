@@ -2628,7 +2628,7 @@ INT show_i2ce2pinfo_proc(struct _RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 
 INT show_bandinfo_proc(struct _RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 
-VOID rtmp_read_eeprom_for_cal(struct _RTMP_ADAPTER *mac_ad);
+INT rtmp_read_eeprom_for_cal(struct _RTMP_ADAPTER *mac_ad);
 
 #if defined(PRE_CAL_TRX_SET1_SUPPORT) || defined(PRE_CAL_TRX_SET2_SUPPORT) || defined(RLM_CAL_CACHE_SUPPORT)
 NDIS_STATUS rtmp_cal_load_from_bin(
@@ -2644,7 +2644,7 @@ NDIS_STATUS rtmp_cal_write_to_bin(
 	IN ULONG len);
 #endif /* PRE_CAL_TRX_SET1_SUPPORT */
 
-BOOLEAN rtmp_ee_bin_read_with_range(struct _RTMP_ADAPTER *pAd, UINT32 start, UINT32 Length, UCHAR *pbuf);
+BOOLEAN rtmp_ee_image_read_with_range(struct _RTMP_ADAPTER *pAd, UINT32 start, UINT32 Length, UCHAR *pbuf);
 int rtmp_ee_bin_write_with_range(struct _RTMP_ADAPTER *pAd, UINT32 start, UINT32 Length, UCHAR *pbuf);
 
 #ifdef CAL_FREE_IC_SUPPORT

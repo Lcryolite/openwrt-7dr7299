@@ -473,8 +473,14 @@ hwifi_start(struct _RTMP_ADAPTER *ad)
 	MTWF_DBG(ad, DBG_CAT_INIT, CATINTF_UP, DBG_LVL_NOTICE, "MAC Init Done!\n");
 
 	/*efuse system initial*/
-	if (!is_efuse_ready(ad))
-		rtmp_read_eeprom_for_cal(ad);
+	if (!is_efuse_ready(ad)) {
+		ret = rtmp_read_eeprom_for_cal(ad);
+		if (ret) {
+			PD_SET_STOP_OPT(ph_dev, 0);
+			mac_dev->ops->stop(&mac_dev->hw, 0);
+			goto err;
+		}
+	}
 	ret = WfEPROMSysInit(ad, true);
 	if (ret)
 		goto err;
@@ -1444,7 +1450,7 @@ hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
 	struct _CMD_ATTRIBUTE *attr;
 	struct sk_buff *skb;
 	char *buf = NULL;
-	int ret = NDIS_STATUS_SUCCESS;
+	int ret = NDIS_STATUS_FAILURE;
 	struct mtk_mac_mcu_msg mcu_msg = {0};
 
 	if (msg == NULL || msg->net_pkt == NULL)
@@ -1475,10 +1481,12 @@ hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
 #endif /* WIFI_UNIFIED_COMMAND */
 
 	/*TxPowerInfo show all rate power, the pkt length is 1262 for bellwether.*/
-	os_alloc_mem(NULL, (UCHAR **)&buf, 2048);
+	mcu_msg.rx_len = 2048;
+	os_alloc_mem(NULL, (UCHAR **)&buf, mcu_msg.rx_len);
 	if (buf == NULL) {
 		MTWF_DBG(NULL, DBG_CAT_HIF, CATHIF_HWIFI, DBG_LVL_ERROR,
-			"can not allocate buf[1024]\n");
+			"Cannot allocate %u-byte MCU response buffer\n", mcu_msg.rx_len);
+		ret = NDIS_STATUS_RESOURCES;
 		goto err;
 	}
 
@@ -2472,8 +2480,19 @@ mtk_mac_auto_fwdl(struct mtk_mac_hw *hw)
 	probe_count++;
 	if (chip_op->ready_for_fwdl
 		&& chip_op->ready_for_fwdl(opt_type, probe_count)) {
-		hwifi_fwdl(mac_ad, FALSE);
-		rtmp_read_eeprom_for_cal(mac_ad);
+		int ret = hwifi_fwdl(mac_ad, FALSE);
+
+		if (ret) {
+			PD_SET_STOP_OPT(mac_ad->physical_dev, 0);
+			return ret;
+		}
+		ret = rtmp_read_eeprom_for_cal(mac_ad);
+		if (ret) {
+			/* A running HIF is treated as calibrated on the next start. */
+			PD_SET_STOP_OPT(mac_ad->physical_dev, 0);
+			hwifi_fwdl(mac_ad, TRUE);
+			return ret;
+		}
 	}
 	return 0;
 }

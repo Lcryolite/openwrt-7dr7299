@@ -14372,14 +14372,58 @@ error:
 
 }
 
+static VOID UniCmdCalResultRsp(struct cmd_msg *msg, char *payload, UINT16 payload_len)
+{
+	const struct UNI_EVENT_CMD_RESULT_T *rsp = (const void *)payload;
+	UINT32 *status = msg->attr.rsp.wb_buf_in_calbk;
+
+	if (!rsp || payload_len < sizeof(*rsp)) {
+		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_MCU, DBG_LVL_ERROR,
+			"Short calibration reply for CID 0x%x (%u bytes)\n",
+			msg->attr.type, payload_len);
+		return;
+	}
+	if (le2cpu16(rsp->u2CID) != msg->attr.type || le2cpu32(rsp->u4Status)) {
+		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_MCU, DBG_LVL_ERROR,
+			"Calibration reply CID 0x%x, expected 0x%x, status 0x%x\n",
+			le2cpu16(rsp->u2CID), msg->attr.type, le2cpu32(rsp->u4Status));
+		return;
+	}
+	*status = NDIS_STATUS_SUCCESS;
+}
+
+static INT32 UniCmdSendCalData(RTMP_ADAPTER *ad, UINT8 cid, UINT16 wait_ms,
+			       UINT8 *data, UINT32 len)
+{
+	struct _CMD_ATTRIBUTE attr = {0};
+	struct cmd_msg *msg = AndesAllocUniCmdMsg(ad, len);
+	UINT32 status = NDIS_STATUS_FAILURE;
+	INT32 ret;
+
+	if (!msg)
+		return NDIS_STATUS_RESOURCES;
+
+	/* This synchronous SET completes its callback before chip_cmd_tx returns. */
+	SET_CMD_ATTR_MCU_DEST(attr, HOST2N9);
+	SET_CMD_ATTR_TYPE(attr, cid);
+	SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, wait_ms);
+	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, &status);
+	SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_LEN_VAR_UNI_CMD_SET_AND_WAIT_RETRY_RSP);
+	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(struct UNI_EVENT_CMD_RESULT_T));
+	SET_CMD_ATTR_RSP_HANDLER(attr, UniCmdCalResultRsp);
+	AndesInitCmdMsg(msg, attr);
+	msg->seq = AndesGetCmdMsgSeq(ad);
+	AndesAppendCmdMsg(msg, (char *)data, len);
+	ret = chip_cmd_tx(ad, msg);
+	return ret ? ret : (INT32)status;
+}
+
 INT32 UniCmdEfuseBufferModeSet(
 	struct _RTMP_ADAPTER *pAd,
 	UINT8  EepromType
 )
 {
-	struct cmd_msg *msg;
 	INT32 Ret = NDIS_STATUS_SUCCESS;
-	struct _CMD_ATTRIBUTE attr = {0};
 	UINT32 u4CmdNeedMaxBufSize = 0;
 	UINT32 u4ComCmdSize = 0, cmd_size = 0;
 	UINT8  *pTempBuf = NULL;
@@ -14438,21 +14482,6 @@ INT32 UniCmdEfuseBufferModeSet(
 	for (cmd_seq = 0; cmd_seq < total_seq; cmd_seq++) {
 
 		/* Step 4: Send data packet*/
-		msg = AndesAllocUniCmdMsg(pAd, u4CmdNeedMaxBufSize);
-		if (!msg) {
-			Ret = NDIS_STATUS_RESOURCES;
-			goto error;
-		}
-
-		SET_CMD_ATTR_MCU_DEST(attr, HOST2N9);
-		SET_CMD_ATTR_TYPE(attr, UNI_CMD_ID_EFUSE_CONTROL);
-		SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, 60000);
-		SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, NULL);
-		SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_LEN_VAR_UNI_CMD_SET_AND_WAIT_RETRY_RSP);
-		SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(struct UNI_EVENT_CMD_RESULT_T));
-		SET_CMD_ATTR_RSP_HANDLER(attr, UniCmdResultRsp);
-
-		AndesInitCmdMsg(msg, attr);
 		os_zero_mem(CmdEfuseBufferMode, cmd_size);
 
 		if (ops->ee_gen_cmd) {
@@ -14465,6 +14494,7 @@ INT32 UniCmdEfuseBufferModeSet(
 		} else {
 			MTWF_DBG(NULL, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_WARN,
 				"invalid apply ops, dismissed!\n");
+			Ret = NDIS_STATUS_FAILURE;
 			goto error;
 		}
 
@@ -14473,12 +14503,10 @@ INT32 UniCmdEfuseBufferModeSet(
 		prCmdEfuseBufferMode->u2Count = cpu2le16(CmdEfuseBufferMode->v2.ucCount);
 
 		os_move_mem(&(prCmdEfuseBufferMode->BinContent[0]), &(CmdEfuseBufferMode->v2.BinContent[0]), EEPROM_BUFFER_MODE_DATA_LIMIT);
-		msg->seq = AndesGetCmdMsgSeq(pAd);
-
-		/* Append this feature */
-		AndesAppendCmdMsg(msg, (char *)pTempBuf, u4CmdNeedMaxBufSize);
-
-		Ret = chip_cmd_tx(pAd, msg);
+		Ret = UniCmdSendCalData(pAd, UNI_CMD_ID_EFUSE_CONTROL, 60000,
+					pTempBuf, u4CmdNeedMaxBufSize);
+		if (Ret != NDIS_STATUS_SUCCESS)
+			goto error;
 	}
 
 error:
@@ -33438,9 +33466,7 @@ INT32 UniCmdSetPreCalSetResult(
 	UINT32 eeprom_ofst
 )
 {
-	struct cmd_msg *msg;
 	INT32 Ret;
-	struct _CMD_ATTRIBUTE attr = {0};
 	UINT32 u4CmdNeedMaxBufSize = 0;
 	UINT32 u4ComCmdSize = 0;
 	UINT32 u4SendIdx = 0;
@@ -33502,27 +33528,8 @@ INT32 UniCmdSetPreCalSetResult(
 	}
 	prUniParams->ucCalResOffset = u4SendIdx;
 	/* Step 4: Send data packet */
-	msg = AndesAllocUniCmdMsg(pAd, u4CmdNeedMaxBufSize);
-	if (!msg) {
-		Ret = NDIS_STATUS_RESOURCES;
-		goto error;
-	}
-
-	SET_CMD_ATTR_MCU_DEST(attr, HOST2N9);
-	SET_CMD_ATTR_TYPE(attr, UNI_CMD_ID_HANDLE_PRECAL_RESULT);
-	SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, 0);
-	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, NULL);
-	SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_LEN_VAR_UNI_CMD_SET_AND_WAIT_RETRY_RSP);
-	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, sizeof(struct UNI_EVENT_CMD_RESULT_T));
-	SET_CMD_ATTR_RSP_HANDLER(attr, UniCmdResultRsp);
-
-	AndesInitCmdMsg(msg, attr);
-	msg->seq = AndesGetCmdMsgSeq(pAd);
-
-	/* Append this feature */
-	AndesAppendCmdMsg(msg, (char *)pTempBuf, u4CmdNeedMaxBufSize);
-
-	Ret = chip_cmd_tx(pAd, msg);
+	Ret = UniCmdSendCalData(pAd, UNI_CMD_ID_HANDLE_PRECAL_RESULT, 0,
+			pTempBuf, u4CmdNeedMaxBufSize);
 
 error:
 	if (pTempBuf)

@@ -33,13 +33,13 @@ int mt_eeprom_write_wifi(loff_t to, size_t len, const u_char *buf);
 #define flash_read(_ctrl, _ptr, _offset, _len) mt_eeprom_read_wifi(_offset, (size_t)_len, _ptr)
 #define flash_write(_ctrl, _ptr, _offset, _len) mt_eeprom_write_wifi(_offset, (size_t)_len, _ptr)
 
-void RtmpFlashRead(
+int RtmpFlashRead(
 	void *hdev_ctrl,
 	UCHAR *p,
 	ULONG a,
 	ULONG b)
 {
-	flash_read(hdev_ctrl, p, a, b);
+	return flash_read(hdev_ctrl, p, a, b);
 }
 
 void RtmpFlashWrite(
@@ -51,8 +51,6 @@ void RtmpFlashWrite(
 	flash_write(hdev_ctrl, p, a, b);
 }
 
-
-static NDIS_STATUS rtmp_ee_flash_init(PRTMP_ADAPTER pAd, PUCHAR start);
 
 BOOLEAN rtmp_ee_init_check(struct _RTMP_ADAPTER *ad)
 {
@@ -75,7 +73,7 @@ BOOLEAN rtmp_ee_flash_read(PRTMP_ADAPTER pAd, UINT32 Offset, UINT16 *pValue)
 	BOOLEAN IsEmpty = 0;
 	struct physical_device *ph_dev = pAd->physical_dev;
 
-	if (!IS_EE_INIT(pAd))
+	if (!IS_EE_INIT(pAd) || (UINT64)Offset + sizeof(*pValue) > get_dev_eeprom_size(ph_dev))
 		*pValue = 0xffff;
 	else
 		memcpy(pValue, ph_dev->EEPROMImage + Offset, 2);
@@ -91,37 +89,23 @@ int rtmp_ee_flash_write(PRTMP_ADAPTER pAd, UINT32 Offset, USHORT Data)
 {
 	struct physical_device *ph_dev = pAd->physical_dev;
 
-	if (IS_EE_INIT(pAd)) {
-		memcpy(ph_dev->EEPROMImage + Offset, &Data, 2);
-		/*rt_nv_commit();*/
-		/*rt_cfg_commit();*/
-		RtmpFlashWrite(pAd->hdev_ctrl, ph_dev->EEPROMImage,
-			get_dev_eeprom_offset(ph_dev), get_dev_eeprom_size(ph_dev));
-	}
+	if (!IS_EE_INIT(pAd) || (UINT64)Offset + sizeof(Data) > get_dev_eeprom_size(ph_dev))
+		return -EINVAL;
 
-	return 0;
+	memcpy(ph_dev->EEPROMImage + Offset, &Data, 2);
+	return mt_eeprom_write_wifi(get_dev_eeprom_offset(ph_dev),
+		get_dev_eeprom_size(ph_dev), ph_dev->EEPROMImage);
 }
 
 
 BOOLEAN rtmp_ee_flash_read_with_range(PRTMP_ADAPTER pAd, UINT32 start, UINT32 Length, UCHAR *pbuf)
 {
-	BOOLEAN IsEmpty = 0;
-	UINT16  u2Loop;
-	UCHAR   ucValue = 0;
-	struct physical_device *ph_dev = pAd->physical_dev;
+	if (!IS_EE_INIT(pAd)) {
+		memset(pbuf, 0xff, Length);
+		return TRUE;
+	}
 
-	if (!IS_EE_INIT(pAd))
-		*pbuf = 0xff;
-	else
-		memcpy(pbuf, ph_dev->EEPROMImage + start, Length);
-
-	for (u2Loop = 0; u2Loop < Length; u2Loop++)
-		ucValue |= pbuf[u2Loop];
-
-	if ((ucValue == 0xff) || (ucValue == 0x00))
-		IsEmpty = 1;
-
-	return IsEmpty;
+	return rtmp_ee_image_read_with_range(pAd, start, Length, pbuf);
 }
 
 
@@ -129,15 +113,12 @@ int rtmp_ee_flash_write_with_range(PRTMP_ADAPTER pAd, UINT32 start, UINT32 Lengt
 {
 	struct physical_device *ph_dev = pAd->physical_dev;
 
-	if (IS_EE_INIT(pAd)) {
-		memcpy(ph_dev->EEPROMImage + start, pbuf, Length);
-		/*rt_nv_commit();*/
-		/*rt_cfg_commit();*/
-		RtmpFlashWrite(pAd->hdev_ctrl, ph_dev->EEPROMImage,
-			get_dev_eeprom_offset(ph_dev), get_dev_eeprom_size(ph_dev));
-	}
+	if (!IS_EE_INIT(pAd) || (UINT64)start + Length > get_dev_eeprom_size(ph_dev))
+		return -EINVAL;
 
-	return 0;
+	memcpy(ph_dev->EEPROMImage + start, pbuf, Length);
+	return mt_eeprom_write_wifi(get_dev_eeprom_offset(ph_dev),
+		get_dev_eeprom_size(ph_dev), ph_dev->EEPROMImage);
 }
 
 
@@ -320,126 +301,51 @@ int	Set_EECMD_Proc(
 #endif /* LINUX */
 
 
-static BOOLEAN  validFlashEepromID(RTMP_ADAPTER *pAd)
-{
-	USHORT eeFlashId;
-	rtmp_ee_flash_read(pAd, 0, &eeFlashId);
-	MTWF_DBG(pAd, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_INFO,
-		"eeFlashId=%x, pAd->ChipID=%x\n", eeFlashId, pAd->ChipID);
-
-	if ((pAd->ChipID & 0x0000ffff) == eeFlashId)
-		return TRUE;
-
-	if (IS_MT7992(pAd)) {
-		if ((eeFlashId == 0x7991))
-			return TRUE;
-	}
-
-	return FALSE;
-}
-
-
-static NDIS_STATUS rtmp_ee_flash_init(PRTMP_ADAPTER pAd, PUCHAR start)
-{
-	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
-	struct physical_device *ph_dev = pAd->physical_dev;
-	UINT32 addrH_offset[] = {EEPROM_BAND0_MAC0, EEPROM_BAND1_MAC0, EEPROM_BAND2_MAC0};
-	UINT32 addrM_offset[] = {EEPROM_BAND0_MAC1, EEPROM_BAND1_MAC1, EEPROM_BAND2_MAC1};
-	UINT32 addrT_offset[] = {EEPROM_BAND0_MAC2, EEPROM_BAND1_MAC2, EEPROM_BAND2_MAC2};
-	UCHAR  zero_mac[MAC_ADDR_LEN]  = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-	UCHAR  band_H[] = {0x0, 0x8, 0xc};
-	UINT8 bandIdx = hc_get_hw_band_idx(pAd);
-
-	cap->ee_inited = 1;
-	pAd->bRandomMac = 0;
-
-	if (validFlashEepromID(pAd) == FALSE) {
-		if (rtmp_ee_flash_reset(pAd, start) != NDIS_STATUS_SUCCESS) {
-			MTWF_DBG(pAd, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_ERROR,
-				"rtmp_ee_init(): failed\n");
-			return NDIS_STATUS_FAILURE;
-		}
-
-		/* Random number for the last bytes of MAC address*/
-		{
-			USHORT  Addr[3];
-			UCHAR   zeroMac[6] = {0};
-
-			rtmp_ee_flash_read(pAd, addrH_offset[bandIdx], &(Addr[0]));
-			rtmp_ee_flash_read(pAd, addrM_offset[bandIdx], &(Addr[1]));
-			rtmp_ee_flash_read(pAd, addrT_offset[bandIdx], &(Addr[2]));
-
-			if (MAC_ADDR_EQUAL(Addr, zero_mac) && !(IS_BELLWETHER(pAd))) {
-				rtmp_ee_flash_read(pAd, addrH_offset[0], &(Addr[0]));
-				rtmp_ee_flash_read(pAd, addrM_offset[0], &(Addr[1]));
-				rtmp_ee_flash_read(pAd, addrT_offset[0], &(Addr[2]));
-				Addr[0] = Addr[0] | band_H[bandIdx];
-				*(UINT16 *)(&ph_dev->EEPROMImage[addrH_offset[bandIdx]]) = le2cpu16(Addr[0]);
-				*(UINT16 *)(&ph_dev->EEPROMImage[addrM_offset[bandIdx]]) = le2cpu16(Addr[1]);
-			}
-
-
-			Addr[2] = Addr[2] & 0xff;
-			Addr[2] = Addr[2] | (RandomByte(pAd) & 0xf8) << 8;
-			/* do not random mac again to avoid mac address inconsistent at eagle */
-			if (!NdisEqualMemory(zeroMac, pAd->CurrentAddress, MAC_ADDR_LEN))
-				Addr[2] = *(UINT16 *)&pAd->CurrentAddress[4];
-			*(UINT16 *)(&ph_dev->EEPROMImage[addrT_offset[bandIdx]]) = le2cpu16(Addr[2]);
-			pAd->bRandomMac = 1;
-			MTWF_DBG(pAd, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_WARN,
-				"The EEPROM in Flash is wrong, use default\n");
-		}
-		/*write back all to flash, legacy implementation*/
-		rtmp_ee_flash_write_all(pAd);
-
-		if (validFlashEepromID(pAd) == FALSE) {
-			MTWF_DBG(pAd, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_ERROR, "invalid eeprom\n");
-			return NDIS_STATUS_FAILURE;
-		}
-	}
-
-	return NDIS_STATUS_SUCCESS;
-}
-
-
 NDIS_STATUS rtmp_nv_init(RTMP_ADAPTER *pAd)
 {
-	EEPROM_CONTROL *pE2pCtrl = PD_GET_E2P_CTRL_PTR(pAd->physical_dev);
 	struct physical_device *ph_dev = pAd->physical_dev;
-	struct _RTMP_CHIP_CAP *cap = NULL;
+	EEPROM_CONTROL *ctrl = PD_GET_E2P_CTRL_PTR(ph_dev);
+	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+	UINT32 size = get_dev_eeprom_size(ph_dev);
+	UINT16 id;
+	int ret;
 
-	cap = hc_get_chip_cap(pAd->hdev_ctrl);
+	cap->ee_inited = FALSE;
+	ctrl->e2pSource = 0;
+	if (size < cap->EFUSE_BUFFER_CONTENT_SIZE || size < sizeof(id))
+		return NDIS_STATUS_INVALID_DATA;
 
-	MTWF_DBG(pAd, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_INFO, "\n");
-	/*
-		pAd->EEPROMImage:
-		+----------------------------------------------------------------------------------+
-		| 1K (calibration) | 9K (DCOC) | 9K (DPDA Part1) | 9K (DPDA Part2G) | 16K (PreCal) |
-		+----------------------------------------------------------------------------------+
-	 */
-	if (ph_dev->EEPROMImage == NULL)
-		os_alloc_mem(pAd, &ph_dev->EEPROMImage, get_dev_eeprom_size(ph_dev));
+	if (!ph_dev->EEPROMImage && os_alloc_vmem(pAd, &ph_dev->EEPROMImage, size))
+		return NDIS_STATUS_RESOURCES;
 
-	MTWF_DBG(pAd, DBG_CAT_INIT, CATINIT_EEPROM, DBG_LVL_INFO,
-			"\x1b[42m: EEPROM Size[%d]\x1b[m\n", get_dev_eeprom_size(ph_dev));
-
-	if (ph_dev->EEPROMImage) {
-		NdisZeroMemory(ph_dev->EEPROMImage, get_dev_eeprom_size(ph_dev));
-		RtmpFlashRead(pAd->hdev_ctrl, ph_dev->EEPROMImage,
-			get_dev_eeprom_offset(ph_dev), get_dev_eeprom_size(ph_dev));
-
-		if (ph_dev->chip_op->prek_preinit)
-			ph_dev->chip_op->prek_preinit(pAd);
-
-		pE2pCtrl->e2pCurMode = E2P_FLASH_MODE;
-		pE2pCtrl->e2pSource = E2P_SRC_FROM_FLASH;
-		return rtmp_ee_flash_init(pAd, ph_dev->EEPROMImage);
-	} else {
+	ret = RtmpFlashRead(pAd->hdev_ctrl, ph_dev->EEPROMImage,
+			    get_dev_eeprom_offset(ph_dev), size);
+	if (ret) {
 		MTWF_DBG(pAd, DBG_CAT_INIT, CATINIT_EEPROM, DBG_LVL_ERROR,
-			"Allocate %d-byte-of EEPROMImage failed.\n",
-			get_dev_eeprom_size(ph_dev));
+			"Factory EEPROM read failed (%d)\n", ret);
 		return NDIS_STATUS_FAILURE;
 	}
+
+	/* Factory is read-only. A generic template cannot replace board calibration. */
+	id = ph_dev->EEPROMImage[0] | (ph_dev->EEPROMImage[1] << 8);
+	if (id != (pAd->ChipID & 0xffff) && !(IS_MT7992(pAd) && id == 0x7991)) {
+		MTWF_DBG(pAd, DBG_CAT_INIT, CATINIT_EEPROM, DBG_LVL_ERROR,
+			"Invalid Factory EEPROM ID 0x%04x\n", id);
+		return NDIS_STATUS_INVALID_DATA;
+	}
+
+#ifdef PRE_CAL_MT7992_SUPPORT
+	if (IS_MT7992(pAd) && size < cap->prek_ee_info.dpd_flash_offset)
+		return NDIS_STATUS_INVALID_DATA;
+#endif
+	if (ph_dev->chip_op->prek_preinit)
+		ph_dev->chip_op->prek_preinit(pAd);
+
+	ctrl->e2pCurMode = E2P_FLASH_MODE;
+	ctrl->e2pSource = E2P_SRC_FROM_FLASH;
+	pAd->bRandomMac = FALSE;
+	cap->ee_inited = TRUE;
+	return NDIS_STATUS_SUCCESS;
 }
 
 #endif /* RTMP_FLASH_SUPPORT */

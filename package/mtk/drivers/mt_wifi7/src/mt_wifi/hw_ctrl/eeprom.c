@@ -205,7 +205,7 @@ INT show_bandinfo_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 	return TRUE;
 }
 
-VOID rtmp_read_eeprom_for_cal(
+INT rtmp_read_eeprom_for_cal(
 	struct _RTMP_ADAPTER *mac_ad)
 {
 #ifdef PRE_CAL_TRX_SET2_SUPPORT
@@ -231,7 +231,11 @@ VOID rtmp_read_eeprom_for_cal(
 		BOOLEAN bCalFree = FALSE;
 #endif
 		/* If we are run in Multicard mode */
-		ops->eeinit(mac_ad);
+		if (ops->eeinit(mac_ad) != NDIS_STATUS_SUCCESS) {
+			MTWF_DBG(mac_ad, DBG_CAT_HW, CATHW_EEPROM, DBG_LVL_ERROR,
+				"EEPROM initialization failed, skipping RF calibration\n");
+			return NDIS_STATUS_FAILURE;
+		}
 #ifdef CAL_FREE_IC_SUPPORT
 		RTMP_CAL_FREE_IC_CHECK(mac_ad, bCalFree);
 		if (bCalFree) {
@@ -330,8 +334,9 @@ VOID rtmp_read_eeprom_for_cal(
 						sendLength =
 							(setPreCalTotal >= PRE_CAL_SET_MAX_LENGTH) ?
 							PRE_CAL_SET_MAX_LENGTH : setPreCalTotal;
-						MtCmdSetGroupPreCal_7992(
-							mac_ad, setPreCalIdx, sendLength);
+						if (MtCmdSetGroupPreCal_7992(
+							mac_ad, setPreCalIdx, sendLength))
+							return NDIS_STATUS_FAILURE;
 						MTWF_DBG(mac_ad,
 							DBG_CAT_HW, CATHW_EEPROM, DBG_LVL_INFO,
 							"idx=%d,sendLength=%d,remainedLength=%d\n",
@@ -421,7 +426,7 @@ VOID rtmp_read_eeprom_for_cal(
 				/* Read pre-cal data from flash and store to pre-cal buffer*/
 #ifdef RTMP_FLASH_SUPPORT
 				if (PD_GET_E2P_ACCESS_MODE(mac_ad->physical_dev) == E2P_FLASH_MODE)
-					RtmpFlashRead(mac_ad->hdev_ctrl,
+					ret_cal_data = RtmpFlashRead(mac_ad->hdev_ctrl,
 						mac_ad->PreCalReStoreBuffer,
 						get_dev_eeprom_offset(ph_dev) + PRECALPART_OFFSET,
 						PreCalSize);
@@ -468,9 +473,10 @@ VOID rtmp_read_eeprom_for_cal(
 	if (!ATE_ON(mac_ad))
 #endif
 	{
-		MtCmdEfusBufferModeSet(mac_ad, PD_GET_EEPROM_TYPE(ph_dev));
+		return MtCmdEfusBufferModeSet(mac_ad, PD_GET_EEPROM_TYPE(ph_dev));
 	}
 #endif /* MT_MAC */
+	return NDIS_STATUS_SUCCESS;
 }
 
 /*
@@ -1034,7 +1040,8 @@ static NDIS_STATUS rtmp_ee_bin_init(PRTMP_ADAPTER pAd)
 	struct physical_device *ph_dev = pAd->physical_dev;
 
 	if (ph_dev->EEPROMImage == NULL) {
-		os_alloc_mem(pAd, &ph_dev->EEPROMImage, get_dev_eeprom_size(ph_dev));
+		os_alloc_vmem(pAd, &ph_dev->EEPROMImage,
+			max_t(UINT32, get_dev_eeprom_size(ph_dev), ph_dev->chip_cap.EEPROM_DEFAULT_BIN_SIZE));
 		if (ph_dev->EEPROMImage == NULL) {
 			MTWF_DBG(pAd, DBG_CAT_FW, CATHW_EEPROM, DBG_LVL_ERROR,
 				"Allocate memory for ph_dev->EEPROMImage failed!\n");
@@ -1112,6 +1119,11 @@ static NDIS_STATUS rtmp_ee_fr_host(
 	EEPROM_PWR_ON_MODE_T mode;
 #endif /* CONFIG_MT7976_SUPPORT */
 	struct _RTMP_CHIP_OP *ops = hc_get_chip_ops(ad->hdev_ctrl);
+
+	if (!cmd_total || cmd_seq >= cmd_total ||
+	    cmd_total - 1 > (BUFFER_BIN_TOTAL_PAGE_MASK >> BUFFER_BIN_TOTAL_PAGE_SHIFT) ||
+	    cmd_seq > (BUFFER_BIN_PAGE_INDEX_MASK >> BUFFER_BIN_PAGE_INDEX_SHIFT))
+		return NDIS_STATUS_INVALID_DATA;
 
 	ctrl_msg = (EEPROM_MODE_BUFFER << SOURCE_MODE_SHIFT);
 
@@ -1235,22 +1247,18 @@ INT rtmp_ee_bin_write16(
 	return 0;
 }
 
-BOOLEAN rtmp_ee_bin_read_with_range(PRTMP_ADAPTER pAd, UINT32 start, UINT32 Length, UCHAR *pbuf)
+/* Both flash and BIN reads use the physical device's in-memory image. */
+BOOLEAN rtmp_ee_image_read_with_range(PRTMP_ADAPTER pAd, UINT32 start, UINT32 Length, UCHAR *pbuf)
 {
-	BOOLEAN IsEmpty = 0;
-	UINT16  u2Loop;
-	UCHAR   ucValue = 0;
 	struct physical_device *ph_dev = pAd->physical_dev;
 
+	if (!ph_dev->EEPROMImage || (UINT64)start + Length > get_dev_eeprom_size(ph_dev)) {
+		memset(pbuf, 0xff, Length);
+		return TRUE;
+	}
+
 	memcpy(pbuf, ph_dev->EEPROMImage + start, Length);
-
-	for (u2Loop = 0; u2Loop < Length; u2Loop++)
-		ucValue |= pbuf[u2Loop];
-
-	if ((ucValue == 0xff) || (ucValue == 0x00))
-		IsEmpty = 1;
-
-	return IsEmpty;
+	return !memchr_inv(pbuf, 0, Length) || !memchr_inv(pbuf, 0xff, Length);
 }
 
 INT rtmp_ee_bin_write_with_range(PRTMP_ADAPTER pAd, UINT32 start, UINT32 Length, UCHAR *pbuf)
@@ -1819,9 +1827,10 @@ INT RtmpChipOpsEepromHook(
 	pE2pCtrl->e2pCurMode = e2p_type;
 
 	if (ph_dev->EEPROMImage == NULL) {
-		os_alloc_mem(NULL, &ph_dev->EEPROMImage,
-				(get_dev_eeprom_size(ph_dev) > cap->EFUSE_BUFFER_CONTENT_SIZE) ?
-				 get_dev_eeprom_size(ph_dev) : cap->EFUSE_BUFFER_CONTENT_SIZE);
+		/* The Factory image is over 1 MiB and is never a DMA buffer. */
+		os_alloc_vmem(NULL, &ph_dev->EEPROMImage,
+			max_t(UINT32, get_dev_eeprom_size(ph_dev),
+			      max(cap->EEPROM_DEFAULT_BIN_SIZE, cap->EFUSE_BUFFER_CONTENT_SIZE)));
 		if (ph_dev->EEPROMImage == NULL) {
 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_EEPROM, DBG_LVL_ERROR,
 				"Allocate memory for ph_dev->EEPROMImage failed, please check!\n");
@@ -1843,7 +1852,7 @@ INT RtmpChipOpsEepromHook(
 		pChipOps->eeinit = rtmp_ee_bin_init;
 		pChipOps->eeread = rtmp_ee_bin_read16;
 		pChipOps->eewrite = rtmp_ee_bin_write16;
-		pChipOps->eeread_range = rtmp_ee_bin_read_with_range;
+		pChipOps->eeread_range = rtmp_ee_image_read_with_range;
 		pChipOps->eewrite_range = rtmp_ee_bin_write_with_range;
 		pChipOps->ee_gen_cmd = rtmp_ee_fr_host;
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_EEPROM, DBG_LVL_INFO, "NVM is BIN mode\n");

@@ -5798,10 +5798,10 @@ static VOID CmdEfuseBufferRDRsp(struct cmd_msg *msg, char *Data, UINT16 Len)
 }
 #endif /* EEPROM_RETRIEVE_SUPPORT */
 
-VOID MtCmdEfusBufferModeSet(RTMP_ADAPTER *pAd, UINT8 EepromType)
+INT32 MtCmdEfusBufferModeSet(RTMP_ADAPTER *pAd, UINT8 EepromType)
 {
 #ifdef WIFI_UNIFIED_COMMAND
-	UniCmdEfuseBufferModeSet(pAd, EepromType);
+	return UniCmdEfuseBufferModeSet(pAd, EepromType);
 #else
 	struct cmd_msg *msg = NULL;
 	union _EXT_CMD_EFUSE_BUFFER_MODE_T *CmdEfuseBufferMode = NULL;
@@ -5871,6 +5871,7 @@ done:
 
 	MTWF_DBG(NULL, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_DEBUG,
 		 "(ret = %d)\n", ret);
+	return ret;
 #endif
 }
 
@@ -11309,7 +11310,7 @@ INT32 MtCmdSetGroupPreCal_7992(RTMP_ADAPTER *pAd, UINT16 idx, UINT32 length)
 {
 	INT32 ret = 0;
 #ifdef WIFI_UNIFIED_COMMAND
-	UniCmdSetPreCalSetResult(pAd, idx, length, CAL_ID_GROUP_PRE_CAL, 0);
+	ret = UniCmdSetPreCalSetResult(pAd, idx, length, CAL_ID_GROUP_PRE_CAL, 0);
 #else
 	struct cmd_msg *msg;
 	VOID *pCmdGroupPreCalInfo = NULL;
@@ -11362,7 +11363,7 @@ INT32 MtCmdSetDpdFlatnessCal_7992(
 {
 	INT32 ret = 0;
 #ifdef WIFI_UNIFIED_COMMAND
-	UniCmdSetPreCalSetResult(pAd, idx, length, u4CalId, eeprom_ofst);
+	ret = UniCmdSetPreCalSetResult(pAd, idx, length, u4CalId, eeprom_ofst);
 #else
 	struct cmd_msg *msg;
 	VOID *pCmdDpdFlatnessCalInfo = NULL;

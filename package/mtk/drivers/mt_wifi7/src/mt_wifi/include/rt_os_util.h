@@ -407,7 +407,7 @@ VOID    SendAssocIEsToWpaSupplicant(
 	IN	UINT32					ReqVarIELen);
 
 #if defined(RTMP_RBUS_SUPPORT) || defined(RTMP_FLASH_SUPPORT)
-void RtmpFlashRead(
+int RtmpFlashRead(
 	void *hdev_ctrl,
 	UCHAR *p,
 	ULONG a,

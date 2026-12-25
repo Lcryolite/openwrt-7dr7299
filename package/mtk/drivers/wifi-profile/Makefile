@@ -12,6 +12,7 @@ PKG_NAME:=wifi-profile
 PKG_RELEASE:=1
 PKG_BUILD_DEPENDS:=
 PKG_FILE_DEPENDS:=
+PKG_CONFIG_DEPENDS:=CONFIG_first_card_EEPROM_offset CONFIG_first_card_EEPROM_size
 PKG_LICENSE:=GPL-2.0
 
 include $(INCLUDE_DIR)/package.mk

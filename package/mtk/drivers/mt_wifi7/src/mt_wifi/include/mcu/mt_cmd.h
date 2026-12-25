@@ -9145,7 +9145,7 @@ VOID CmdIOWrite32(void *hdev_ctrl, UINT32 Offset, UINT32 Value);
 
 VOID CmdIORead32(void *hdev_ctrl, UINT32 Offset, UINT32 *Value);
 
-VOID MtCmdEfusBufferModeSet(struct _RTMP_ADAPTER *pAd, UINT8 EepromType);
+INT32 MtCmdEfusBufferModeSet(struct _RTMP_ADAPTER *pAd, UINT8 EepromType);
 
 #ifdef EEPROM_RETRIEVE_SUPPORT
 VOID MtCmdEfusBufferModeGet(struct _RTMP_ADAPTER *pAd, UINT8 EepromType, UINT16 dump_offset, UINT16 dump_size, UINT8 *epprom_content);

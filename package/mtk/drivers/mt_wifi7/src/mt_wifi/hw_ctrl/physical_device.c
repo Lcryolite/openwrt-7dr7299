@@ -1022,7 +1022,7 @@ physical_device_exit_device(struct physical_device *device)
 #endif /* LP_SUPPORT */
 
 	if (device->EEPROMImage)
-		os_free_mem(device->EEPROMImage);
+		os_free_vmem(device->EEPROMImage);
 	device->EEPROMImage = NULL;
 	physical_device_free_mac_ad_list(&device->mac_ad_list);
 

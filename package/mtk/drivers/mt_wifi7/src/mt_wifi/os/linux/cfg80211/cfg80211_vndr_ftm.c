@@ -474,30 +474,21 @@ VOID FtmInitBiasTable(
 )
 {
 	RTMP_CHIP_OP *pChipOps = hc_get_chip_ops(pAd->hdev_ctrl);
-	PUCHAR ftmBias = (PUCHAR)&pAd->ftm_bias_tbl;
-	int i = 0;
-	USHORT value = 0;
+	struct loc_bias_table *table = &pAd->ftm_bias_tbl;
+	UINT32 size = get_dev_eeprom_size(pAd->physical_dev);
 
-	if (get_dev_eeprom_size(pAd->physical_dev) >= FTM_BIAS_OFFSET) {
-		// check if wf0 enable for 11mc
-		for (i = 0; i < sizeof(struct loc_cal_info); i++) {
-			pChipOps->eeread(pAd, FTM_BIAS_OFFSET+i, &value);
-			memcpy((ftmBias+i), &value, 1);
-		}
-		if (pAd->ftm_bias_tbl.ftm_cal_info.WF0_Enable == 1) {
-			for (i = 0; i < sizeof(struct loc_bias_table); i++) {
-				pChipOps->eeread(pAd, FTM_BIAS_OFFSET+i, &value);
-				memcpy((ftmBias+i), &value, 1);
-			}
-			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FTM, DBG_LVL_DEBUG,
-				"11mc load wf0 bias table done\n");
-		} else
-			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FTM, DBG_LVL_ERROR,
-				"wf0 didn't enable for 11mc\n");
-	} else
-		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FTM, DBG_LVL_ERROR,
-				"eeprom_size: %x, FTM_BIAS_OFFSET: %x\n",
-				get_dev_eeprom_size(pAd->physical_dev), FTM_BIAS_OFFSET);
+	/* Optional calibration follows the main image. Clear any previous bias. */
+	memset(table, 0, sizeof(*table));
+	if (!pChipOps->eeread_range || size < FTM_BIAS_OFFSET + sizeof(*table))
+		return;
+
+	/* eeread reads two bytes even for the last byte of the table. */
+	if (pChipOps->eeread_range(pAd, FTM_BIAS_OFFSET, sizeof(*table), (PUCHAR)table) ||
+	    !table->ftm_cal_info.WF0_Enable ||
+	    !memchr_inv(&table->ftm_cal_info, 0xff, sizeof(table->ftm_cal_info)) ||
+	    !memchr_inv((PUCHAR)table + sizeof(table->ftm_cal_info), 0xff,
+			sizeof(*table) - sizeof(table->ftm_cal_info)))
+		memset(table, 0, sizeof(*table));
 }
 
 
