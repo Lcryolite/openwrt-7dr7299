@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source_dir=${1:?usage: kernel-25.12.sh SOURCE_DIR}
+source_dir=${1:?usage: kernel-25.12.sh SOURCE_DIR OFFICIAL_COMMIT}
 version_file="$source_dir/target/linux/generic/kernel-6.12"
 
 # Refuse unexpected baselines so a source update requires a patch review.
@@ -17,7 +17,7 @@ LINUX_KERNEL_HASH-6.12.123 = 392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e1
 KERNEL
 
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-bash "$scripts/kernel-generic-25.12.sh" "$source_dir"
+bash "$scripts/kernel-generic-25.12.sh" "$source_dir" "$2"
 
 patches="$source_dir/target/linux/mediatek/patches-6.12"
 # Linux 6.12.123 already checks for missing RX descriptors. Keep the

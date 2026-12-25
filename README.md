@@ -20,6 +20,20 @@ Do not restore a 24.10 network or extroot backup wholesale. Port names,
 bridge membership, VLANs and DNS dependencies changed. Review the
 [driver assessment](docs/25.12-compatibility.md) before hardware tests.
 
+## Clean v4 review
+
+See the [package decisions](docs/25.12-packages.md) and the
+[deferred kernel and upgrade fixes](docs/25.12-review.md). Keep the
+[reviewed upstream revisions](configs/review-25.12.conf) in sync with
+the reviewed package trees. A changed tree requires explicit review.
+
+The default branch hosts the read-only **Review 25.12 upstream revisions**
+workflow. It reads the published `25.12` branch every Monday at 03:17 UTC.
+Use **Run workflow** for a live comparison or a controlled `update`,
+`identical` or `unavailable` scenario. Review the summary or download
+`upstream-25.12`. An incomplete run fails and keeps its partial report.
+Firmware builds and updates require separate decisions.
+
 ## Local build
 
 Install the dependencies listed in the workflow and use a fresh build path.

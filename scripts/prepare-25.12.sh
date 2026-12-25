@@ -12,7 +12,10 @@ git checkout -q --detach FETCH_HEAD
 [[ $(git rev-parse HEAD) == "$base" ]]
 python3 "$project/scripts/stage-25.12.py" "$PWD" .git/board
 cp -R .git/board/. .
-bash "$project/scripts/kernel-25.12.sh" "$PWD"
+official=$(sed -n 's/^official=//p' "$project/configs/review-25.12.conf")
+[[ $official =~ ^[0-9a-f]{40}$ ]]
+bash "$project/scripts/kernel-25.12.sh" "$PWD" "$official"
+bash "$project/scripts/packages-25.12.sh" "$PWD" "$official"
 cp "$project/configs/feeds-25.12.conf" feeds.conf
 ./scripts/feeds update -a || ./scripts/feeds update -a
 ./scripts/feeds install -a

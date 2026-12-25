@@ -1,0 +1,54 @@
+--- a/src/rtl837x_common.c
++++ b/src/rtl837x_common.c
+@@ -653,0 +654,9 @@
++static int rtl837x_vlan_wait(struct rtl837x_priv *priv)
++{
++	u32 tmp;
++
++	return regmap_read_poll_timeout(priv->map, RTL8373_ITA_CTRL0_ADDR, tmp,
++					!(tmp & RTL8373_ITA_CTRL0_TLB_EXECUTE_MASK),
++					0, 1000);
++}
++
+@@ -657,0 +667,4 @@
++
++	ret = rtl837x_vlan_wait(priv);
++	if (ret)
++		return ret;
+@@ -672,6 +685 @@
+-	ret = regmap_read_poll_timeout(priv->map, RTL8373_ITA_CTRL0_ADDR, tmp,
+-		  ((tmp & RTL8373_ITA_CTRL0_TLB_EXECUTE_MASK) == 0),
+-		  0, 1000);
+-	if (ret)
+-		return ret;
+-	return 0;
++	return rtl837x_vlan_wait(priv);
+@@ -685,5 +693 @@
+-	ret = regmap_read_poll_timeout(priv->map, RTL8373_ITA_CTRL0_ADDR, tmp,
+-		  ((tmp & RTL8373_ITA_CTRL0_TLB_EXECUTE_MASK) == 0),
+-		  0, 1000);
+-
+-	ret = rtl837x_reg_write(priv, RTL8373_ITA_WRITE_DATA0_ADDR(0), vlan->val);
++	ret = rtl837x_vlan_wait(priv);
+@@ -702,3 +706 @@
+-	ret = regmap_read_poll_timeout(priv->map, RTL8373_ITA_CTRL0_ADDR, tmp,
+-		  ((tmp & RTL8373_ITA_CTRL0_TLB_EXECUTE_MASK) == 0),
+-		  0, 1000);
++	ret = rtl837x_vlan_wait(priv);
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -61,0 +62,4 @@
++	if (val_l < 0) {
++		ret = val_l;
++		goto out_unlock;
++	}
+@@ -63,3 +67,6 @@
+-
+-    *val = val_l & 0xffff;
+-    *val |= (val_h & 0xffff) << 16;
++	if (val_h < 0) {
++		ret = val_h;
++		goto out_unlock;
++	}
++
++	*val = (u32)val_h << 16 | val_l;

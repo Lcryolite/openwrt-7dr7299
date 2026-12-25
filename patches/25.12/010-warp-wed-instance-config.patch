@@ -1,0 +1,99 @@
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -59,2 +58,0 @@
+-/* protection for attacking if hacker modify the DTS. */
+-#define WED_MAX_NUM 8
+@@ -563,5 +561,3 @@
+-
+-	if (wed_idx == 0)
+-		node = of_find_compatible_node(NULL, NULL, WED0_DEV_NODE);
+-	else
+-		node = of_find_compatible_node(NULL, NULL, WED1_DEV_NODE);
++	const char *compatible = warp_of_ids[wed_idx][0].compatible;
++
++	node = of_find_compatible_node(NULL, NULL, compatible);
+@@ -572 +568 @@
+-				 __func__, (wed_idx) ? WED1_DEV_NODE : WED0_DEV_NODE);
++				 __func__, compatible);
+@@ -731,0 +728 @@
++	of_node_put(node);
+@@ -801,0 +799,5 @@
++	if (!warp_ctrl->warp_num || warp_ctrl->warp_num > ARRAY_SIZE(warp_of_ids)) {
++		warp_dbg(WARP_DBG_ERR, "%s(): invalid WED count %u\n",
++			 __func__, warp_ctrl->warp_num);
++		return -EINVAL;
++	}
+@@ -803,5 +804,0 @@
+-
+-	if (warp_ctrl->warp_num > WED_MAX_NUM) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): Error: wed_get_entry_num is more than %d\n", __func__, WED_MAX_NUM);
+-		return -1;
+-	}
+@@ -815 +812 @@
+-		return -1;
++		return -ENOMEM;
+@@ -1720,0 +1718 @@
++	int ret;
+@@ -1733,2 +1730,0 @@
+-	/*register proc*/
+-	warp_ctrl_proc_init(warp_ctrl);
+@@ -1736 +1732,12 @@
+-	warp_ctrl_init(warp_ctrl);
++	ret = warp_ctrl_init(warp_ctrl);
++	if (!ret) {
++		ret = warp_ctrl_proc_init(warp_ctrl);
++		if (ret)
++			warp_ctrl_exit(warp_ctrl);
++	}
++	if (ret) {
++#ifdef WED_MEM_LEAK_DBG
++		MemInfoListExit();
++#endif
++		return ret;
++	}
+--- a/warp_platform.h
++++ b/warp_platform.h
+@@ -25 +25 @@
+-extern const struct of_device_id warp_of_ids[][2];
++extern const struct of_device_id warp_of_ids[3][2];
+--- a/warp_proc.c
++++ b/warp_proc.c
+@@ -1983 +1983 @@
+-		return -1;
++		return -ENOMEM;
+@@ -2006,7 +2006,5 @@
+-	remove_proc_entry(PROC_ROOT_DIR, warp_ctrl->proc);
+-	return 0;
+-}
+-
+-/*
+-*
+-*/
++	proc_remove(warp_ctrl->proc);
++	warp_ctrl->proc = NULL;
++	return -ENOMEM;
++}
++
+@@ -2016,8 +2014,3 @@
+-	struct proc_dir_entry *proc = (struct proc_dir_entry *)warp_ctrl->proc;
+-
+-	if (proc) {
+-		remove_proc_entry(PROC_CONF_DIR, proc);
+-		remove_proc_entry(PROC_TRACE_DIR, proc);
+-		remove_proc_entry(PROC_ROOT_DIR, NULL);
+-	}
+-}
++	proc_remove(warp_ctrl->proc);
++	warp_ctrl->proc = NULL;
++}
+--- a/wed.c
++++ b/wed.c
+@@ -1321 +1321 @@
+-	if (of_property_read_u32_index(node, "wed_num", 0, &num)) {
++	if (of_property_read_u32_index(node, "wed_num", 0, &num))
+@@ -1323,2 +1323 @@
+-		return 0;
+-	}
++	of_node_put(node);
+@@ -1347,0 +1347 @@
++	of_node_put(node);
