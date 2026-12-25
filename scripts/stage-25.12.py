@@ -83,7 +83,22 @@ def main():
             "e9cd7c3f1529e484b9c53c6acb915ad2aa3588bbe0422d5f4d0e3739d2b7699c"
         ).replace("\r\n", "\n"),
     }
-    files[dts] = files[dts].replace('label = "factory";', 'label = "Factory";')
+    patches = Path(__file__).resolve().parents[1] / "patches/25.12"
+    bmc = patches.parent / "6.6/mt_hwifi/070-mt_hwifi-skip-wed-hnat-hook-on-bmc-tx.patch"
+    files["package/mtk/drivers/mt_wifi7/patches/028-skip-wed-on-bmc-tx.patch"] = bmc.read_text()
+    switch_patch = "003-sfp-poll-and-vlan-state.patch"
+    files[f"{DSA}/patches/{switch_patch}"] = (patches / switch_patch).read_text()
+    for name in ("999-zzz-5400-7992-factory.patch", "999-zzz-5401-dsa-special-tag.patch",
+                 "999-zzz-5402-hnat-device-refs.patch"):
+        files[f"{SOC}/patches-6.12/{name}"] = (patches / name).read_text()
+
+    # The profile spans 0x15c000 bytes. The EEPROM NVMEM cell covers only 0x1e00.
+    files[dts] = (files[dts]
+                  .replace('partition@180000 {', 'factory: partition@180000 {')
+                  .replace('label = "factory";', 'label = "Factory";')
+                  .replace('mt7992@0,0 {', 'mt7992@0,0 {\n'
+                           '\t\t\tcompatible = "mediatek,mt7992";\n'
+                           '\t\t\tmediatek,mtd-eeprom = <&factory 0>;'))
     args.output.mkdir()
     for path, data in files.items():
         target = args.output / path

@@ -22,6 +22,7 @@ jobs:
           sparse-checkout: |
             scripts
             patches/25.12
+            patches/6.6/mt_hwifi
             configs
             immortalwrt/package/kernel/rtl8261d
       - name: Prepare the disposable runner

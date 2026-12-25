@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+scripts=$(cd "$(dirname "$0")" && pwd)
 source_dir=$(realpath "${1:?Expected a build tree}")
 out=$(realpath -m "${2:?Expected a new artifact directory}")
 cd "$source_dir/bin/targets/mediatek/filogic"
@@ -30,6 +31,7 @@ if grep -Ei '^(swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7d
   echo "Unexpected package in clean firmware" >&2
   exit 1
 fi
+bash "$scripts/verify-25.12-board.sh" "$image"
 mkdir "$out"
 "$source_dir/staging_dir/host/bin/fwtool" -i "$out/metadata.json" "$image"
 jq -e '.version.target == "mediatek/filogic" and

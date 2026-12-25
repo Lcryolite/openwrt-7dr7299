@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image=${1:?Expected a TL-7DR7299 sysupgrade FIT}
+dtb=$(mktemp)
+trap 'rm -f "$dtb"' EXIT
+header=$(od -An -N4 -j4 --endian=big -tu4 "$image")
+fdt_offset=$(fdtget -tu "$image" /images/fdt-1 data-offset)
+fdt_size=$(fdtget -tu "$image" /images/fdt-1 data-size)
+root_offset=$(fdtget -tu "$image" /images/rootfs-1 data-offset)
+dd if="$image" of="$dtb" iflag=skip_bytes,count_bytes skip="$((header + fdt_offset))" \
+  count="$fdt_size" status=none
+
+expect() {
+  local actual
+  actual=$(fdtget "$dtb" "$1" "$2")
+  if [[ $actual != "$3" ]]; then
+    echo "$1 $2 expected '$3', got '$actual'" >&2
+    exit 1
+  fi
+}
+
+factory=$(fdtget "$dtb" /__symbols__ factory)
+wifi=$(fdtget "$dtb" /__symbols__ pcie0)/pcie@0,0/mt7992@0,0
+expect "$factory" label Factory
+[[ $(fdtget -tx "$dtb" "$factory" reg) == "180000 400000" ]]
+fdtget "$dtb" "$factory" read-only >/dev/null
+expect "$wifi" compatible mediatek,mt7992
+expect "$wifi" mediatek,mtd-eeprom "$(fdtget "$dtb" "$factory" phandle) 0"
+
+eth=$(fdtget "$dtb" /__symbols__ eth)
+switch=$eth/mdio-bus/switch@1d
+expect "$(fdtget "$dtb" /__symbols__ gsw_port2)" label lan1
+expect "$(fdtget "$dtb" /__symbols__ gsw_port3)" label lan2
+expect "$eth/mac@1" phy-handle "$(fdtget "$dtb" "$eth/mdio-bus/ethernet-phy@1" phandle)"
+expect "$switch" compatible realtek,rtl8372n
+expect "$switch/ports/port@3" ethernet "$(fdtget "$dtb" "$eth/mac@2" phandle)"
+expect "$switch/ports/port@3/fixed-link" speed 10000
+for port in 4 5 6 7; do
+  expect "$switch/ports/port@$port" label "lan$((port - 1))"
+  expect "$switch/ports/port@$port" phy-handle "$(fdtget "$dtb" "$switch/mdio/phy@$port" phandle)"
+done
+expect "$switch/ports/port@8" label sfp
+expect "$switch/ports/port@8" managed in-band-status
+
+read_image_file() {
+  unsquashfs -cat -o "$((header + root_offset))" "$image" "$1"
+}
+
+read_image_file etc/board.d/02_network | grep -A1 -F 'tplink,tl-7dr7299-v1)' |
+  grep -F 'ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"'
+read_image_file etc/wireless/l1profile.dat | grep -Fx 'INDEX0_EEPROM_offset=0x0'
+read_image_file etc/wireless/l1profile.dat | grep -Fx 'INDEX0_EEPROM_size=0x15c000'
+read_image_file etc/wireless/mediatek/mt7992.1.dat | grep -Fx 'WHNAT=1'
+read_image_file etc/modules.d/66-mt7992 | grep -F 'mt7992 option_type=5 rro_mode=4'
+read_image_file lib/wifi/mtwifi.uc | grep -A1 -F '"type": "mtwifi"' | grep -F '"disabled": "1"'
