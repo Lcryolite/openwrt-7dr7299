@@ -1,0 +1,1107 @@
+msgid ""
+msgstr ""
+"PO-Revision-Date: 2026-11-22 21:47+0000\n"
+"Last-Translator: foxi <foxi69@users.noreply.hosted.weblate.org>\n"
+"Language-Team: Hungarian <https://hosted.weblate.org/projects/openwrt/"
+"luciapplicationstravelmate/hu/>\n"
+"Language: hu\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+"X-Generator: Weblate 2026.12.dev0\n"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:135
+msgid "-- AP Selection --"
+msgstr "-- AP kiválasztása --"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:626
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:712
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:747
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:757
+msgid "-- default --"
+msgstr "-- alapértelmezett --"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:803
+msgid "10 run cycles"
+msgstr "10 futási ciklus"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:804
+msgid "30 run cycles"
+msgstr "30 futási ciklus"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:805
+msgid "60 run cycles"
+msgstr "60 futási ciklus"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:354
+msgid ""
+"<b><em>Please note:</em></b> On first start please call the 'Interface "
+"Wizard' once, to make the necessary network- and firewall settings."
+msgstr ""
+"<b><em>Megjegyzés:</em></b> az első indításkor egyszer futtassa az "
+"'Interfészvarázsló' funkciót a szükséges hálózati és tűzfalbeállítások "
+"elvégzéséhez."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:828
+msgid "AP QR-Codes..."
+msgstr "AP QR-kódok..."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1239
+msgid "Add Uplink \"%h\""
+msgstr "\"%h\" uplink hozzáadása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1087
+msgid "Add Uplink..."
+msgstr "Uplink hozzáadása..."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:607
+msgid "Additional Settings"
+msgstr "További beállítások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:716
+msgid ""
+"Additional trigger delay in seconds before travelmate processing begins."
+msgstr ""
+"További aktiválókésleltetés másodpercben, mielőtt a travelmate feldolgozása "
+"elkezdődik."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:676
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1197
+msgid "Anonymous Identity"
+msgstr "Névtelen azonosító"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:650
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1173
+msgid "Authentication"
+msgstr "Hitelesítés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:749
+msgid "Auto Added Open Uplink"
+msgstr "Automatikusan hozzáadott nyílt uplink"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:816
+msgid "Auto Login Script"
+msgstr "Automatikus bejelentkezési szkript"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:678
+msgid "AutoAdd Open Uplinks"
+msgstr "Nyílt uplinkok automatikus hozzáadása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:678
+msgid ""
+"Automatically add open uplinks like hotel captive portals to your wireless "
+"config."
+msgstr ""
+"Nyílt uplinkok, például szállodai captive portálok automatikus hozzáadása a "
+"vezeték nélküli beállításhoz."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:876
+msgid ""
+"Automatically handle VPN connections.<br /> Please note: This feature "
+"requires the additional configuration of <em>Wireguard</em> or <em>OpenVPN</"
+"em>."
+msgstr ""
+"A VPN-kapcsolatok automatikus kezelése.<br /> Megjegyzés: ehhez a funkcióhoz "
+"a <em>Wireguard</em> vagy az <em>OpenVPN</em> további beállítása szükséges."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:596
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:738
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1144
+msgid "BSSID"
+msgstr "BSSID"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:652
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1176
+msgid "CHAP"
+msgstr "CHAP (Kihívás-kézfogás hitelesítési protokoll)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:637
+msgid "Captive Portal Detection"
+msgstr "Captive portál észlelése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:741
+msgid "Captive Portal URL"
+msgstr "Captive portál URL"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:766
+msgid "Changes on this tab needs a travelmate service restart to take effect."
+msgstr ""
+"Az ezen a lapon végzett módosítások a travelmate szolgáltatás újraindítása "
+"után lépnek érvénybe."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:249
+msgid "Channel"
+msgstr "Csatorna"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:637
+msgid ""
+"Check the internet availability, handle captive portal redirections and keep "
+"the uplink connection 'alive'."
+msgstr ""
+"Az internet elérhetőségének ellenőrzése, a captive portál átirányítások "
+"kezelése és az uplink kapcsolat 'életben' tartása."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:352
+msgid ""
+"Configuration of the travelmate package to enable travel router "
+"functionality. For further information %s."
+msgstr ""
+"A travelmate csomag beállítása az utazóútválasztó-funkció engedélyezéséhez. "
+"További információkért %s."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1083
+msgid "Configured"
+msgstr "Beállítva"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:721
+msgid "Connection Limit"
+msgstr "Kapcsolódási korlát"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:674
+msgid ""
+"Detect and skip access points with locally administered (LAA) BSSIDs to "
+"mitigate evil twin attacks."
+msgstr ""
+"Helyileg felügyelt (LAA) BSSID-vel rendelkező hozzáférési pontok észlelése "
+"és kihagyása az evil twin támadások mérséklésére."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:589
+msgid "Device"
+msgstr "Eszköz"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1119
+msgid "Device Name"
+msgstr "Eszköz neve"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:685
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1205
+msgid "Disabled"
+msgstr "Letiltva"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:98
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:190
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:964
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1246
+msgid "Dismiss"
+msgstr "Eltüntetés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:553
+msgid "Drag to reorder"
+msgstr "Húzza az átrendezéshez"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1302
+msgid "Duplicate wireless entry, the uplink station could not be saved."
+msgstr "Ismétlődő vezeték nélküli bejegyzés, az uplink állomás nem menthető."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:769
+msgid "E-Mail Notification"
+msgstr "E-Mail-értesítés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:787
+msgid "E-Mail Profile"
+msgstr "E-Mail-profil"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:772
+msgid "E-Mail Receiver Address"
+msgstr "Címzett E-Mail-címe"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:777
+msgid "E-Mail Sender Address"
+msgstr "Feladó E-Mail-címe"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:608
+msgid "E-Mail Settings"
+msgstr "E-Mail-beállítások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:782
+msgid "E-Mail Topic"
+msgstr "E-Mail tárgya"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:655
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1179
+msgid "EAP-GTC"
+msgstr "EAP-GTC"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:656
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1180
+msgid "EAP-MD5"
+msgstr "EAP-MD5"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:657
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1181
+msgid "EAP-MSCHAPV2"
+msgstr "EAP-MSCHAPV2"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:639
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1165
+msgid "EAP-Method"
+msgstr "EAP-módszer"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:658
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1182
+msgid "EAP-TLS"
+msgstr "EAP-TLS"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:561
+msgid "Edit"
+msgstr "Szerkesztés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:559
+msgid "Edit this network"
+msgstr "Hálózat szerkesztése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1295
+msgid "Empty Password, the uplink station could not be saved."
+msgstr "Üres jelszó, az uplink állomás nem menthető."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1293
+msgid "Empty SSID, the uplink station could not be saved."
+msgstr "Üres SSID, az uplink állomás nem menthető."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1092
+msgid "Empty resultset"
+msgstr "Üres eredményhalmaz"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:613
+msgid "Enable the travelmate service."
+msgstr "A travelmate szolgáltatás engedélyezése."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:697
+msgid "Enable verbose debug logging in case of any processing errors."
+msgstr ""
+"Részletes hibakeresési naplózás engedélyezése feldolgozási hibák esetére."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:565
+msgid "Enable/Disable this network"
+msgstr "A hálózat engedélyezése/letiltása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:613
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:577
+msgid "Enabled"
+msgstr "Engedélyezve"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:604
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1150
+msgid "Encryption"
+msgstr "Titkosítás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:674
+msgid "Evil Twin Protection"
+msgstr "Evil twin elleni védelem"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:817
+msgid ""
+"External script reference which will be called for automated captive portal "
+"logins."
+msgstr ""
+"Külső szkript, amely a captive portálokon való automatikus bejelentkezéshez "
+"kerül meghívásra."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:644
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1170
+msgid "FAST"
+msgstr "FAST"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:688
+msgid "Filter AutoAdd SSIDs"
+msgstr "Automatikusan hozzáadandó SSID-k szűrése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:606
+msgid "General Settings"
+msgstr "Általános beállítások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:670
+msgid "Generate a random unicast MAC address for each uplink connection."
+msgstr "Véletlenszerű unicast MAC-cím előállítása minden uplink kapcsolathoz."
+
+#: applications/luci-app-travelmate/root/usr/share/rpcd/acl.d/luci-app-travelmate.json:3
+msgid "Grant access to LuCI app travelmate"
+msgstr "Hozzáférés engedélyezése az <em>travelmate</em> LuCI alkalmazáshoz"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:708
+msgid "High Priority"
+msgstr "Nagy prioritás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:707
+msgid "Highest Priority"
+msgstr "Legnagyobb prioritás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:731
+msgid ""
+"How long should travelmate wait for a successful wlan uplink connection."
+msgstr "Mennyi ideig várjon a travelmate a sikeres wlan uplink kapcsolatra."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:672
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1194
+msgid "Identity"
+msgstr "Azonosító"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1137
+msgid "Ignore BSSID"
+msgstr "BSSID figyelmen kívül hagyása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1123
+msgid "Interface Name"
+msgstr "Interfész neve"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:819
+msgid "Interface Restart"
+msgstr "Interfész újraindítása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:807
+msgid "Interface Setup"
+msgstr "Interfész beállítása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:731
+msgid "Interface Timeout"
+msgstr "Interfész időkorlátja"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:77
+msgid "Interface Wizard"
+msgstr "Interfészvarázsló"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:811
+msgid "Interface Wizard..."
+msgstr "Interfészvarázsló..."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:120
+msgid "Interface setup failed: %s"
+msgstr "Az interfész beállítása sikertelen: %s"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:700
+msgid "LAN Interface"
+msgstr "LAN-interfész"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:568
+msgid "Last Run"
+msgstr "Utolsó futás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:711
+msgid "Least Priority"
+msgstr "Legkisebb prioritás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:710
+msgid "Less Priority"
+msgstr "Kisebb prioritás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:682
+msgid "Limit AutoAdd"
+msgstr "Automatikus hozzáadás korlátozása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:645
+msgid "Limit VPN processing"
+msgstr "VPN-feldolgozás korlátozása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:645
+msgid "Limit VPN processing to certain interfaces."
+msgstr "A VPN-feldolgozás korlátozása adott interfészekre."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:682
+msgid ""
+"Limit the maximum number of automatically added open uplinks. To disable "
+"this limitation set it to '0'."
+msgstr ""
+"Az automatikusan hozzáadott nyílt uplinkok legnagyobb számának korlátozása. "
+"A korlátozás kikapcsolásához állítsa '0'-ra."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:688
+msgid ""
+"List of SSID patterns for filtering/skipping specific open uplinks, e.g. "
+"'Chromecast*'"
+msgstr ""
+"SSID-minták listája adott nyílt uplinkok szűréséhez/kihagyásához, pl. "
+"'Chromecast*'"
+
+#: applications/luci-app-travelmate/root/usr/share/luci/menu.d/luci-app-travelmate.json:35
+msgid "Log View"
+msgstr "Naplónézet"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:774
+msgid "MAC Address"
+msgstr "MAC-cím"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:653
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1177
+msgid "MSCHAP"
+msgstr "MSCHAP"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:654
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1178
+msgid "MSCHAPV2"
+msgstr "MSCHAPV2"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:680
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1200
+msgid "Mgmt. Frame Protection"
+msgstr "Felügyeleti keretek védelme"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:726
+msgid ""
+"Minimum signal quality threshold as percent for conditional uplink (dis-) "
+"connections."
+msgstr ""
+"A feltételes uplink-(le)csatlakozások legkisebb jelminőségi küszöbe "
+"százalékban."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:97
+msgid "Mixed WPA/WPA2 802.1X"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:82
+msgid "Mixed WPA/WPA2 802.1X (CCMP)"
+msgstr "Vegyes WPA/WPA2 802.1X (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:83
+msgid "Mixed WPA/WPA2 802.1X (TKIP)"
+msgstr "Vegyes WPA/WPA2 802.1X (TKIP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:91
+msgid "Mixed WPA/WPA2 PSK"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:74
+msgid "Mixed WPA/WPA2 PSK (CCMP)"
+msgstr "Vegyes WPA/WPA2 PSK (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:75
+msgid "Mixed WPA/WPA2 PSK (TKIP)"
+msgstr "Vegyes WPA/WPA2 PSK (TKIP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:77
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:93
+msgid "Mixed WPA2/WPA3 802.1X"
+msgstr "Vegyes WPA2/WPA3 802.1X"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:69
+msgid "Mixed WPA2/WPA3 PSK (CCMP)"
+msgstr "Vegyes WPA2/WPA3 PSK (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:662
+msgid "Net Error Check"
+msgstr "Hálózati hiba ellenőrzése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:582
+msgid "Network"
+msgstr "Hálózat"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:313
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:425
+msgid "No"
+msgstr "Nem"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/logtemplate.js:31
+msgid "No %s related logs yet!"
+msgstr "Még nincsenek naplóbejegyzések ehhez: %s!"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:341
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:511
+msgid "No travelmate config found!"
+msgstr "Nem található travelmate-beállítás!"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:344
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:508
+msgid "No wireless config / radio found!"
+msgstr "Nem található vezeték nélküli beállítás / rádió!"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:709
+msgid "Normal Priority"
+msgstr "Normál prioritás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:567
+msgid "On/Off"
+msgstr "Be/ki"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:85
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1035
+msgid "Open"
+msgstr "Nyílt"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:686
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1206
+msgid "Optional"
+msgstr "Opcionális"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:736
+msgid "Overall Timeout"
+msgstr "Teljes időkorlát"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:736
+msgid "Overall retry timeout in seconds."
+msgstr "Teljes újrapróbálkozási időkorlát másodpercben."
+
+#: applications/luci-app-travelmate/root/usr/share/luci/menu.d/luci-app-travelmate.json:19
+msgid "Overview"
+msgstr "Áttekintés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:522
+msgid ""
+"Overview of all configured uplinks for travelmate. You can edit, remove or "
+"prioritize existing uplinks by drag &#38; drop and scan for new ones.<br /> "
+"The currently used uplink connection is emphasized in <span "
+"style=\"color:rgb(51, 119, 204);font-weight:bold\">blue</span>, an encrypted "
+"VPN uplink connection is emphasized in <span style=\"color:rgb(68, 170, "
+"68);font-weight:bold\">green</span>."
+msgstr ""
+"A travelmate összes beállított uplinkjának áttekintése. A meglévő uplinkokat "
+"szerkesztheti, eltávolíthatja vagy húzással &#38; ejtéssel rangsorolhatja, "
+"és újakat kereshet.<br /> A jelenleg használt uplink kapcsolat <span "
+"style=\"color:rgb(51, 119, 204);font-weight:bold\">kékkel</span>, a "
+"titkosított VPN uplink kapcsolat <span style=\"color:rgb(68, 170, 68);font-"
+"weight:bold\">zölddel</span> van kiemelve."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:651
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1175
+msgid "PAP"
+msgstr "PAP (Jelszavas hitelesítési protokoll)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:643
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1169
+msgid "PEAP"
+msgstr "PEAP"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:627
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:634
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1155
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1161
+msgid "Password"
+msgstr "Jelszó"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:718
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1233
+msgid "Password of Private Key"
+msgstr "Személyes kulcs jelszava"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:702
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1220
+msgid "Path to CA-Certificate"
+msgstr "Útvonal a CA-tanúsítványhoz"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:708
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1225
+msgid "Path to Client-Certificate"
+msgstr "Útvonal a klienstanúsítványhoz"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:713
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1229
+msgid "Path to Private Key"
+msgstr "Útvonal a személyes kulcshoz"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:666
+msgid "ProActive Uplink Switch"
+msgstr "Proaktív uplinkváltás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:666
+msgid ""
+"Proactively scan and switch to a higher prioritized uplink, despite of an "
+"already existing connection."
+msgstr ""
+"Proaktív keresés és váltás magasabb prioritású uplinkra, a már meglévő "
+"kapcsolat ellenére is."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:787
+msgid "Profile used by 'msmtp' for travelmate notification E-Mails."
+msgstr "Az 'msmtp' által a travelmate értesítő E-Mailjeihez használt profil."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:823
+msgid "QR-Code"
+msgstr "QR-kód"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:178
+msgid "QR-Code Overview"
+msgstr "QR-kód áttekintés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:622
+msgid "Radio Selection"
+msgstr "Rádióválasztás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:670
+msgid "Randomize MAC Addresses"
+msgstr "MAC-címek véletlenszerűsítése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:794
+msgid ""
+"Re-enable this uplink after the selected number of run cycles if it has been "
+"disabled by the retry limit. The number of revivals is limited by the global "
+"retry limit."
+msgstr ""
+"Az uplink újraengedélyezése a kiválasztott számú futási ciklus után, ha az "
+"újrapróbálkozási korlát miatt le lett tiltva. Az újraélesztések számát a "
+"globális újrapróbálkozási korlát határolja."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:772
+msgid "Receiver address for travelmate notification E-Mails."
+msgstr "A travelmate értesítő E-Mailjeinek címzettje."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:572
+msgid "Remove"
+msgstr "Eltávolítás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:570
+msgid "Remove this network"
+msgstr "A hálózat eltávolítása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:179
+msgid ""
+"Render the QR-Code of the selected Access Point to transfer the WLAN "
+"credentials to your mobile devices comfortably."
+msgstr ""
+"A kiválasztott hozzáférési pont QR-kódjának megjelenítése, hogy a WLAN-"
+"hozzáférési adatokat kényelmesen átvihesse mobileszközeire."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:970
+msgid "Repeat Scan"
+msgstr "Keresés megismétlése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:687
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1207
+msgid "Required"
+msgstr "Kötelező"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:815
+msgid "Restart Interface"
+msgstr "Interfész újraindítása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:622
+msgid "Restrict travelmate to certain radio(s)."
+msgstr "A travelmate korlátozása adott rádió(k)ra."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:721
+msgid "Retry limit to connect to an uplink. Use '0' for unlimited retries."
+msgstr ""
+"Az uplinkhoz való kapcsolódás újrapróbálkozási korlátja. Korlátlan "
+"újrapróbálkozáshoz használja a '0' értéket."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:633
+msgid "Reverse Radio Order"
+msgstr "Fordított rádiósorrend"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:633
+msgid "Reverse the radio processing order."
+msgstr "A rádiók feldolgozási sorrendjének megfordítása."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:793
+msgid "Revive Uplink"
+msgstr "Uplink újraélesztése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:595
+msgid "Run Flags"
+msgstr "Futtatási jelzők"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:592
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:727
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1131
+msgid "SSID"
+msgstr "SSID"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1128
+msgid "SSID (hidden)"
+msgstr "SSID (rejtett)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:123
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1250
+msgid "Save"
+msgstr "Mentés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:832
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:836
+msgid "Save & Restart"
+msgstr "Mentés és újraindítás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1362
+msgid "Saving the new uplink failed: %s"
+msgstr "Az új uplink mentése sikertelen: %s"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:939
+msgid "Scan on %s..."
+msgstr "Keresés ezen: %s..."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:855
+msgid "Script Arguments"
+msgstr "Szkriptargumentumok"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:616
+msgid ""
+"Select an existing wireless WAN network interface or create a new one with "
+"the 'Interface Wizard'."
+msgstr ""
+"Válasszon egy meglévő vezeték nélküli WAN-hálózati interfészt, vagy hozzon "
+"létre újat az 'Interfészvarázsló' segítségével."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:700
+msgid "Select the logical LAN network interface, default is 'lan'."
+msgstr "Válassza ki a logikai LAN-hálózati interfészt, alapértelmezett: 'lan'."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:777
+msgid "Sender address for travelmate notification E-Mails."
+msgstr "A travelmate értesítő E-Mailjeinek feladó címe."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:769
+msgid "Sends notification E-Mails after every succesful uplink connect."
+msgstr "Értesítő E-Mailek küldése minden sikeres uplink-kapcsolódás után."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:706
+msgid "Service Priority"
+msgstr "Szolgáltatás prioritása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:604
+msgid "Settings"
+msgstr "Beállítások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:726
+msgid "Signal Quality Threshold"
+msgstr "Jelminőségi küszöb"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:856
+msgid ""
+"Space separated list of additional arguments passed to the Auto Login "
+"Script, i.e. username and password"
+msgstr ""
+"Az automatikus bejelentkezési szkriptnek átadott további argumentumok "
+"szóközzel elválasztott listája, pl. felhasználónév és jelszó"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:651
+msgid "Standard VPN Service"
+msgstr "Alapértelmezett VPN-szolgáltatás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:657
+msgid "Standard VPN interface"
+msgstr "Alapértelmezett VPN-interfész"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:657
+msgid ""
+"Standard VPN interface which will be automatically added to new STA profiles."
+msgstr ""
+"Alapértelmezett VPN-interfész, amely automatikusan hozzáadódik az új STA-"
+"profilokhoz."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:651
+msgid ""
+"Standard VPN service which will be automatically added to new STA profiles."
+msgstr ""
+"Alapértelmezett VPN-szolgáltatás, amely automatikusan hozzáadódik az új STA-"
+"profilokhoz."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:954
+msgid "Starting wireless scan on '%s'..."
+msgstr "Vezeték nélküli keresés indítása ezen: '%s'..."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:575
+msgid "Station"
+msgstr "Állomás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:554
+msgid "Status"
+msgstr "Állapot"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:803
+msgid "Stop"
+msgstr "Leállítás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:798
+msgid "Stop the travelmate service"
+msgstr "A travelmate szolgáltatás leállítása"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:590
+msgid "System Info"
+msgstr "Rendszerinformáció"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:641
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1167
+msgid "TLS"
+msgstr "TLS"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:642
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1168
+msgid "TTLS"
+msgstr "TTLS"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:86
+msgid "The firewall zone name"
+msgstr "A tűzfalzóna neve"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:111
+msgid "The interface already exists!"
+msgstr "Az interfész már létezik!"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:90
+msgid "The interface metric"
+msgstr "Az interfész mérőszáma"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:908
+msgid "The logical vpn network interface like 'wg0'."
+msgstr "A logikai VPN-hálózati interfész, például 'wg0'."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:741
+msgid ""
+"The selected URL will be used for connectivity- and captive portal checks."
+msgstr ""
+"A kiválasztott URL-t használja a kapcsolat- és captive portál "
+"ellenőrzésekhez."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:706
+msgid "The selected priority will be used for travelmate processes."
+msgstr "A travelmate folyamatai a kiválasztott prioritással futnak."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:751
+msgid ""
+"The selected user agent will be used for connectivity- and captive portal "
+"checks."
+msgstr ""
+"A kiválasztott user agentet használja a kapcsolat- és captive portál "
+"ellenőrzésekhez."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/logtemplate.js:42
+msgid "The syslog output, pre-filtered for messages related to: %s"
+msgstr ""
+"A rendszernapló (syslog) kimenete, előre szűrve az alábbihoz kapcsolódó "
+"üzenetekre: %s"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:82
+msgid "The uplink interface name"
+msgstr "Az uplink interfész neve"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:750
+msgid ""
+"This option is selected by default if this uplink was added automatically "
+"and counts as 'Open Uplink'."
+msgstr ""
+"Ez a beállítás alapértelmezetten be van jelölve, ha az uplink automatikusan "
+"lett hozzáadva, és 'Nyílt uplinknak' számít."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:78
+msgid ""
+"To use Travelmate, you have to set up an uplink interface once. This wizard "
+"creates an IPv4- and an IPv6 alias network interface with all required "
+"network- and firewall settings."
+msgstr ""
+"A Travelmate használatához egyszer be kell állítania egy uplink interfészt. "
+"Ez a varázsló létrehoz egy IPv4- és egy IPv6-alias hálózati interfészt az "
+"összes szükséges hálózati és tűzfalbeállítással."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:782
+msgid "Topic for travelmate notification E-Mails."
+msgstr "A travelmate értesítő E-Mailjeinek tárgya."
+
+#: applications/luci-app-travelmate/root/usr/share/luci/menu.d/luci-app-travelmate.json:3
+msgid "Travelmate"
+msgstr "Travelmate"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:533
+msgid "Travelmate Settings"
+msgstr "Travelmate-beállítások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:662
+msgid ""
+"Treat missing internet availability as an error. A detected captive portal "
+"does not count as an error."
+msgstr ""
+"Az internet-elérhetőség hiányának hibaként kezelése. Az észlelt captive "
+"portál nem számít hibának."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:716
+msgid "Trigger Delay"
+msgstr "Aktiváló késleltetése"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:443
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:442
+msgid "Unable to parse the travelmate runtime information!"
+msgstr "Nem sikerült feldolgozni a travelmate futásidejű információit!"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:64
+msgid "Unable to stop the travelmate service: %s"
+msgstr "Nem sikerült leállítani a travelmate szolgáltatást: %s"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:563
+msgid "Uplink"
+msgstr "Uplink"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:695
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1214
+msgid "Use system certificates"
+msgstr "Rendszertanúsítványok használata"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:775
+msgid "Use the specified MAC address for this uplink."
+msgstr "A megadott MAC-cím használata ehhez az uplinkhoz."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:751
+msgid "User Agent"
+msgstr "User agent"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:876
+msgid "VPN Hook"
+msgstr "VPN-hook"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:908
+msgid "VPN Interface"
+msgstr "VPN-interfész"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:893
+msgid "VPN Service"
+msgstr "VPN-szolgáltatás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:534
+msgid "VPN Settings"
+msgstr "VPN-beállítások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:641
+msgid "VPN connections will be managed by travelmate."
+msgstr "A VPN-kapcsolatokat a travelmate kezeli."
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:641
+msgid "VPN processing"
+msgstr "VPN-feldolgozás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:695
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1214
+msgid "Validate server certificate using built-in system CA bundle"
+msgstr "A szervertanúsítvány ellenőrzése a beépített rendszer-CA-csomaggal"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:697
+msgid "Verbose Debug Logging"
+msgstr "Részletes hibakeresési naplózás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:98
+msgid "WEP Open System"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:99
+msgid "WEP Shared Key"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:96
+msgid "WPA 802.1X"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:80
+msgid "WPA 802.1X (CCMP)"
+msgstr "WPA 802.1X (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:81
+msgid "WPA 802.1X (TKIP)"
+msgstr "WPA 802.1X (TKIP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:90
+msgid "WPA PSK"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:72
+msgid "WPA PSK (CCMP)"
+msgstr "WPA PSK (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:73
+msgid "WPA PSK (TKIP)"
+msgstr "WPA PSK (TKIP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:95
+msgid "WPA2 802.1X"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:78
+msgid "WPA2 802.1X (CCMP)"
+msgstr "WPA2 802.1X (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:79
+msgid "WPA2 802.1X (TKIP)"
+msgstr "WPA2 802.1X (TKIP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:89
+msgid "WPA2 PSK"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:70
+msgid "WPA2 PSK (CCMP)"
+msgstr "WPA2 PSK (CCMP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:71
+msgid "WPA2 PSK (TKIP)"
+msgstr "WPA2 PSK (TKIP)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:76
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:92
+msgid "WPA3 802.1X"
+msgstr "WPA3 802.1X"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:94
+msgid "WPA3 802.1X 192-bit"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:84
+msgid "WPA3 OWE"
+msgstr "WPA3 OWE"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:68
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:88
+msgid "WPA3 PSK (SAE)"
+msgstr "WPA3 PSK (SAE)"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:616
+msgid "WWAN Interface"
+msgstr "WWAN-interfész"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:957
+msgid "Wireless Scan"
+msgstr "Vezeték nélküli keresés"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:532
+msgid "Wireless Settings"
+msgstr "Vezeték nélküli beállítások"
+
+#: applications/luci-app-travelmate/root/usr/share/luci/menu.d/luci-app-travelmate.json:27
+msgid "Wireless Stations"
+msgstr "Vezeték nélküli állomások"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:313
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:425
+msgid "Yes"
+msgstr "Igen"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:660
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1184
+msgid "auth=MSCHAPV2"
+msgstr "auth=MSCHAPV2"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:659
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1183
+msgid "auth=PAP"
+msgstr "auth=PAP"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:111
+msgid "auto"
+msgstr ""
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:353
+msgid "check the online documentation"
+msgstr "tekintse meg az online dokumentációt"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:317
+msgid "connected"
+msgstr "csatlakoztatva"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:802
+msgid "disabled"
+msgstr "letiltva"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1004
+msgid "hidden"
+msgstr "rejtett"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:310
+msgid "not connected"
+msgstr "nincs csatlakoztatva"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:307
+msgid "processing"
+msgstr "feldolgozás"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:313
+msgid "program error"
+msgstr "programhiba"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/overview.js:420
+msgid "stopped"
+msgstr "leállítva"
+
+#: applications/luci-app-travelmate/htdocs/luci-static/resources/view/travelmate/stations.js:1074
+msgid "unknown"
+msgstr "ismeretlen"
