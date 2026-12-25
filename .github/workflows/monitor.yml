@@ -33,8 +33,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             configs
-            scripts
-            immortalwrt/package/kernel/rtl8261d
+            target/linux/generic
       - name: Compare reviewed revisions
         env:
           SCENARIO: ${{ inputs.scenario || 'live' }}

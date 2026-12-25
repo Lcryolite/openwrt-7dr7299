@@ -4,18 +4,12 @@ set -euo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd)
 source_dir=$(realpath "${1:?Expected a build tree}")
 out=$(realpath -m "${2:?Expected a new artifact directory}")
-official=$(sed -n 's/^official=//p' "$scripts/../configs/review-25.12.conf")
-[[ $official =~ ^[0-9a-f]{40}$ ]]
 cd "$source_dir"
-for path in target/linux/generic/{backport-6.12/625-*,pending-6.12/{150-,151-,736-06-}*}.patch \
-  package/base-files/files/{sbin/sysupgrade,etc/uci-defaults/11_network-migrate-bridges}; do
-  git show "$official:$path" | cmp - "$path"
-done
-git diff --exit-code --stat "$official" -- \
-  package/libs/{libpcap,mbedtls,openssl,uclient,ustream-ssl,zlib} \
-  package/network/ipv6/odhcp6c package/network/services/{dnsmasq,dropbear,odhcpd,uhttpd} \
-  package/system/{ca-certificates,procd} package/utils/{busybox,ucode} \
-  package/network/services/hostapd/patches/{008-VLAN,040,041,042,043,050,927}'-*.patch'
+bash "$scripts/reviewed-files-25.12.sh" | diff -u "$scripts/../configs/review-25.12.sha256" -
+if compgen -G 'package/network/services/hostapd/patches/050-*.patch' >/dev/null; then
+  echo "Unexpected hostapd association pruning patch" >&2
+  exit 1
+fi
 cd "$source_dir/bin/targets/mediatek/filogic"
 shopt -s nullglob
 images=(*-tplink_tl-7dr7299-v1-squashfs-sysupgrade.itb)

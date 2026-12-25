@@ -1,0 +1,331 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
+@@ -8,14 +8,8 @@
+ #include "mtk_eth_soc.h"
+ #include "mtk_eth_reset.h"
+ 
+-struct mtk_eth *g_eth;
++static struct mtk_eth __rcu *g_eth;
+ 
+-static int mtk_rest_cnt;
+-int mtk_wifi_num;
+-bool mtk_stop_fail;
+-
+-DECLARE_COMPLETION(wait_ack_done);
+-DECLARE_COMPLETION(wait_ser_done);
+ DECLARE_COMPLETION(wait_tops_done);
+ 
+ bool (*mtk_check_wifi_busy)(u32 wdma_idx) = NULL;
+@@ -23,18 +17,93 @@
+ 
+ void mtk_set_pse_drop(u32 config)
+ {
+-	struct mtk_eth *eth = g_eth;
++	struct mtk_eth *eth;
+ 
++	rcu_read_lock();
++	eth = rcu_dereference(g_eth);
+ 	if (!eth || mtk_is_netsys_v1(eth))
+-		return;
++		goto out;
+ 
+ 	mtk_w32(eth, config, PSE_PPE_DROP(0));
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 		mtk_w32(eth, config, PSE_PPE_DROP(1));
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
+ 		mtk_w32(eth, config, PSE_PPE_DROP(2));
++out:
++	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL(mtk_set_pse_drop);
++
++/* Snapshot participants under RTNL before notifying. An idle chip can
++ * reply synchronously, while a running chip replies from its SER worker.
++ */
++bool mtk_reset_notify_wifi(struct mtk_eth *eth, struct net_device *dev,
++			   u32 event, u32 ack)
++{
++	unsigned long done = 1;
++	int i;
++
++	ASSERT_RTNL();
++	reinit_completion(&eth->reset.wifi_done);
++	eth->reset.wifi_ack = ack;
++	eth->reset.wifi_pending = 0;
++	for (i = 0; i < ARRAY_SIZE(eth->reset.wifi); i++)
++		if (eth->reset.wifi[i])
++			eth->reset.wifi_pending |= BIT(i);
++
++	call_netdevice_notifiers(event, dev);
++	if (eth->reset.wifi_pending) {
++		rtnl_unlock();
++		/* Allow two of the WLAN driver's five-second L1 SER intervals. */
++		done = wait_for_completion_timeout(&eth->reset.wifi_done, 10 * HZ);
++		rtnl_lock();
++		if (!done && eth->reset.wifi_pending)
++			dev_err(eth->dev, "WLAN reset timeout, event %#x, pending %#x\n",
++				event, eth->reset.wifi_pending);
++	}
++
++	eth->reset.wifi_ack = 0;
++	eth->reset.wifi_pending = 0;
++	return done && (event != MTK_FE_STOP_TRAFFIC || eth->reset.event == event);
++}
++
++static void mtk_wifi_event(struct mtk_eth *eth, struct net_device *dev, unsigned long event)
++{
++	int i, free_slot = -1;
++
++	for (i = 0; i < ARRAY_SIZE(eth->reset.wifi); i++) {
++		if (eth->reset.wifi[i] == dev)
++			break;
++		if (!eth->reset.wifi[i])
++			free_slot = i;
++	}
++
++	if (event == MTK_WIFI_CHIP_ONLINE) {
++		if (i == ARRAY_SIZE(eth->reset.wifi)) {
++			if (WARN_ON_ONCE(free_slot < 0))
++				return;
++			eth->reset.wifi[free_slot] = dev;
++		}
++		return;
++	}
++	if (i == ARRAY_SIZE(eth->reset.wifi))
++		return;
++
++	if (event == MTK_WIFI_CHIP_OFFLINE || event == NETDEV_UNREGISTER)
++		eth->reset.wifi[i] = NULL;
++	else if (event != eth->reset.wifi_ack &&
++		 !(event == MTK_FE_STOP_TRAFFIC_DONE_FAIL &&
++		   eth->reset.wifi_ack == MTK_FE_STOP_TRAFFIC_DONE))
++		return;
++
++	if (!(eth->reset.wifi_pending & BIT(i)))
++		return;
++	eth->reset.wifi_pending &= ~BIT(i);
++	if (event == MTK_FE_STOP_TRAFFIC_DONE_FAIL)
++		eth->reset.event = MTK_FE_START_RESET;
++	if (!eth->reset.wifi_pending)
++		complete(&eth->reset.wifi_done);
++}
+ 
+ static int mtk_eth_netdevice_event(struct notifier_block *n, unsigned long event, void *ptr)
+ {
+@@ -44,29 +113,14 @@
+ 	case MTK_TOPS_DUMP_DONE:
+ 		complete(&wait_tops_done);
+ 		break;
++	case MTK_WIFI_CHIP_ONLINE:
++	case MTK_WIFI_CHIP_OFFLINE:
++	case NETDEV_UNREGISTER:
+ 	case MTK_WIFI_RESET_DONE:
+ 	case MTK_FE_STOP_TRAFFIC_DONE:
+-		pr_info("%s rcv done event:%lx\n", __func__, event);
+-		mtk_rest_cnt--;
+-		if (!mtk_rest_cnt) {
+-			complete(&wait_ser_done);
+-			mtk_rest_cnt = mtk_wifi_num;
+-		}
+-		break;
+-	case MTK_WIFI_CHIP_ONLINE:
+-		mtk_wifi_num++;
+-		mtk_rest_cnt = mtk_wifi_num;
+-		break;
+-	case MTK_WIFI_CHIP_OFFLINE:
+-		mtk_wifi_num--;
+-		mtk_rest_cnt = mtk_wifi_num;
+-		break;
+ 	case MTK_FE_STOP_TRAFFIC_DONE_FAIL:
+-		mtk_stop_fail = true;
+-		eth->reset.event = MTK_FE_START_RESET;
+-		pr_info("%s rcv done event:%lx\n", __func__, event);
+-		complete(&wait_ser_done);
+-		mtk_rest_cnt = mtk_wifi_num;
++	case MTK_WIFI_L1SER_DONE:
++		mtk_wifi_event(eth, netdev_notifier_info_to_dev(ptr), event);
+ 		break;
+ 	case MTK_FE_START_RESET_INIT:
+ 		pr_info("%s rcv fe start reset init event:%lx\n", __func__, event);
+@@ -75,10 +129,6 @@
+ 			mtk_reset_event_update(eth, MTK_EVENT_FORCE);
+ 			schedule_work(&eth->pending_work);
+ 		}
+-		break;
+-	case MTK_WIFI_L1SER_DONE:
+-		pr_info("%s rcv wifi done ack :%lx\n", __func__, event);
+-		complete(&wait_ack_done);
+ 		break;
+ 	default:
+ 		break;
+@@ -89,10 +139,19 @@
+ 
+ int mtk_eth_netdevice_event_init(struct mtk_eth *eth)
+ {
+-	g_eth = eth;
++	int err;
+ 
++	init_completion(&eth->reset.wifi_done);
+ 	eth->reset.netdevice_notifier.notifier_call = mtk_eth_netdevice_event;
+-	register_netdevice_notifier(&eth->reset.netdevice_notifier);
++	err = register_netdevice_notifier(&eth->reset.netdevice_notifier);
++	if (!err)
++		rcu_assign_pointer(g_eth, eth);
++	return err;
++}
+ 
+-	return 0;
++void mtk_eth_netdevice_event_exit(struct mtk_eth *eth)
++{
++	unregister_netdevice_notifier(&eth->reset.netdevice_notifier);
++	RCU_INIT_POINTER(g_eth, NULL);
++	synchronize_rcu();
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -22,12 +22,11 @@
+ #define MTK_TOPS_DUMP_DONE		(0x3001)
+ #define MTK_FE_RESET_NAT_DONE		(0x4001)
+ 
+-extern struct completion wait_ser_done;
+-extern struct completion wait_ack_done;
+ extern struct completion wait_tops_done;
+-extern int mtk_wifi_num;
+-extern bool mtk_stop_fail;
+ 
++bool mtk_reset_notify_wifi(struct mtk_eth *eth, struct net_device *dev,
++			   u32 event, u32 ack);
++void mtk_eth_netdevice_event_exit(struct mtk_eth *eth);
+ void mtk_set_pse_drop(u32 config);
+ int mtk_eth_netdevice_event_init(struct mtk_eth *eth);
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -6538,31 +6538,17 @@
+ 		if (!eth->netdev[i])
+ 			continue;
+ 
+-		pr_info("send event:%x !\n", eth->reset.event);
+-		if (eth->reset.event == MTK_FE_STOP_TRAFFIC)
+-			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC,
+-						 eth->netdev[i]);
+-		else
+-			call_netdevice_notifiers(MTK_FE_START_RESET,
+-						 eth->netdev[i]);
+-
+-		rtnl_unlock();
+-		if (mtk_wifi_num > 0) {
+-			pr_info("waiting event from wifi\n");
+-			wait_for_completion(&wait_ser_done);
+-			if (mtk_is_netsys_v3_or_greater(eth) && mtk_stop_fail) {
+-				rtnl_lock();
+-				call_netdevice_notifiers(MTK_FE_START_RESET,
+-							 eth->netdev[i]);
+-				rtnl_unlock();
+-				pr_info("waiting event when stop fail\n");
+-				wait_for_completion(&wait_ser_done);
+-				mtk_stop_fail = 0;
+-			}
+-		}
++		if (eth->reset.event == MTK_FE_STOP_TRAFFIC &&
++		    !mtk_reset_notify_wifi(eth, eth->netdev[i], MTK_FE_STOP_TRAFFIC,
++					   MTK_FE_STOP_TRAFFIC_DONE))
++			eth->reset.event = MTK_FE_START_RESET;
++
++		if (eth->reset.event != MTK_FE_STOP_TRAFFIC)
++			mtk_reset_notify_wifi(eth, eth->netdev[i], MTK_FE_START_RESET,
++					      MTK_WIFI_RESET_DONE);
++
+ 		if (!try_wait_for_completion(&wait_tops_done))
+ 			pr_warn("wait for TOPS response timeout !\n");
+-		rtnl_lock();
+ 		break;
+ 	}
+ #else
+@@ -6623,23 +6609,14 @@
+ 		if (!eth->netdev[i])
+ 			continue;
+ 
+-		if (eth->reset.event == MTK_FE_STOP_TRAFFIC) {
+-			pr_info("send MTK_FE_START_TRAFFIC event !\n");
+-			call_netdevice_notifiers(MTK_FE_START_TRAFFIC,
+-						 eth->netdev[i]);
+-		} else {
+-			pr_info("send MTK_FE_RESET_DONE event !\n");
+-			call_netdevice_notifiers(MTK_FE_RESET_DONE,
+-						 eth->netdev[i]);
+-
+-			if (mtk_is_netsys_v3_or_greater(eth) &&
+-			    mtk_wifi_num > 0) {
+-				pr_info("waiting done ack from wifi\n");
+-				rtnl_unlock();
+-				wait_for_completion(&wait_ack_done);
+-				rtnl_lock();
+-			}
+-		}
++		if (eth->reset.event == MTK_FE_STOP_TRAFFIC)
++			call_netdevice_notifiers(MTK_FE_START_TRAFFIC, eth->netdev[i]);
++		else if (mtk_is_netsys_v3_or_greater(eth))
++			mtk_reset_notify_wifi(eth, eth->netdev[i], MTK_FE_RESET_DONE,
++					      MTK_WIFI_L1SER_DONE);
++		else
++			call_netdevice_notifiers(MTK_FE_RESET_DONE, eth->netdev[i]);
++
+ 		call_netdevice_notifiers(MTK_FE_RESET_NAT_DONE,
+ 					 eth->netdev[i]);
+ 		break;
+@@ -6724,9 +6701,6 @@
+ {
+ 	mtk_sgmii_destroy(eth);
+ 	mtk_unreg_dev(eth);
+-	cancel_work_sync(&eth->pending_work);
+-	cancel_work_sync(&eth->netdev_restart_work);
+-	cancel_delayed_work_sync(&eth->reset.monitor_work);
+ 
+ 	mtk_free_dev(eth);
+ 
+@@ -8127,7 +8101,9 @@
+ 
+ 	platform_set_drvdata(pdev, eth);
+ #if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-	mtk_eth_netdevice_event_init(eth);
++	err = mtk_eth_netdevice_event_init(eth);
++	if (err)
++		goto err_unreg_netdev;
+ #endif
+ 	schedule_delayed_work(&eth->reset.monitor_work,
+ 			      MTK_DMA_MONITOR_TIMEOUT);
+@@ -8176,6 +8152,12 @@
+ 
+ 	mtk_gso_skb_copy_head = NULL;
+ 	mtk_ip_frag_skb_copy_head = NULL;
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT)
++	mtk_eth_netdevice_event_exit(eth);
++#endif
++	cancel_delayed_work_sync(&eth->reset.monitor_work);
++	cancel_work_sync(&eth->pending_work);
++	cancel_work_sync(&eth->netdev_restart_work);
+ 
+ 	if (eth->esw_base)
+ 		iounmap(eth->esw_base);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -9,6 +9,7 @@
+ #ifndef MTK_ETH_H
+ #define MTK_ETH_H
+ 
++#include <linux/completion.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/netdevice.h>
+ #include <linux/of_net.h>
+@@ -1864,6 +1865,10 @@
+ 	struct {
+ 		struct delayed_work monitor_work;
+ 		struct notifier_block netdevice_notifier;
++		struct net_device *wifi[3];
++		struct completion wifi_done;
++		u32 wifi_pending;
++		u32 wifi_ack;
+ 		atomic_t force;
+ 		u32 event;
+ 		u32 count[32];

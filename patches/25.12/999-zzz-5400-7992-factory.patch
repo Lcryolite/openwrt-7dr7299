@@ -1,6 +1,0 @@
---- a/drivers/net/wireless/wifi_utility/mt_wifi_of.c
-+++ b/drivers/net/wireless/wifi_utility/mt_wifi_of.c
-@@ -22,1 +22,2 @@
--	return of_device_is_compatible(np, "mediatek,wbsys") ||
-+	return of_device_is_compatible(np, "mediatek,mt7992") ||
-+	       of_device_is_compatible(np, "mediatek,wbsys") ||

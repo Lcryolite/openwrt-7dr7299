@@ -19,12 +19,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: |
-            scripts
-            patches/25.12
-            patches/6.6/mt_hwifi
-            configs
-            immortalwrt/package/kernel/rtl8261d
       - name: Prepare the disposable runner
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
@@ -38,15 +32,13 @@ jobs:
             libyaml-dev jq gperf texinfo libglib2.0-dev help2man
           df -h .
       - name: Prepare Linux 6.12.123, board, feeds and clean configuration
-        run: bash scripts/prepare-25.12.sh source
+        run: bash scripts/prepare-25.12.sh
       - name: Download sources
-        working-directory: source
         run: make -j8 download || make -j1 download V=s
       - name: Compile clean firmware
-        working-directory: source
         run: make -j"$(nproc)" || make -j1 V=s
       - name: Verify FIT metadata, kernel and drivers
-        run: bash scripts/verify-25.12.sh source artifacts
+        run: bash scripts/verify-25.12.sh . artifacts
       - uses: actions/upload-artifact@v4
         with:
           name: tl-7dr7299-v1-clean-25.12-6.12.123-${{ github.run_id }}-${{ github.run_attempt }}

@@ -7,11 +7,6 @@ cd "${1:?Expected a prepared 25.12 source tree}"
 profile=defconfig/low-mem-512m/mt7988-mt7992-be7200.config
 radio=package/mtk/applications/mtwifi-cfg-ucode/files/lib/wifi/mtwifi.uc
 
-# The vendor hotplug handler brings up new, unencrypted networks immediately.
-# Disable only newly generated radios. Existing UCI settings take precedence.
-if ! grep -Fqx '        "disabled": "1",' "$radio"; then
-  sed -i '/^        "type": "mtwifi",$/a\        "disabled": "1",' "$radio"
-fi
 grep -A1 -Fx '        "type": "mtwifi",' "$radio" | grep -Fxq '        "disabled": "1",'
 
 # Take only the SDK sections. The stock profile targets multiple other boards.
