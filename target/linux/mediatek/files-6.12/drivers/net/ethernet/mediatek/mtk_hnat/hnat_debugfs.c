@@ -45,7 +45,6 @@ int xlat_toggle;
 int l2br_toggle;
 int l4s_toggle;
 bool pppoe_br_rule_mode;
-struct hnat_desc headroom[DEF_ETRY_NUM];
 unsigned int dbg_cpu_reason_cnt[MAX_CRSN_NUM];
 
 /* Per-PPE: serializes the PPE_MIB_SER_* read sequence and the acct accumulation */
@@ -929,11 +928,19 @@ static int binding_threshold(int threshold)
 {
 	int i;
 
+	/* check illegal input */
+	if (threshold < 0 || threshold > 65535) {
+		pr_err("current binding threshold =%d is forbidden! should be 0~65535\n", threshold);
+		return 0;
+	}
+
 	pr_info("Binding Threshold = %d\n", threshold);
 	hnat_priv->bind_threshold = threshold;
 
+	/* only set lower bit here, since writel may cause unexpected behavior */
 	for (i = 0; i < CFG_PPE_NUM; i++)
-		writel(threshold, hnat_priv->ppe_base[i] + PPE_BNDR);
+		cr_set_field(hnat_priv->ppe_base[i] + PPE_BNDR,
+			     BIND_RATE, threshold);
 
 	return 0;
 }
@@ -1782,6 +1789,7 @@ static int hnat_whnat_show(struct seq_file *m, void *private)
 	int i;
 	struct net_device *dev;
 
+	guard(mutex)(&hnat_priv->if_lock);
 	for (i = 0; i < MAX_IF_NUM; i++) {
 		dev = hnat_priv->wifi_hook_if[i];
 		if (dev)
@@ -2300,6 +2308,61 @@ static const struct file_operations hnat_entry_fops = {
 	.release = single_release,
 };
 
+static int __hnat_stats_read(struct seq_file *m, void *private, u32 ppe_id)
+{
+	struct mtk_hnat *h = hnat_priv;
+	struct foe_entry *entry, *end;
+	int cnt;
+
+	if (ppe_id >= CFG_PPE_NUM)
+		return -EINVAL;
+
+	cnt = 0;
+	entry = h->foe_table_cpu[ppe_id];
+	end = h->foe_table_cpu[ppe_id] + hnat_priv->foe_etry_num;
+
+	while (entry < end) {
+		if (entry->bfib1.state == dbg_entry_state)
+			cnt++;
+		entry++;
+	}
+
+	seq_printf(m, "PPE%d: entry num=%d, %s state num=%d\n",
+		ppe_id, hnat_priv->foe_etry_num,
+		dbg_entry_state == 0 ?
+		"Invalid" : dbg_entry_state == 1 ?
+		"Unbind" : dbg_entry_state == 2 ?
+		"BIND" : dbg_entry_state == 3 ?
+		"FIN" : "Unknown", cnt);
+
+	return 0;
+}
+
+static int hnat_stats_read(struct seq_file *m, void *private)
+{
+	int i;
+
+	seq_printf(m, "PPE num=%d\n", CFG_PPE_NUM);
+
+	for (i = 0; i < CFG_PPE_NUM; i++) {
+		__hnat_stats_read(m, private, i);
+	}
+
+	return 0;
+}
+
+static int hnat_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hnat_stats_read, file->private_data);
+}
+
+static const struct file_operations hnat_stats_fops = {
+	.open = hnat_stats_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static int __hnat_setting_read(struct seq_file *m, void *private, u32 ppe_id)
 {
 	struct mtk_hnat *h = hnat_priv;
@@ -2467,10 +2530,14 @@ static void print_hw_mcast(struct ppe_mcast_group *group)
 
 static int mcast_table_dump(struct seq_file *m, void *private)
 {
+	struct ppe_mcast_table *pmcast = hnat_priv->pmcast;
 	struct ppe_mcast_group *group;
 
+	if (!pmcast)
+		return -EOPNOTSUPP;
+
 	pr_info("==== PPE Multicast Group List ====\n");
-	list_for_each_entry(group, &hnat_priv->pmcast->groups, list) {
+	list_for_each_entry(group, &pmcast->groups, list) {
 		if (group->ppe_id != -1)
 			print_hw_mcast(group);
 	}
@@ -2524,6 +2591,7 @@ static int hnat_ext_show(struct seq_file *m, void *private)
 	int i;
 	struct extdev_entry *ext_entry;
 
+	guard(mutex)(&hnat_priv->if_lock);
 	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
 		ext_entry = hnat_priv->ext_if[i];
 		if (ext_entry->dev)
@@ -2547,11 +2615,11 @@ static const struct file_operations hnat_ext_fops = {
 	.release = single_release,
 };
 
-static ssize_t hnat_ppd_if_write(struct file *file, const char __user *buffer,
-				 size_t count, loff_t *data)
+static ssize_t hnat_wan_if_write(struct file *file, const char __user *buffer,
+				  size_t count, loff_t *data)
 {
 	char buf[IFNAMSIZ];
-	struct net_device *dev;
+	struct net_device *dev, *old_dev;
 	char *p, *tmp;
 
 	if (count >= IFNAMSIZ)
@@ -2563,32 +2631,213 @@ static ssize_t hnat_ppd_if_write(struct file *file, const char __user *buffer,
 
 	tmp = buf;
 	p = strsep(&tmp, "\n\r ");
+	if (!p || !*p)
+		return -EINVAL;
+
+	rtnl_lock();
 	dev = dev_get_by_name(&init_net, p);
-
-	if (dev) {
-		if (hnat_priv->g_ppdev)
-			dev_put(hnat_priv->g_ppdev);
-		hnat_priv->g_ppdev = dev;
-
-		strncpy(hnat_priv->ppd, p, IFNAMSIZ - 1);
-		pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
-	} else {
-		pr_info("no such device!\n");
+	if (!dev) {
+		rtnl_unlock();
+		pr_err("%s : no such device: %s !\n", __func__, p);
+		return -ENODEV;
 	}
+
+	/* only update when the dev actually changed */
+	if (hnat_priv->g_wandev == dev &&
+		!strncmp(hnat_priv->wan, p, IFNAMSIZ)) {
+		rtnl_unlock();
+		dev_put(dev);
+
+		goto end;
+	}
+
+	old_dev = hnat_priv->g_wandev;
+	WRITE_ONCE(hnat_priv->g_wandev, dev);
+
+	strscpy(hnat_priv->wan, p, IFNAMSIZ);
+	rtnl_unlock();
+
+	if (old_dev)
+		dev_put(old_dev);
+end:
+	pr_info("hnat_priv wan = %s\n", hnat_priv->wan);
+
+	return count;
+}
+
+static int hnat_wan_if_read(struct seq_file *m, void *private)
+{
+	guard(rtnl)();
+	seq_printf(m, "%s\n", hnat_priv->wan);
+	seq_printf(m, "g_wandev=%s\n",
+		   hnat_priv->g_wandev ? hnat_priv->g_wandev->name : "NULL");
+
+	return 0;
+}
+
+static int hnat_wan_if_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hnat_wan_if_read, file->private_data);
+}
+
+static const struct file_operations hnat_wan_if_fops = {
+	.open = hnat_wan_if_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.write = hnat_wan_if_write,
+	.release = single_release,
+};
+
+static ssize_t hnat_lan_if_write(struct file *file, const char __user *buffer,
+				  size_t count, loff_t *data)
+{
+	char buf[IFNAMSIZ];
+	char *p, *tmp;
+
+	if (count >= IFNAMSIZ)
+		return -EFAULT;
+
+	memset(buf, 0, IFNAMSIZ);
+	if (copy_from_user(buf, buffer, count))
+		return -EFAULT;
+
+	tmp = buf;
+	p = strsep(&tmp, "\n\r ");
+	if (!p || !*p)
+		return -EINVAL;
+
+	/* only update when the name actually changed */
+	if (strncmp(hnat_priv->lan, p, IFNAMSIZ)) {
+		strscpy(hnat_priv->lan, p, IFNAMSIZ);
+	}
+	pr_info("hnat_priv lan = %s\n", hnat_priv->lan);
+
+	return count;
+}
+
+static int hnat_lan_if_read(struct seq_file *m, void *private)
+{
+	seq_printf(m, "%s\n", hnat_priv->lan);
+
+	return 0;
+}
+
+static int hnat_lan_if_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hnat_lan_if_read, file->private_data);
+}
+
+static const struct file_operations hnat_lan_if_fops = {
+	.open = hnat_lan_if_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.write = hnat_lan_if_write,
+	.release = single_release,
+};
+
+static ssize_t hnat_lan2_if_write(struct file *file, const char __user *buffer,
+				  size_t count, loff_t *data)
+{
+	char buf[IFNAMSIZ];
+	char *p, *tmp;
+
+	if (count >= IFNAMSIZ)
+		return -EFAULT;
+
+	memset(buf, 0, IFNAMSIZ);
+	if (copy_from_user(buf, buffer, count))
+		return -EFAULT;
+
+	tmp = buf;
+	p = strsep(&tmp, "\n\r ");
+	if (!p || !*p)
+		return -EINVAL;
+
+	/* only update when the name actually changed */
+	if (strncmp(hnat_priv->lan2, p, IFNAMSIZ)) {
+		strscpy(hnat_priv->lan2, p, IFNAMSIZ);
+	}
+	pr_info("hnat_priv lan2 = %s\n", hnat_priv->lan2);
+
+	return count;
+}
+
+static int hnat_lan2_if_read(struct seq_file *m, void *private)
+{
+	seq_printf(m, "%s\n", hnat_priv->lan2);
+
+	return 0;
+}
+
+static int hnat_lan2_if_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hnat_lan2_if_read, file->private_data);
+}
+
+static const struct file_operations hnat_lan2_if_fops = {
+	.open = hnat_lan2_if_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.write = hnat_lan2_if_write,
+	.release = single_release,
+};
+
+static ssize_t hnat_ppd_if_write(struct file *file, const char __user *buffer,
+				 size_t count, loff_t *data)
+{
+	char buf[IFNAMSIZ];
+	struct net_device *dev, *old_dev;
+	char *p, *tmp;
+
+	if (count >= IFNAMSIZ)
+		return -EFAULT;
+
+	memset(buf, 0, IFNAMSIZ);
+	if (copy_from_user(buf, buffer, count))
+		return -EFAULT;
+
+	tmp = buf;
+	p = strsep(&tmp, "\n\r ");
+	if (!p || !*p)
+		return -EINVAL;
+
+	rtnl_lock();
+	dev = dev_get_by_name(&init_net, p);
+	if (!dev) {
+		rtnl_unlock();
+		pr_err("%s : no such device: %s !\n", __func__, p);
+		return -ENODEV;
+	}
+
+	/* only update when the dev actually changed */
+	if (hnat_priv->g_ppdev == dev &&
+		!strncmp(hnat_priv->ppd, p, IFNAMSIZ)) {
+		rtnl_unlock();
+		dev_put(dev);
+
+		goto end;
+	}
+
+	old_dev = hnat_priv->g_ppdev;
+	WRITE_ONCE(hnat_priv->g_ppdev, dev);
+
+	strscpy(hnat_priv->ppd, p, IFNAMSIZ);
+	rtnl_unlock();
+
+	if (old_dev)
+		dev_put(old_dev);
+end:
+	pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
 
 	return count;
 }
 
 static int hnat_ppd_if_read(struct seq_file *m, void *private)
 {
-	pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
-
-	if (hnat_priv->g_ppdev) {
-		pr_info("hnat_priv g_ppdev name = %s\n",
-			hnat_priv->g_ppdev->name);
-	} else {
-		pr_info("hnat_priv g_ppdev is null!\n");
-	}
+	guard(rtnl)();
+	seq_printf(m, "%s\n", hnat_priv->ppd);
+	seq_printf(m, "g_ppdev=%s\n",
+		   hnat_priv->g_ppdev ? hnat_priv->g_ppdev->name : "NULL");
 
 	return 0;
 }
@@ -2663,7 +2912,7 @@ static const struct file_operations hnat_mape_toggle_fops = {
 
 static int hnat_hook_toggle_read(struct seq_file *m, void *private)
 {
-	pr_info("value=%d, hook is %s now!\n", hook_toggle, (hook_toggle) ? "enabled" : "disabled");
+	seq_printf(m, "%s\n", READ_ONCE(hook_toggle) ? "enabled" : "disabled");
 
 	return 0;
 }
@@ -2676,21 +2925,20 @@ static int hnat_hook_toggle_open(struct inode *inode, struct file *file)
 static ssize_t hnat_hook_toggle_write(struct file *file, const char __user *buffer,
 				      size_t count, loff_t *data)
 {
-	char buf[8] = {0};
-	int len = count;
+	bool enable;
+	int ret;
 
-	if ((len > 8) || copy_from_user(buf, buffer, len))
-		return -EFAULT;
+	ret = kstrtobool_from_user(buffer, count, &enable);
+	if (ret)
+		return ret;
 
-	if (buf[0] == '1' && !hook_toggle) {
-		pr_info("hook is going to be enabled !\n");
-		hnat_enable_hook();
-	} else if (buf[0] == '0' && hook_toggle) {
-		pr_info("hook is going to be disabled !\n");
-		hnat_disable_hook();
-	}
-
-	return len;
+	/* Serialize with the FE reset notifier. */
+	rtnl_lock();
+	ret = enable ? hnat_enable_hook() : hnat_disable_hook();
+	rtnl_unlock();
+	if (ret)
+		return ret;
+	return count;
 }
 
 static const struct file_operations hnat_hook_toggle_fops = {
@@ -4194,7 +4442,7 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 	char name[16], name_symlink[48];
 
 	root = debugfs_create_dir("hnat", NULL);
-	if (!root) {
+	if (IS_ERR_OR_NULL(root)) {
 		dev_notice(h->dev, "%s:err at %d\n", __func__, __LINE__);
 		ret = -ENOMEM;
 		goto err0;
@@ -4228,6 +4476,8 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 			    &cpu_reason_fops);
 	debugfs_create_file("hnat_entry", 0444, root, h,
 			    &hnat_entry_fops);
+	debugfs_create_file("hnat_stats", 0444, root, h,
+			    &hnat_stats_fops);
 	debugfs_create_file("hnat_setting", 0444, root, h,
 			    &hnat_setting_fops);
 	debugfs_create_file("mcast_table", 0444, root, h,
@@ -4246,6 +4496,12 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 			    &hnat_qos_toggle_fops);
 	debugfs_create_file("hnat_version", 0444, root, h,
 			    &hnat_version_fops);
+	debugfs_create_file("hnat_wan_if", 0444, root, h,
+			    &hnat_wan_if_fops);
+	debugfs_create_file("hnat_lan_if", 0444, root, h,
+			    &hnat_lan_if_fops);
+	debugfs_create_file("hnat_lan2_if", 0444, root, h,
+			    &hnat_lan2_if_fops);
 	debugfs_create_file("hnat_ppd_if", 0444, root, h,
 			    &hnat_ppd_if_fops);
 	debugfs_create_file("static_entry", 0444, root, h,
@@ -4302,6 +4558,7 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 
 err1:
 	debugfs_remove_recursive(root);
+	h->root = NULL;
 err0:
 	return ret;
 }

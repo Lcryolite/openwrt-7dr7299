@@ -235,6 +235,7 @@
 #define DEF_UDP_KA		1
 #define MAX_EXT_DEVS		(0x3fU)
 #define MAX_IF_NUM		64
+#define MAX_EXT_PREFIX_NUM	8
 
 #if defined(CONFIG_MEDIATEK_NETSYS_V3)
 #define MAX_PPE_NUM		3
@@ -253,12 +254,17 @@
 /* If user wants to change default FOE entry number, both DEF_ETRY_NUM and
  * DEF_ETRY_NUM_CFG need to be modified.
  */
+#if defined(CONFIG_MEDIATEK_NETSYS_V3)
 #define DEF_ETRY_NUM		32768
 /* feasible values : 32768, 16384, 8192, 4096, 2048, 1024 */
 #define DEF_ETRY_NUM_CFG	TABLE_32K
 /* corresponding values : TABLE_32K, TABLE_16K, TABLE_8K, TABLE_4K, TABLE_2K,
  * TABLE_1K
  */
+#else
+#define DEF_ETRY_NUM		16384
+#define DEF_ETRY_NUM_CFG	TABLE_16K
+#endif
 #define MAX_PPE_CACHE_NUM	(128)
 #else
 #define DEF_ETRY_NUM		8192
@@ -1033,11 +1039,6 @@ struct hnat_neigh_update_event {
 	u8 tbl_family;
 };
 
-struct hnat_roam_work {
-	struct work_struct work;
-	u8 mac[ETH_ALEN];
-};
-
 struct hnat_prot_3t_cfg {
 	u16 ipv4_chk; /* IPv4 protocol check flag */
 	u16 ipv6_chk; /* IPv6 protocol check flag */
@@ -1085,6 +1086,7 @@ struct mtk_hnat {
 	char lan[IFNAMSIZ];
 	char lan2[IFNAMSIZ];
 	char ppd[IFNAMSIZ];
+	char rx_ppd[IFNAMSIZ];
 	u16 lvid;
 	u16 wvid;
 
@@ -1107,8 +1109,10 @@ struct mtk_hnat {
 	u8 dft_cport;
 	struct net_device *g_ppdev;
 	struct net_device *g_wandev;
+	struct mutex if_lock;
 	struct net_device *wifi_hook_if[MAX_IF_NUM];
 	struct extdev_entry *ext_if[MAX_EXT_DEVS];
+	const char *ext_if_prefix[MAX_EXT_PREFIX_NUM];
 	struct timer_list hnat_sma_build_entry_timer;
 	struct timer_list hnat_reset_timestamp_timer;
 	struct timer_list hnat_mcast_check_timer;
@@ -1118,6 +1122,8 @@ struct mtk_hnat {
 	struct list_head	pppoe_br_list;
 	spinlock_t		cah_lock;
 	spinlock_t		entry_lock;
+	u32			bind_generation;
+	u32			flush_count;
 	spinlock_t		flow_entry_lock;
 	spinlock_t		pppoe_br_lock;
 	struct hlist_head *foe_flow[MAX_PPE_NUM];
@@ -1128,12 +1134,16 @@ struct mtk_hnat {
 	int fe_irq2;
 };
 
+/* A pending WDMA bind cannot outlive the PPE UNBIND entry. */
+#define HNAT_FLOW_TIMEOUT	(3 * HZ)
+
 struct hnat_flow_entry {
 	struct hlist_node list;
 	struct foe_entry data;
 	unsigned long last_update;
-	u16 ppe_index;
+	u32 generation;
 	u16 hash;
+	u8 dmac[ETH_ALEN];
 };
 
 struct extdev_entry {
@@ -1380,6 +1390,7 @@ enum FoeIpAct {
 	 (get_wifi_hook_if_index_from_dev(dev) != 0)) ? 1 : 0)
 #define IS_EXT(dev) ((get_index_from_dev(dev) != 0) ? 1 : 0)
 #define IS_PPD(dev) (!strcmp(dev->name, hnat_priv->ppd))
+#define IS_RX_PPD(dev) (!strcmp(dev->name, hnat_priv->rx_ppd))
 #define IS_L2_BRIDGE(x) (((x)->bfib1.pkt_type == L2_BRIDGE) ? 1 : 0)
 #define IS_IPV4_HNAPT(x) (((x)->bfib1.pkt_type == IPV4_HNAPT) ? 1 : 0)
 #define IS_IPV4_HNAT(x) (((x)->bfib1.pkt_type == IPV4_HNAT) ? 1 : 0)
@@ -1482,6 +1493,8 @@ enum FoeIpAct {
 extern const struct of_device_id of_hnat_match[];
 extern struct mtk_hnat *hnat_priv;
 
+extern struct net_device *g_rx_ppdev;
+
 static inline int hnat_entry_vlan_fields(struct foe_entry *entry, u16 **vlan1,
 					 u16 **vlan2, u16 **sp_tag)
 {
@@ -1531,11 +1544,36 @@ extern int dbg_cpu_reason;
 extern int debug_level;
 extern int mcast_mode;
 extern int xlat_toggle;
-extern struct hnat_desc headroom[DEF_ETRY_NUM];
+extern u8 xlat_pending[MAX_PPE_NUM][DEF_ETRY_NUM];
 extern int qos_dl_toggle;
 extern int qos_ul_toggle;
 extern int hook_toggle;
 extern int mcast_hook_toggle;
+
+/* Table walks can overlap and must not hold a spinlock for the entire
+ * table. Stop commits during a walk and reject work prepared before it
+ * finished, including the second half of a deferred WDMA bind.
+ */
+static inline void hnat_flush_begin(void)
+{
+	guard(spinlock_bh)(&hnat_priv->entry_lock);
+	hnat_priv->flush_count++;
+}
+
+static inline void hnat_flush_end(void)
+{
+	guard(spinlock_bh)(&hnat_priv->entry_lock);
+	if (!--hnat_priv->flush_count)
+		WRITE_ONCE(hnat_priv->bind_generation, hnat_priv->bind_generation + 1);
+}
+
+static inline bool hnat_can_bind(u32 generation)
+{
+	lockdep_assert_held(&hnat_priv->entry_lock);
+	return READ_ONCE(hook_toggle) && !hnat_priv->flush_count &&
+	       generation == hnat_priv->bind_generation &&
+	       !timer_pending(&hnat_priv->hnat_sma_build_entry_timer);
+}
 extern int mape_toggle;
 extern int qos_toggle;
 extern int l2br_toggle;
@@ -1551,7 +1589,6 @@ extern int hnat_bind_crypto_entry(struct sk_buff *skb,
 				  int fill_inner_info);
 extern void foe_clear_crypto_entry(u32 cdrt_idx);
 int ext_if_add(struct extdev_entry *ext_entry);
-int ext_if_del(struct extdev_entry *ext_entry);
 void cr_set_bits(void __iomem *reg, u32 bs);
 void cr_clr_bits(void __iomem *reg, u32 bs);
 void cr_set_field(void __iomem *reg, u32 field, u32 val);
@@ -1600,7 +1637,6 @@ u32 hnat_get_ppe_hash(struct foe_entry *entry);
 int mtk_ppe_get_xlat_v4_by_v6(struct in6_addr *ipv6, u32 *ipv4);
 int mtk_ppe_get_xlat_v6_by_v4(u32 *ipv4, struct in6_addr *ipv6,
 			      struct in6_addr *prefix);
-bool hnat_flow_entry_match(struct foe_entry *entry, struct foe_entry *data);
 void hnat_flow_entry_delete(struct hnat_flow_entry *flow_entry);
 
 struct hnat_accounting *hnat_get_count(struct mtk_hnat *h, u32 ppe_id,

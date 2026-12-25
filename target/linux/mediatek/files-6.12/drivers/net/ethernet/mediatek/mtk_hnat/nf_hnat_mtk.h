@@ -155,23 +155,15 @@ struct hnat_desc {
 #define skb_hnat_ppe(skb)						\
 	(skb_hnat_ppe_id(skb) < CFG_PPE_NUM ? skb_hnat_ppe_id(skb) : 0)
 
-#define headroom_iface(h) (h.iface)
-#define headroom_ppe1(h)						\
-		((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||		\
-		 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
-#define headroom_ppe2(h)						\
-	((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||			\
-	 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
-#define headroom_ppe(h) \
-	(headroom_ppe2(h) ? 2 : (headroom_ppe1(h) ? 1 : 0))
-
 #define do_ext2ge_fast_try(dev, skb)						\
 	((skb_hnat_iface(skb) == FOE_MAGIC_EXT) && !is_from_extge(skb))
 #define set_from_extge(skb) (HNAT_SKB_CB2(skb)->magic = 0x78786688)
 #define clr_from_extge(skb) (HNAT_SKB_CB2(skb)->magic = 0x0)
 #define set_to_ppe(skb) (HNAT_SKB_CB2(skb)->magic = 0x78681415)
 #define is_from_extge(skb) (HNAT_SKB_CB2(skb)->magic == 0x78786688)
-#define is_magic_tag_valid(skb) (skb_hnat_magic_tag(skb) == HNAT_MAGIC_TAG)
+#define is_magic_tag_valid(skb) \
+	(IS_SPACE_AVAILABLE_HEAD(skb) && skb_hnat_magic_tag(skb) == HNAT_MAGIC_TAG && \
+	 skb_hnat_ppe_id(skb) < CFG_PPE_NUM)
 #define is_hnat_info_filled(skb) (skb_hnat_filled(skb) == HNAT_INFO_FILLED)
 #define set_from_mape(skb) (HNAT_SKB_CB2(skb)->magic = 0x78787788)
 #define is_from_mape(skb) (HNAT_SKB_CB2(skb)->magic == 0x78787788)

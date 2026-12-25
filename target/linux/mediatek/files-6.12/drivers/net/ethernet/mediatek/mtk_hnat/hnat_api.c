@@ -381,9 +381,8 @@ int mtk_hnat_get_all_mib_counts(unsigned long long **pkt_cnts,
 static int hnat_get_idx_from_skb(struct sk_buff *skb, unsigned short *ppe_idx,
 				 unsigned short *hash_idx)
 {
-	if (!skb || skb_hnat_alg(skb) ||
-	    unlikely(!is_magic_tag_valid(skb) || !IS_SPACE_AVAILABLE_HEAD(skb)) ||
-	    !skb_hnat_is_hashed(skb))
+	if (!skb || unlikely(!is_magic_tag_valid(skb)) ||
+	    skb_hnat_alg(skb) || !skb_hnat_is_hashed(skb))
 		return HNAT_FAIL;
 
 	/* Update by skb API would only update entry with Keep-alive packet */

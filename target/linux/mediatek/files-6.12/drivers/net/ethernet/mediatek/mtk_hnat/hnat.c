@@ -12,10 +12,13 @@
  */
 
 #include <linux/dma-mapping.h>
+#include <linux/unaligned.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/hashtable.h>
 #include <linux/if.h>
 #include <linux/io.h>
+#include <linux/llist.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/of_device.h>
@@ -70,6 +73,11 @@ EXPORT_SYMBOL(hnat_set_wdma_pse_port_state);
 static void hnat_sma_build_entry(struct timer_list *t)
 {
 	int i;
+
+	guard(spinlock_bh)(&hnat_priv->entry_lock);
+	/* An older expiry may race a later flush rearming this timer. */
+	if (!READ_ONCE(hook_toggle) || timer_pending(t))
+		return;
 
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
@@ -239,7 +247,7 @@ void set_gmac_ppe_fwd(int port, int enable)
 	if (!eth || !eth->mac[gmac_id])
 		return;
 
-	if (enable) {
+	if (enable && !mtk_rtl8_4_conduit(eth->netdev[gmac_id])) {
 #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
 		if (l4s_toggle)
 			cr_set_field(reg, GDM_ALL_FRC_MASK, BITS_GDM_ALL_FRC_P_TDMA);
@@ -270,32 +278,76 @@ void set_gmac_ppe_fwd(int port, int enable)
 	}
 }
 
-int entry_mac_cmp(struct foe_entry *entry, u8 *mac, enum entry_cmp_flags flags)
-{
-	u32 smac_hi, dmac_hi;
-	u16 smac_lo, dmac_lo;
+struct hnat_roam_event {
+	struct llist_node pending;
+	struct hlist_node node;
+	u64 mac;
+};
 
-	if (IS_IPV4_GRP(entry)) {
-		smac_hi = swab32(entry->ipv4_hnapt.smac_hi);
-		smac_lo = swab16(entry->ipv4_hnapt.smac_lo);
-		dmac_hi = swab32(entry->ipv4_hnapt.dmac_hi);
-		dmac_lo = swab16(entry->ipv4_hnapt.dmac_lo);
-	} else {
-		smac_hi = swab32(entry->ipv6_5t_route.smac_hi);
-		smac_lo = swab16(entry->ipv6_5t_route.smac_lo);
-		dmac_hi = swab32(entry->ipv6_5t_route.dmac_hi);
-		dmac_lo = swab16(entry->ipv6_5t_route.dmac_lo);
+struct hnat_roam_batch {
+	DECLARE_HASHTABLE(macs, 7);
+};
+
+struct hnat_mac_filter {
+	const struct hnat_roam_batch *batch;
+	u64 single;
+};
+
+static bool hnat_batch_has_mac(const struct hnat_roam_batch *batch, u64 key)
+{
+	const struct hnat_roam_event *event;
+
+	hash_for_each_possible(batch->macs, event, node, key)
+		if (event->mac == key)
+			return true;
+	return false;
+}
+
+static bool hnat_match_mac(const struct hnat_mac_filter *filter, u32 hi, u16 lo)
+{
+	u64 key = ((u64)hi << 16) | lo;
+
+	return filter->batch ? hnat_batch_has_mac(filter->batch, key) : key == filter->single;
+}
+
+static bool hnat_entry_mac_match(const struct foe_entry *entry,
+				 const struct hnat_mac_filter *filter,
+				 enum entry_cmp_flags flags)
+{
+	if (IS_L2_BRIDGE(entry)) {
+		const struct hnat_l2_bridge *l2 = &entry->l2_bridge;
+
+		/* A station can roam after the AP rewrote the source MAC. */
+		return ((flags & ENTRY_CMP_SRC) &&
+			(hnat_match_mac(filter, l2->smac_hi, l2->smac_lo) ||
+			 hnat_match_mac(filter, l2->new_smac_hi, l2->new_smac_lo))) ||
+		       ((flags & ENTRY_CMP_DST) &&
+			(hnat_match_mac(filter, l2->dmac_hi, l2->dmac_lo) ||
+			 hnat_match_mac(filter, l2->new_dmac_hi, l2->new_dmac_lo)));
 	}
 
-	if ((flags & ENTRY_CMP_SRC) &&
-	    (smac_hi == *(u32 *)mac) && (smac_lo == *(u16 *)&mac[4]))
-		return 1;
+	if (IS_IPV4_GRP(entry)) {
+		const struct hnat_ipv4_hnapt *v4 = &entry->ipv4_hnapt;
 
-	if ((flags & ENTRY_CMP_DST) &&
-	    (dmac_hi == *(u32 *)mac) && (dmac_lo == *(u16 *)&mac[4]))
-		return 1;
+		return ((flags & ENTRY_CMP_SRC) &&
+			hnat_match_mac(filter, v4->smac_hi, v4->smac_lo)) ||
+		       ((flags & ENTRY_CMP_DST) &&
+			hnat_match_mac(filter, v4->dmac_hi, v4->dmac_lo));
+	} else {
+		const struct hnat_ipv6_5t_route *v6 = &entry->ipv6_5t_route;
 
-	return 0;
+		return ((flags & ENTRY_CMP_SRC) &&
+			hnat_match_mac(filter, v6->smac_hi, v6->smac_lo)) ||
+		       ((flags & ENTRY_CMP_DST) &&
+			hnat_match_mac(filter, v6->dmac_hi, v6->dmac_lo));
+	}
+}
+
+int entry_mac_cmp(struct foe_entry *entry, u8 *mac, enum entry_cmp_flags flags)
+{
+	const struct hnat_mac_filter filter = { .single = get_unaligned_be48(mac) };
+
+	return hnat_entry_mac_match(entry, &filter, flags);
 }
 
 int entry_ip_cmp(struct foe_entry *entry,
@@ -361,7 +413,9 @@ int entry_ip_cmp(struct foe_entry *entry,
 		case IPV6_HNAT:
 		case IPV6_HNAPT:
 			sipv6_0 = &(entry->ipv6_hnapt.ipv6_sip0);
-			dipv6_0 = &(entry->ipv6_hnapt.new_ipv6_ip0);
+			dipv6_0 = entry->ipv6_hnapt.eg_ipv6_dir == IPV6_DNAT ?
+				  &entry->ipv6_hnapt.new_ipv6_ip0 :
+				  &entry->ipv6_hnapt.ipv6_dip0;
 			break;
 #endif
 		case IPV4_DSLITE:
@@ -388,25 +442,25 @@ int entry_ip_cmp(struct foe_entry *entry,
 	return ret;
 }
 
-int entry_delete_by_mac(u8 *mac)
+static int hnat_delete_mac_entries(const struct hnat_mac_filter *filter)
 {
 	struct foe_entry *entry = NULL;
 	int index, i, ret = 0;
 	int cnt;
 
-	if (!mac) {
-		if (debug_level >= 2)
-			pr_warn("%s: invalid mac address\n", __func__);
-		return 0;
-	}
-
+	hnat_flush_begin();
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		entry = hnat_priv->foe_table_cpu[i];
 		cnt = 0;
 		for (index = 0; index < hnat_priv->foe_etry_num; entry++, index++) {
 			if (entry->bfib1.state == BIND &&
-			    entry_mac_cmp(entry, mac, ENTRY_CMP_ANY)) {
+			    hnat_entry_mac_match(entry, filter, ENTRY_CMP_ANY)) {
 				spin_lock_bh(&hnat_priv->entry_lock);
+				if (!entry_hnat_is_bound(entry) ||
+				    !hnat_entry_mac_match(entry, filter, ENTRY_CMP_ANY)) {
+					spin_unlock_bh(&hnat_priv->entry_lock);
+					continue;
+				}
 				__entry_delete(entry);
 				spin_unlock_bh(&hnat_priv->entry_lock);
 				if (debug_level >= 2)
@@ -420,11 +474,25 @@ int entry_delete_by_mac(u8 *mac)
 			hnat_cache_clr(i);
 		ret += cnt;
 	}
+	hnat_flush_end();
 
 	if (!ret && debug_level >= 2)
 		pr_info("%s: entry not found\n", __func__);
 
 	return ret;
+}
+
+int entry_delete_by_mac(u8 *mac)
+{
+	struct hnat_mac_filter filter = {};
+
+	if (!mac) {
+		if (debug_level >= 2)
+			pr_warn("%s: invalid mac address\n", __func__);
+		return 0;
+	}
+	filter.single = get_unaligned_be48(mac);
+	return hnat_delete_mac_entries(&filter);
 }
 
 int entry_delete_by_ip(bool is_ipv4, void *addr)
@@ -439,6 +507,7 @@ int entry_delete_by_ip(bool is_ipv4, void *addr)
 		return 0;
 	}
 
+	hnat_flush_begin();
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		entry = hnat_priv->foe_table_cpu[i];
 		cnt = 0;
@@ -446,6 +515,11 @@ int entry_delete_by_ip(bool is_ipv4, void *addr)
 			if (entry->bfib1.state == BIND &&
 			    entry_ip_cmp(entry, is_ipv4, addr, ENTRY_CMP_ANY)) {
 				spin_lock_bh(&hnat_priv->entry_lock);
+				if (!entry_hnat_is_bound(entry) ||
+				    !entry_ip_cmp(entry, is_ipv4, addr, ENTRY_CMP_ANY)) {
+					spin_unlock_bh(&hnat_priv->entry_lock);
+					continue;
+				}
 				__entry_delete(entry);
 				spin_unlock_bh(&hnat_priv->entry_lock);
 				if (debug_level >= 2)
@@ -459,6 +533,7 @@ int entry_delete_by_ip(bool is_ipv4, void *addr)
 			hnat_cache_clr(i);
 		ret += cnt;
 	}
+	hnat_flush_end();
 
 	if (!ret && debug_level >= 2)
 		pr_info("%s: entry not found\n", __func__);
@@ -495,6 +570,7 @@ void pppoe_br_entry_invalidate(const struct pppoe_br_rule *rule)
 	struct foe_entry *entry;
 	int index, i, cnt;
 
+	hnat_flush_begin();
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		entry = hnat_priv->foe_table_cpu[i];
 		cnt = 0;
@@ -503,6 +579,10 @@ void pppoe_br_entry_invalidate(const struct pppoe_br_rule *rule)
 				continue;
 
 			spin_lock_bh(&hnat_priv->entry_lock);
+			if (!pppoe_br_entry_match(entry, rule)) {
+				spin_unlock_bh(&hnat_priv->entry_lock);
+				continue;
+			}
 			__entry_delete(entry);
 			spin_unlock_bh(&hnat_priv->entry_lock);
 			if (debug_level >= 2)
@@ -515,6 +595,7 @@ void pppoe_br_entry_invalidate(const struct pppoe_br_rule *rule)
 		if (cnt > 0)
 			hnat_cache_clr(i);
 	}
+	hnat_flush_end();
 }
 
 static bool pppoe_br_rule_eq(const struct pppoe_br_rule *a,
@@ -626,6 +707,7 @@ static int entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
 	if (port < 0)
 		return -EINVAL;
 
+	hnat_flush_begin();
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		entry = hnat_priv->foe_table_cpu[i];
 		cnt = 0;
@@ -633,7 +715,16 @@ static int entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
 			if (entry->bfib1.state != BIND)
 				continue;
 
-			if (IS_IPV4_GRP(entry)) {
+			guard(spinlock_bh)(&hnat_priv->entry_lock);
+			if (!entry_hnat_is_bound(entry))
+				continue;
+
+			if (IS_L2_BRIDGE(entry)) {
+				if (entry->l2_bridge.winfo.bssid != bssid ||
+				    entry->l2_bridge.winfo.wcid != wcid ||
+				    entry->l2_bridge.iblk2.dp != port)
+					continue;
+			} else if (IS_IPV4_GRP(entry)) {
 				if (entry->ipv4_hnapt.winfo.bssid != bssid ||
 				    entry->ipv4_hnapt.winfo.wcid != wcid ||
 				    entry->ipv4_hnapt.iblk2.dp != port)
@@ -655,9 +746,7 @@ static int entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
 					continue;
 			}
 
-			spin_lock_bh(&hnat_priv->entry_lock);
 			__entry_delete(entry);
-			spin_unlock_bh(&hnat_priv->entry_lock);
 			if (debug_level >= 2)
 				pr_info("[%s]: delete entry idx = %d_%d\n",
 					__func__, i, index);
@@ -668,6 +757,7 @@ static int entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
 			hnat_cache_clr(i);
 		ret += cnt;
 	}
+	hnat_flush_end();
 
 	if (!ret && debug_level >= 2)
 		pr_info("%s: entry not found\n", __func__);
@@ -675,13 +765,41 @@ static int entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
 	return ret;
 }
 
+static LLIST_HEAD(hnat_roam_pending);
+static atomic_t hnat_roam_flush = ATOMIC_INIT(0);
+
 static void hnat_roam_work_handler(struct work_struct *work)
 {
-	struct hnat_roam_work *roam = container_of(work, struct hnat_roam_work, work);
+	struct hnat_roam_batch batch;
+	struct hnat_mac_filter filter = {};
+	struct hnat_roam_event *event, *tmp;
+	struct llist_node *head;
 
-	entry_delete_by_mac(roam->mac);
-	kfree(roam);
+	/* One walk for all FDB removals queued so far. Later notifications
+	 * queue another pass, without delaying individual roaming events.
+	 */
+	head = llist_del_all(&hnat_roam_pending);
+	if (atomic_xchg(&hnat_roam_flush, 0)) {
+		foe_clear_all_bind_entries();
+	} else if (head) {
+		if (!head->next) {
+			filter.single = llist_entry(head, struct hnat_roam_event, pending)->mac;
+		} else {
+			hash_init(batch.macs);
+			llist_for_each_entry(event, head, pending) {
+				if (!hnat_batch_has_mac(&batch, event->mac))
+					hash_add(batch.macs, &event->node, event->mac);
+			}
+			filter.batch = &batch;
+		}
+		hnat_delete_mac_entries(&filter);
+	}
+
+	llist_for_each_entry_safe(event, tmp, head, pending)
+		kfree(event);
 }
+
+static DECLARE_WORK(hnat_roam_work, hnat_roam_work_handler);
 
 /* br_fdb_update() emits SWITCHDEV_FDB_DEL_TO_DEVICE with the stale port before
  * it repoints fdb->dst, so this fires on every bridge FDB roam. Called in
@@ -691,7 +809,7 @@ static int hnat_roam_switchdev_event(struct notifier_block *nb,
 				     unsigned long event, void *ptr)
 {
 	struct switchdev_notifier_fdb_info *fdb_info = ptr;
-	struct hnat_roam_work *roam;
+	struct hnat_roam_event *roam;
 	struct net_device *dev;
 
 	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE)
@@ -710,12 +828,15 @@ static int hnat_roam_switchdev_event(struct notifier_block *nb,
 			__func__, fdb_info->addr, dev->name);
 
 	roam = kmalloc(sizeof(*roam), GFP_ATOMIC);
-	if (!roam)
-		return NOTIFY_DONE;
-
-	ether_addr_copy(roam->mac, fdb_info->addr);
-	INIT_WORK(&roam->work, hnat_roam_work_handler);
-	queue_work(_hnat_roam_wq, &roam->work);
+	if (roam) {
+		roam->mac = get_unaligned_be48(fdb_info->addr);
+		if (!llist_add(&roam->pending, &hnat_roam_pending))
+			return NOTIFY_DONE;
+	} else {
+		/* An unrecorded move must not leave stale forwarding state. */
+		atomic_set(&hnat_roam_flush, 1);
+	}
+	queue_work(_hnat_roam_wq, &hnat_roam_work);
 
 	return NOTIFY_DONE;
 }
@@ -764,6 +885,7 @@ static void hnat_flow_entry_teardown_all(u32 ppe_id)
 	struct hlist_node *n;
 	int index;
 
+	memset(xlat_pending[ppe_id], 0, sizeof(xlat_pending[ppe_id]));
 	spin_lock_bh(&hnat_priv->flow_entry_lock);
 	for (index = 0; index < hnat_priv->foe_etry_num / 4; index++) {
 		head = &hnat_priv->foe_flow[ppe_id][index];
@@ -782,20 +904,23 @@ static void hnat_flow_entry_teardown_handler(struct work_struct *work)
 	int index, i;
 	u32 cnt = 0;
 
-	spin_lock_bh(&hnat_priv->flow_entry_lock);
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		for (index = 0; index < hnat_priv->foe_etry_num / 4; index++) {
 			head = &hnat_priv->foe_flow[i][index];
+			/* A concurrent insertion can wait for the next sweep. */
+			if (hlist_empty(head))
+				continue;
+
+			spin_lock_bh(&hnat_priv->flow_entry_lock);
 			hlist_for_each_entry_safe(flow_entry, n, head, list) {
-				/* If the entry has not been used for 30 seconds, teardown it. */
-				if (time_after(jiffies, flow_entry->last_update + 30 * HZ)) {
-					hnat_flow_entry_delete(flow_entry);
-					cnt++;
-				}
+				if (time_before(jiffies, flow_entry->last_update + HNAT_FLOW_TIMEOUT))
+					continue;
+				hnat_flow_entry_delete(flow_entry);
+				cnt++;
 			}
+			spin_unlock_bh(&hnat_priv->flow_entry_lock);
 		}
 	}
-	spin_unlock_bh(&hnat_priv->flow_entry_lock);
 
 	if (debug_level >= 2 && cnt > 0)
 		pr_info("[%s]: Teardown %d entries\n", __func__, cnt);
@@ -811,7 +936,7 @@ static void hnat_flow_entry_teardown_enable(void)
 
 static void hnat_flow_entry_teardown_disable(void)
 {
-	cancel_delayed_work(&_hnat_flow_entry_teardown_work);
+	cancel_delayed_work_sync(&_hnat_flow_entry_teardown_work);
 }
 
 static int is_cah_ctrl_request_done(u32 ppe_id)
@@ -1288,7 +1413,8 @@ static int hnat_hw_init(u32 ppe_id)
 		     (hnat_priv->data->version == MTK_HNAT_V3) ? ENTRY_128B :
 		     (hnat_priv->data->version == MTK_HNAT_V2) ? ENTRY_96B :
 								 ENTRY_80B);
-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SMA, SMA_FWD_CPU_BUILD_ENTRY);
+	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SMA,
+		     READ_ONCE(hook_toggle) ? SMA_FWD_CPU_BUILD_ENTRY : SMA_ONLY_FWD_CPU);
 
 	/* enable FOE */
 	cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
@@ -1394,84 +1520,87 @@ static int hnat_hw_init(u32 ppe_id)
 	hnat_hw_set_dft_cport(ppe_id);
 	hnat_hw_set_prot_3t(ppe_id);
 
-	hnat_priv->g_ppdev = dev_get_by_name(&init_net, hnat_priv->ppd);
-	hnat_priv->g_wandev = dev_get_by_name(&init_net, hnat_priv->wan);
-
 	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
 
 	return 0;
 }
 
-static int hnat_start(u32 ppe_id)
+static void hnat_free_tables(u32 id)
 {
-	u32 foe_table_sz;
-	u32 foe_mib_tb_sz;
-	u32 foe_flow_sz;
-	int etry_num_cfg;
-	int i;
+	struct mtk_hnat *h = hnat_priv;
 
-	if (ppe_id >= CFG_PPE_NUM)
-		return -EINVAL;
+	if (h->foe_table_cpu[id])
+		dma_free_coherent(h->dev, h->foe_etry_num * sizeof(struct foe_entry),
+				  h->foe_table_cpu[id], h->foe_table_dev[id]);
+	if (h->foe_mib_cpu[id])
+		dma_free_coherent(h->dev, h->foe_etry_num * sizeof(struct mib_entry),
+				  h->foe_mib_cpu[id], h->foe_mib_dev[id]);
+	kvfree(h->acct[id]);
+	kvfree(h->foe_flow[id]);
+	h->foe_table_cpu[id] = NULL;
+	h->foe_mib_cpu[id] = NULL;
+	h->acct[id] = NULL;
+	h->foe_flow[id] = NULL;
+}
 
-	/* mapp the FOE table */
-	for (etry_num_cfg = DEF_ETRY_NUM_CFG; etry_num_cfg >= 0;
-	     etry_num_cfg--, hnat_priv->foe_etry_num /= 2) {
-		foe_table_sz = hnat_priv->foe_etry_num * sizeof(struct foe_entry);
-		hnat_priv->foe_table_cpu[ppe_id] = dma_alloc_coherent(
-				hnat_priv->dev, foe_table_sz,
-				&hnat_priv->foe_table_dev[ppe_id], GFP_KERNEL);
-		if (hnat_priv->foe_table_cpu[ppe_id]) {
-			foe_flow_sz = (hnat_priv->foe_etry_num / 4) * sizeof(struct hlist_head);
-			/* Allocate the foe_flow table for wifi tx binding flow */
-			hnat_priv->foe_flow[ppe_id] = devm_kzalloc(hnat_priv->dev, foe_flow_sz,
-								   GFP_KERNEL);
-			/* If the memory allocation fails, free the memory allocated before */
-			if (!hnat_priv->foe_flow[ppe_id]) {
-				dma_free_coherent(hnat_priv->dev, foe_table_sz,
-						  hnat_priv->foe_table_cpu[ppe_id],
-						  hnat_priv->foe_table_dev[ppe_id]);
-				hnat_priv->foe_table_cpu[ppe_id] = NULL;
-			} else {
+static int hnat_alloc_tables(u32 id)
+{
+	struct mtk_hnat *h = hnat_priv;
+	u32 n = h->foe_etry_num;
+
+	h->foe_table_cpu[id] = dma_alloc_coherent(h->dev, n * sizeof(struct foe_entry),
+						 &h->foe_table_dev[id], GFP_KERNEL);
+	if (!h->foe_table_cpu[id])
+		return -ENOMEM;
+
+	/* Zeroed hlist heads start empty. Only hardware tables need coherent DMA. */
+	h->foe_flow[id] = kvcalloc(n / 4, sizeof(struct hlist_head), GFP_KERNEL);
+	if (!h->foe_flow[id])
+		return -ENOMEM;
+
+	if (!h->data->per_flow_accounting)
+		return 0;
+
+	h->foe_mib_cpu[id] = dma_alloc_coherent(h->dev, n * sizeof(struct mib_entry),
+					       &h->foe_mib_dev[id], GFP_KERNEL);
+	if (!h->foe_mib_cpu[id])
+		return -ENOMEM;
+
+	h->acct[id] = kvcalloc(n, sizeof(struct hnat_accounting), GFP_KERNEL);
+	return h->acct[id] ? 0 : -ENOMEM;
+}
+
+static int hnat_start(void)
+{
+	struct mtk_hnat *h = hnat_priv;
+	int cfg, i;
+
+	/* All PPEs share one hash mask. Retry the entire set before publishing
+	 * any base register or changing the size used by dma_free_coherent().
+	 */
+	for (cfg = DEF_ETRY_NUM_CFG; cfg >= 0; cfg--) {
+		h->foe_etry_num = DEF_ETRY_NUM >> (DEF_ETRY_NUM_CFG - cfg);
+		for (i = 0; i < CFG_PPE_NUM; i++)
+			if (hnat_alloc_tables(i))
 				break;
-			}
-		}
+		if (i == CFG_PPE_NUM)
+			break;
+		for (; i >= 0; i--)
+			hnat_free_tables(i);
 	}
+	if (cfg < 0)
+		return -ENOMEM;
 
-	if (!hnat_priv->foe_table_cpu[ppe_id] || !hnat_priv->foe_flow[ppe_id])
-		return -1;
-	dev_info(hnat_priv->dev, "PPE%d entry number = %d\n",
-		 ppe_id, hnat_priv->foe_etry_num);
-
-	writel(hnat_priv->foe_table_dev[ppe_id], hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
-	memset(hnat_priv->foe_table_cpu[ppe_id], 0, foe_table_sz);
-
-	for (i = 0; i < hnat_priv->foe_etry_num / 4; i++)
-		INIT_HLIST_HEAD(&hnat_priv->foe_flow[ppe_id][i]);
-
-	if (hnat_priv->data->version == MTK_HNAT_V1_1)
-		exclude_boundary_entry(hnat_priv->foe_table_cpu[ppe_id]);
-
-	if (hnat_priv->data->per_flow_accounting) {
-		foe_mib_tb_sz = hnat_priv->foe_etry_num * sizeof(struct mib_entry);
-		hnat_priv->foe_mib_cpu[ppe_id] =
-			dma_alloc_coherent(hnat_priv->dev, foe_mib_tb_sz,
-					   &hnat_priv->foe_mib_dev[ppe_id], GFP_KERNEL);
-		if (!hnat_priv->foe_mib_cpu[ppe_id])
-			return -1;
-		writel(hnat_priv->foe_mib_dev[ppe_id],
-		       hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
-		memset(hnat_priv->foe_mib_cpu[ppe_id], 0, foe_mib_tb_sz);
-
-		hnat_priv->acct[ppe_id] =
-			kcalloc(hnat_priv->foe_etry_num, sizeof(struct hnat_accounting),
-				GFP_KERNEL);
-		if (!hnat_priv->acct[ppe_id])
-			return -1;
+	h->etry_num_cfg = cfg;
+	for (i = 0; i < CFG_PPE_NUM; i++) {
+		dev_info(h->dev, "PPE%d entry number = %u\n", i, h->foe_etry_num);
+		if (h->data->version == MTK_HNAT_V1_1)
+			exclude_boundary_entry(h->foe_table_cpu[i]);
+		writel(h->foe_table_dev[i], h->ppe_base[i] + PPE_TB_BASE);
+		if (h->data->per_flow_accounting)
+			writel(h->foe_mib_dev[i], h->ppe_base[i] + PPE_MIB_TB_BASE);
+		hnat_hw_init(i);
 	}
-
-	hnat_priv->etry_num_cfg = etry_num_cfg;
-	hnat_hw_init(ppe_id);
-
 	return 0;
 }
 
@@ -1499,8 +1628,6 @@ static int ppe_busy_wait(u32 ppe_id)
 
 static void hnat_stop(u32 ppe_id)
 {
-	u32 foe_table_sz;
-	u32 foe_mib_tb_sz;
 	struct foe_entry *entry, *end;
 
 	if (ppe_id >= CFG_PPE_NUM)
@@ -1560,28 +1687,11 @@ static void hnat_stop(u32 ppe_id)
 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, UDP_AGE, 0);
 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, FIN_AGE, 0);
 
-	/* free the FOE table */
-	foe_table_sz = hnat_priv->foe_etry_num * sizeof(struct foe_entry);
-	if (hnat_priv->foe_table_cpu[ppe_id])
-		dma_free_coherent(hnat_priv->dev, foe_table_sz,
-				  hnat_priv->foe_table_cpu[ppe_id],
-				  hnat_priv->foe_table_dev[ppe_id]);
-	hnat_priv->foe_table_cpu[ppe_id] = NULL;
 	writel(0, hnat_priv->ppe_base[ppe_id] + PPE_TB_BASE);
-
-	if (hnat_priv->data->per_flow_accounting) {
-		foe_mib_tb_sz = hnat_priv->foe_etry_num * sizeof(struct mib_entry);
-		if (hnat_priv->foe_mib_cpu[ppe_id])
-			dma_free_coherent(hnat_priv->dev, foe_mib_tb_sz,
-					  hnat_priv->foe_mib_cpu[ppe_id],
-					  hnat_priv->foe_mib_dev[ppe_id]);
+	if (hnat_priv->data->per_flow_accounting)
 		writel(0, hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
-		kfree(hnat_priv->acct[ppe_id]);
-	}
-
-	/* Release the allocated hnat_flow_entry nodes */
-	if (hnat_priv->foe_flow[ppe_id])
-		hnat_flow_entry_teardown_all(ppe_id);
+	hnat_flow_entry_teardown_all(ppe_id);
+	hnat_free_tables(ppe_id);
 }
 
 static void hnat_release_netdev(void)
@@ -1589,12 +1699,17 @@ static void hnat_release_netdev(void)
 	int i;
 	struct extdev_entry *ext_entry;
 
+	for (i = 1; i < MAX_IF_NUM; i++)
+		if (hnat_priv->wifi_hook_if[i])
+			dev_put(hnat_priv->wifi_hook_if[i]);
+
+	/* Do not compact the array while walking it. */
 	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
 		ext_entry = hnat_priv->ext_if[i];
 		if (ext_entry->dev)
 			dev_put(ext_entry->dev);
-		ext_if_del(ext_entry);
 		kfree(ext_entry);
+		hnat_priv->ext_if[i] = NULL;
 	}
 
 	if (hnat_priv->g_ppdev)
@@ -1602,6 +1717,9 @@ static void hnat_release_netdev(void)
 
 	if (hnat_priv->g_wandev)
 		dev_put(hnat_priv->g_wandev);
+
+	if (g_rx_ppdev)
+		dev_put(xchg(&g_rx_ppdev, NULL));
 }
 
 static struct notifier_block nf_hnat_netdevice_nb __read_mostly = {
@@ -1614,67 +1732,64 @@ static struct notifier_block nf_hnat_netevent_nb __read_mostly = {
 
 int hnat_enable_hook(void)
 {
-	/* register hook functions used by WHNAT module.
-	 */
+	int ret;
+
+	if (hook_toggle)
+		return 0;
+
+	ret = hnat_register_nf_hooks();
+	if (ret)
+		return ret;
+
+	/* Register hook functions used by WHNAT. */
 	if (hnat_priv->data->whnat) {
-		ra_sw_nat_hook_rx =
-			(hnat_priv->data->version == MTK_HNAT_V2 ||
-			 hnat_priv->data->version == MTK_HNAT_V3) ?
-			 mtk_sw_nat_hook_rx : NULL;
-		ra_sw_nat_hook_tx = mtk_sw_nat_hook_tx;
+		WRITE_ONCE(ra_sw_nat_hook_rx,
+			   (hnat_priv->data->version == MTK_HNAT_V2 ||
+			    hnat_priv->data->version == MTK_HNAT_V3) ?
+			   mtk_sw_nat_hook_rx : NULL);
+		WRITE_ONCE(ra_sw_nat_hook_tx, mtk_sw_nat_hook_tx);
 		ppe_dev_register_hook = mtk_ppe_dev_register_hook;
 		ppe_dev_unregister_hook = mtk_ppe_dev_unregister_hook;
 		ra_sw_nat_clear_bind_entries = foe_clear_all_bind_entries;
 		hnat_get_wdma_tx_port = mtk_get_wdma_tx_port;
 		hnat_get_wdma_rx_port = mtk_get_wdma_rx_port;
-		hnat_set_wdma_pse_port_state = mtk_set_wdma_pse_port_state;
+		WRITE_ONCE(hnat_set_wdma_pse_port_state, mtk_set_wdma_pse_port_state);
 	}
-
-	if (hnat_register_nf_hooks())
-		return -1;
 
 	ppe_del_entry_by_mac = entry_delete_by_mac;
 	ppe_del_entry_by_ip = entry_delete_by_ip;
 	ppe_del_entry_by_bssid_wcid = entry_delete_by_bssid_wcid;
-	hook_toggle = 1;
+	WRITE_ONCE(hook_toggle, 1);
+	hnat_sma_build_entry(&hnat_priv->hnat_sma_build_entry_timer);
 
 	return 0;
 }
 
-int hnat_disable_hook(void)
+static void hnat_quiesce_hooks(void)
 {
-	struct foe_entry *entry;
-	int i, hash_index;
-	int cnt;
-
-	ra_sw_nat_hook_tx = NULL;
-	ra_sw_nat_hook_rx = NULL;
+	WRITE_ONCE(hook_toggle, 0);
+	WRITE_ONCE(ra_sw_nat_hook_tx, NULL);
+	WRITE_ONCE(ra_sw_nat_hook_rx, NULL);
 	ra_sw_nat_clear_bind_entries = NULL;
-	hnat_unregister_nf_hooks();
-
-	for (i = 0; i < CFG_PPE_NUM; i++) {
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
-			     SMA, SMA_ONLY_FWD_CPU);
-		cnt = 0;
-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
-			if (entry->bfib1.state == BIND) {
-				spin_lock_bh(&hnat_priv->entry_lock);
-				__entry_delete(entry);
-				spin_unlock_bh(&hnat_priv->entry_lock);
-				cnt++;
-			}
-		}
-		/* clear HWNAT cache */
-		if (cnt > 0)
-			hnat_cache_clr(i);
-	}
-
-	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
 	ppe_del_entry_by_mac = NULL;
 	ppe_del_entry_by_ip = NULL;
 	ppe_del_entry_by_bssid_wcid = NULL;
-	hook_toggle = 0;
+	hnat_unregister_nf_hooks();
+	synchronize_net();
+	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+}
+
+int hnat_disable_hook(void)
+{
+	int i;
+
+	if (!hook_toggle)
+		return 0;
+
+	hnat_quiesce_hooks();
+	foe_clear_all_bind_entries();
+	for (i = 0; i < CFG_PPE_NUM; i++)
+		hnat_flow_entry_teardown_all(i);
 
 	return 0;
 }
@@ -1682,14 +1797,22 @@ int hnat_disable_hook(void)
 int hnat_warm_init(void)
 {
 	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
-	int i;
+	bool enabled = hook_toggle;
+	int i, ret;
 
+	/* Ethernet and WLAN DMA may already be running again. Drain the
+	 * old callbacks before zeroing the FOE and accounting tables.
+	 */
+	ASSERT_RTNL();
+	if (enabled)
+		hnat_quiesce_hooks();
 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
 	hnat_neigh_update_cleanup();
 
 	hnat_mcast_ser_handle();
 
 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+		hnat_flow_entry_teardown_all(ppe_id);
 		foe_table_sz =
 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
 		writel(hnat_priv->foe_table_dev[ppe_id],
@@ -1706,6 +1829,8 @@ int hnat_warm_init(void)
 			       hnat_priv->ppe_base[ppe_id] + PPE_MIB_TB_BASE);
 			memset(hnat_priv->foe_mib_cpu[ppe_id], 0,
 			       foe_mib_tb_sz);
+			memset(hnat_priv->acct[ppe_id], 0,
+			       hnat_priv->foe_etry_num * sizeof(struct hnat_accounting));
 		}
 
 		hnat_hw_init(ppe_id);
@@ -1722,9 +1847,13 @@ int hnat_warm_init(void)
 	set_gmac_ppe_fwd(NR_GMAC1_PORT, 1);
 	set_gmac_ppe_fwd(NR_GMAC2_PORT, 1);
 	set_gmac_ppe_fwd(NR_GMAC3_PORT, 1);
-	register_netevent_notifier(&nf_hnat_netevent_nb);
+	ret = register_netevent_notifier(&nf_hnat_netevent_nb);
+	if (!ret && enabled)
+		ret = hnat_enable_hook();
+	if (ret)
+		dev_err(hnat_priv->dev, "cannot restore HNAT hooks after reset: %d\n", ret);
 
-	return 0;
+	return ret;
 }
 
 static struct packet_type mtk_pack_type __read_mostly = {
@@ -1787,8 +1916,8 @@ static int hnat_probe(struct platform_device *pdev)
 	}
 
 	hnat_priv->eth = platform_get_drvdata(eth_pdev);
+	put_device(&eth_pdev->dev);
 	if (!hnat_priv->eth) {
-		put_device(&eth_pdev->dev);
 		err = -EPROBE_DEFER;
 		goto err_out2;
 	}
@@ -1821,6 +1950,13 @@ static int hnat_probe(struct platform_device *pdev)
 		strncpy(hnat_priv->ppd, (char *)name, IFNAMSIZ - 1);
 	dev_info(&pdev->dev, "ppd = %s\n", hnat_priv->ppd);
 
+	err = of_property_read_string(np, "mtketh-rx-ppd", &name);
+	if (err < 0)
+		strscpy(hnat_priv->rx_ppd, "rxppd", IFNAMSIZ);
+	else
+		strscpy(hnat_priv->rx_ppd, name, IFNAMSIZ);
+	dev_info(&pdev->dev, "rx-ppd = %s\n", hnat_priv->rx_ppd);
+
 	/*get total gmac num in hnat*/
 	err = of_property_read_u32_index(np, "mtketh-max-gmac", 0, &val);
 
@@ -1845,9 +1981,10 @@ static int hnat_probe(struct platform_device *pdev)
 	err = of_property_read_u32_index(np, "mtketh-ppe-num", 0, &val);
 
 	if (err < 0)
-		hnat_priv->ppe_num = 1;
-	else
-		hnat_priv->ppe_num = val;
+		val = 1;
+	if (!val || val > MAX_PPE_NUM)
+		return -EINVAL;
+	hnat_priv->ppe_num = val;
 
 	dev_info(&pdev->dev, "ppe num = %d\n", hnat_priv->ppe_num);
 
@@ -1892,10 +2029,7 @@ static int hnat_probe(struct platform_device *pdev)
 	spin_lock_init(&hnat_priv->pppoe_br_lock);
 	INIT_LIST_HEAD(&hnat_priv->pppoe_br_list);
 
-	err = hnat_init_debugfs(hnat_priv);
-	if (err)
-		goto err_out2;
-
+	mutex_init(&hnat_priv->if_lock);
 	prop = of_find_property(np, "ext-devices", NULL);
 	for (name = of_prop_next_string(prop, NULL); name;
 	     name = of_prop_next_string(prop, name), index++) {
@@ -1905,13 +2039,29 @@ static int hnat_probe(struct platform_device *pdev)
 			goto err_out1;
 		}
 		strncpy(ext_entry->name, (char *)name, IFNAMSIZ - 1);
-		ext_if_add(ext_entry);
+		err = ext_if_add(ext_entry);
+		if (err) {
+			kfree(ext_entry);
+			goto err_out1;
+		}
 	}
 
 	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
 		ext_entry = hnat_priv->ext_if[i];
 		dev_info(&pdev->dev, "ext devices = %s\n", ext_entry->name);
 	}
+
+	prop = of_find_property(np, "ext-devices-prefix", NULL);
+	for (index = 0, name = of_prop_next_string(prop, NULL); name;
+	     name = of_prop_next_string(prop, name), index++) {
+		if (index < MAX_EXT_PREFIX_NUM)
+			hnat_priv->ext_if_prefix[index] = name;
+		else
+			break;
+	}
+
+	for (i = 0; i < MAX_EXT_PREFIX_NUM && hnat_priv->ext_if_prefix[i]; i++)
+		dev_info(&pdev->dev, "ext devices prefix = %s\n", hnat_priv->ext_if_prefix[i]);
 
 	hnat_priv->lvid = 1;
 	hnat_priv->wvid = 2;
@@ -1920,11 +2070,9 @@ static int hnat_probe(struct platform_device *pdev)
 	spin_lock_init(&hnat_priv->entry_lock);
 	spin_lock_init(&hnat_priv->flow_entry_lock);
 
-	for (i = 0; i < CFG_PPE_NUM; i++) {
-		err = hnat_start(i);
-		if (err)
-			goto err_out;
-	}
+	err = hnat_start();
+	if (err)
+		goto err_out1;
 
 	/* The PSE default enables all the PPE ports,
 	 * so we need to manually disable the unused ports.
@@ -1942,20 +2090,29 @@ static int hnat_probe(struct platform_device *pdev)
 			goto err_out;
 	}
 
-	err = hnat_enable_hook();
+	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
+	INIT_LIST_HEAD(&hnat_priv->mcast_blist_list);
+	hnat_neigh_update_init();
+
+	/* Registration replays existing devices under RTNL. Publish the
+	 * hooks only after the device table and both notifiers are ready.
+	 */
+	err = register_netdevice_notifier(&nf_hnat_netdevice_nb);
 	if (err)
 		goto err_out;
-
-	register_netdevice_notifier(&nf_hnat_netdevice_nb);
-	register_netevent_notifier(&nf_hnat_netevent_nb);
-	hnat_neigh_update_init();
+	err = register_netevent_notifier(&nf_hnat_netevent_nb);
+	if (err)
+		goto err_netdev;
+	err = hnat_enable_hook();
+	if (err)
+		goto err_netevent;
 
 	if (hnat_priv->data->mcast) {
 		for (i = 0; i < CFG_PPE_NUM; i++)
 			hnat_mcast_enable(i);
 	}
 
-	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
 	if (hnat_priv->data->version == MTK_HNAT_V1_3) {
 		timer_setup(&hnat_priv->hnat_reset_timestamp_timer, hnat_reset_timestamp, 0);
 		hnat_priv->hnat_reset_timestamp_timer.expires = jiffies;
@@ -1971,26 +2128,26 @@ static int hnat_probe(struct platform_device *pdev)
 
 	hnat_flow_entry_teardown_enable();
 
-	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
-	INIT_LIST_HEAD(&hnat_priv->mcast_blist_list);
-
 	hnat_api_init();
+	err = hnat_init_debugfs(hnat_priv);
+	if (err)
+		dev_warn(hnat_priv->dev, "cannot create HNAT debugfs: %d\n", err);
 
 	return 0;
 
+err_netevent:
+	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+	hnat_neigh_update_cleanup();
+err_netdev:
+	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
 err_out:
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_stop(i);
 err_out1:
-	hnat_deinit_debugfs(hnat_priv);
-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
-		ext_entry = hnat_priv->ext_if[i];
-		ext_if_del(ext_entry);
-		kfree(ext_entry);
-	}
-err_out2:
+	hnat_release_netdev();
 	for (i = 0; i < MAX_PPE_NUM; i++)
 		mtk_set_ppe_pse_port_state(i, false);
+err_out2:
 	return err;
 }
 
@@ -1998,13 +2155,27 @@ static void hnat_remove(struct platform_device *pdev)
 {
 	int i;
 
+	hnat_deinit_debugfs(hnat_priv);
 	hnat_api_deinit();
 	hnat_roaming_disable();
 	hnat_flow_entry_teardown_disable();
 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
 	hnat_neigh_update_cleanup();
+	ppe_dev_register_hook = NULL;
+	ppe_dev_unregister_hook = NULL;
+	hnat_get_wdma_tx_port = NULL;
+	hnat_get_wdma_rx_port = NULL;
+	WRITE_ONCE(hnat_set_wdma_pse_port_state, NULL);
 	hnat_disable_hook();
+	/* WARP can change port state even when packet hooks were disabled. */
+	synchronize_net();
+	timer_shutdown_sync(&hnat_priv->hnat_sma_build_entry_timer);
+	if (hnat_priv->data->version == MTK_HNAT_V1_3)
+		timer_shutdown_sync(&hnat_priv->hnat_reset_timestamp_timer);
+
+	if (IS_HQOS_MODE && IS_GMAC1_MODE)
+		dev_remove_pack(&mtk_pack_type);
 
 	if (hnat_priv->data->mcast)
 		hnat_mcast_disable();
@@ -2015,14 +2186,7 @@ static void hnat_remove(struct platform_device *pdev)
 	for (i = 0; i < MAX_PPE_NUM; i++)
 		mtk_set_ppe_pse_port_state(i, false);
 
-	hnat_deinit_debugfs(hnat_priv);
 	hnat_release_netdev();
-	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
-	if (hnat_priv->data->version == MTK_HNAT_V1_3)
-		del_timer_sync(&hnat_priv->hnat_reset_timestamp_timer);
-
-	if (IS_HQOS_MODE && IS_GMAC1_MODE)
-		dev_remove_pack(&mtk_pack_type);
 }
 
 static const struct mtk_hnat_data hnat_data_v1 = {
