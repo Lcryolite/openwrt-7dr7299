@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_dir=$(realpath "${1:?Expected a build tree}")
+out=$(realpath -m "${2:?Expected a new artifact directory}")
+cd "$source_dir/bin/targets/mediatek/filogic"
+shopt -s nullglob
+images=(*-tplink_tl-7dr7299-v1-squashfs-sysupgrade.itb)
+[[ ${#images[@]} == 1 ]]
+image=${images[0]}
+prefix=${image%-squashfs-sysupgrade.itb}
+manifest=$prefix.manifest
+recovery=$prefix-initramfs-recovery.itb
+for file in "$image" "$manifest" "$recovery" config.buildinfo; do
+  [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+done
+sha256sum -c sha256sums --quiet
+(( $(stat -c %s "$image") <= 96 * 1024 * 1024 ))
+grep -E '^kernel - 6\.12\.123(~|[- ])' "$manifest"
+for package in fitblk kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp \
+  kmod-mt_wifi7 kmod-mt_hwifi kmod-mtk_pci kmod-mt7992 kmod-mediatek_hnat \
+  kmod-mtk_wed kmod-warp mt7988-wo-firmware mtwifi-cfg-ucode wifi-profile \
+  luci-app-mtwifi-cfg luci-theme-bootstrap firewall4 dropbear kmod-dummy kmod-nft-fullcone; do
+  grep -q "^$package - " "$manifest" || {
+    echo "Missing $package" >&2
+    exit 1
+  }
+done
+if grep -Ei '^(swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7dr7299-data|mihomo|dockerd|.*(maofan|nikki|oxidns|tailscale|istore|ksmbd|passwall|ipt-fullcone).*) - ' "$manifest"; then
+  echo "Unexpected package in clean firmware" >&2
+  exit 1
+fi
+mkdir "$out"
+"$source_dir/staging_dir/host/bin/fwtool" -i "$out/metadata.json" "$image"
+jq -e '.version.target == "mediatek/filogic" and
+       (.supported_devices | index("tplink,tl-7dr7299-v1") != null)' "$out/metadata.json"
+cp "$image" "$recovery" "$manifest" config.buildinfo "$out/"
+cd "$out"
+sha256sum *.itb *.manifest config.buildinfo metadata.json | tee SHA256SUMS

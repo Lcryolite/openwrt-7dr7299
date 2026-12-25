@@ -1,53 +1,51 @@
-# ImmortalWrt for TP-Link TL-7DR7299 v1
+# ImmortalWrt 25.12 for TP-Link TL-7DR7299 v1
 
-> **25.12 evaluation branch** — Read the [driver assessment and staging instructions](docs/25.12-compatibility.md). No 25.12 image has been built or tested here. The inherited source tree and commands below target 24.10. Both legacy Actions jobs skip this branch.
+**Experimental clean build · Linux 6.12.123 · MediaTek Filogic**
 
-## 24.10 reference
-This build targets the MediaTek Filogic A73 profile and Linux 6.6. It includes MTK Wi-Fi 7, nftables fullcone, ksmbd, MaoFan, Bootstrap, Nikki, OxiDNS and Tailscale.
+Run [Build TL-7DR7299 v1 (Clean)](.github/workflows/clean.yml) manually with
+the `25.12` ref. The customized workflow remains disabled on this branch.
+The build uses a separate checkout of chasey-dev's Wi-Fi 7 tree. The inherited
+`immortalwrt/` directory provides the RTL8261D recipe only.
 
-## Build on GitHub
+## What is included
 
-Open **Actions → Build TL-7DR7299 v1 → Run workflow** on the `24.10` branch. The job runs only on manual dispatch. Download the artifact within 14 days and run `sha256sum -c SHA256SUMS` inside the extracted directory. The bundle contains a sysupgrade ITB, the package manifest and build configuration. It never flashes a router or publishes a release.
+The [profile](configs/tl-7dr7299-v1.25.12.config) selects LuCI Bootstrap,
+APK, MT7992 Wi-Fi 7, HNAT/WED, RTL837x DSA and RTL8261D. The vendor firewall
+and HNAT detector require nftables FullCone and dummy interfaces. No custom
+proxy, DNS service, USB storage migration, iStore or MaoFan is included.
 
-## Clean backup image
+Use Ethernet for initial setup. Set a root password and configure wireless
+security before enabling the radios. New wireless devices start disabled.
+Do not restore a 24.10 network or extroot backup wholesale. Port names,
+bridge membership, VLANs and DNS dependencies changed. Review the
+[driver assessment](docs/25.12-compatibility.md) before hardware tests.
 
-Run [Build TL-7DR7299 v1 (Clean)](.github/workflows/clean.yml) manually for a separate Bootstrap image with LuCI, firewall4, SSH, MTK Wi-Fi 7 and HNAT/WED drivers. The TurboACC UI depends on FullCone and BBR and is excluded. The clean job uses pinned feeds directly and skips the custom Go overlay and OxiDNS download. It checks both the resolved configuration and the package manifest against [the clean profile](configs/tl-7dr7299-v1.clean.config).
+## Local build
 
-Use a fresh checkout without a root filesystem overlay. For local builds, run `(cd immortalwrt && ./scripts/feeds update -a && ./scripts/feeds install -a)`, then `./scripts/clean.sh configure` and `JOBS=4 ./scripts/build.sh`. Do not run the customized preparation script for this profile.
+Install the dependencies listed in the workflow and use a fresh build path.
 
-The clean image omits MaoFan, proxy services, Tailscale, file sharing and USB storage integration. Old DNS forwarding rules may break name resolution if you restore settings that depend on OxiDNS. The external database instructions below apply only to the customized build.
-
-## Build locally
-
-Use a clean Linux checkout with the packages listed in [the workflow](.github/workflows/firmware.yml) and Go 1.26.2 on PATH. Run these commands from the repository root.
-
-```bash
-./scripts/prepare.sh
-./scripts/gen-config.sh
-JOBS=4 ./scripts/build.sh
+```sh
+bash scripts/prepare-25.12.sh ../7299-clean
+make -C ../7299-clean -j8 download
+make -C ../7299-clean -j4
+bash scripts/verify-25.12.sh ../7299-clean ../7299-artifacts
 ```
 
-Run preparation once. It installs pinned feeds, replaces the Go package definitions and verifies the OxiDNS release archive. Regenerating the configuration replaces `immortalwrt/.config`. Output goes to `immortalwrt/bin/targets/mediatek/filogic_a73/`.
+The artifact contains the sysupgrade FIT, initramfs recovery FIT, package
+manifest, build configuration, metadata and SHA-256 checksums. Run
+`sha256sum -c SHA256SUMS` inside the extracted artifact. The workflow
+does not publish a release or flash hardware. A successful build cannot
+establish boot compatibility or hardware acceleration.
 
-## First boot
-
-Use Ethernet. Wireless starts disabled on a clean install. Set the administrator password and configure Wi-Fi encryption before enabling the radios. Supply your own SSH public key and service configuration. This image contains no personal USB UUID or subscription.
-
-### USB data for the customized build
-
-Configure an enabled ext4 mount named `geodata` in `/etc/config/fstab`. Set its UUID to your partition UUID, target to `/mnt/data` and options to `rw,noatime,nosuid,nodev,noexec`. Keep the writable overlay on internal storage. Prepare the following under `/mnt/data/router-data/`.
-
-| USB directory | Contents |
-| --- | --- |
-| `nikki/` | `geoip.metadb` and `GeoSite.dat` |
-| `oxidns/` | `geosite.dat`, `adguard.txt` and `awavenue.txt` |
-| `oxidns-state/` | Private directory for `queries.db`, SQLite sidecars and `cache.dump`. Created on first use. |
-
-Keep OxiDNS configured to use `/srv/oxidns/queries.db`, `/srv/oxidns/cache.dump` and `/etc/oxidns/rules/`. The startup guard links both directories to USB so atomic rule updates stay on the disk. Stop OxiDNS before migrating existing state. Copy the database and sidecars together, verify the copies, then move the local originals out of the way. Nonempty local state, conflicting rules or an invalid mount block startup. Protect the query history as private data.
-
-When the sole dnsmasq upstream is `127.0.0.1#5335`, the monitor checks the mount, OxiDNS and Mihomo processes and UDP port 5335 every five seconds. On failure, dnsmasq uses WAN resolvers until the checks pass again. Queries during fallback bypass local filtering. The checks do not test upstream connectivity.
+See [24.10](https://github.com/Lcryolite/openwrt-7dr7299/tree/24.10) for
+the stable branch, customization scripts and USB database instructions.
 
 ## History and credits
+
+Lcryolite maintains this port. The board integration follows FROZENJJ and
+hxchtiewei. Generic patch refreshes come from
+[ImmortalWrt 8ad73ba6](https://github.com/immortalwrt/immortalwrt/commit/8ad73ba681cad9344e94cd4ca2093d681fe28471).
+The vendor patch adjustments retain the original patch headers.
 
 [Lcryolite](https://github.com/Lcryolite) maintains the `24.10` device builds. Local contributions include integrating the vendor driver fixes, selecting the RF front ends, adding nftables FullCone and MaoFan, coordinating USB databases with DNS fallback, protecting storage during upgrades, and creating the two independently verified build profiles.
 
