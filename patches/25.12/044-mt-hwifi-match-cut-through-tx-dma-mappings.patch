@@ -1,0 +1,273 @@
+--- a/wlan_hwifi/bus.h
++++ b/wlan_hwifi/bus.h
+@@ -38,6 +38,7 @@
+ #include "bus_info.h"
+ 
+ #define SKB_HEADROOM_RSV	192 /* max radiotap length 128 => 192 for EHT TLV*/
++#define MT_CT_PARSE_LEN		72
+ #define DESC_TX_MAX		2
+ #define DESC_RX_MAX		2
+ 
+--- a/wlan_hwifi/bus/mtk_pci_dma.h
++++ b/wlan_hwifi/bus/mtk_pci_dma.h
+@@ -150,7 +150,6 @@
+ #define BASE_PTR_EXT_SHIFT	16
+ #define DMA_ADDR_H_SHIFT	32
+ #define CSRN_E_SHIFT		5
+-#define MT_CT_PARSE_LEN		72
+ #define MT_CT_DMA_BUF_NUM	2
+ #define MAX_IRQ_NAME_LEN	32
+ #define MAX_ISR_NUM 32
+--- a/wlan_hwifi/tk_mgmt.h
++++ b/wlan_hwifi/tk_mgmt.h
+@@ -85,6 +85,7 @@
+ 	u8 is_sp	:1;
+ 	u8 amsdu_en	:1;
+ 	u8 is_rsv	:1;
++	u16 pkt_dma_len; /* Single cut-through payload mapping, including padding */
+ };
+ 
+ struct mtk_tk_dbg {
+--- a/wlan_hwifi/tk_mgmt.c
++++ b/wlan_hwifi/tk_mgmt.c
+@@ -286,6 +286,10 @@
+ 
+ 	/*map a physical address*/
+ 	addr = dma_map_single(tk_mgmt->pdev, txd_ptr, fbuf_size, DMA_TO_DEVICE);
++	if (dma_mapping_error(tk_mgmt->pdev, addr)) {
++		kfree(txd_ptr);
++		return NULL;
++	}
+ 	tk_entry = (struct mtk_tk_entry *) (txd_ptr + fbuf_size);
+ 	tk_entry->dma_addr = addr;
+ 
+@@ -439,6 +443,7 @@
+ 	/* clear run-time modified field during releasing time */
+ 	tk_entry->rdy = false;
+ 	tk_entry->pkt_pa = 0x0;
++	tk_entry->pkt_dma_len = 0;
+ 	tk_entry->tid = 0;
+ 	tk_entry->is_fixed_rate = 0;
+ 	tk_entry->is_prior = 0;
+--- a/wlan_hwifi/chips/bmac.c
++++ b/wlan_hwifi/chips/bmac.c
+@@ -250,39 +250,12 @@
+ }
+ 
+ static void
+-bmac_skb_unmap_mac_txp(struct mtk_hw_dev *dev, struct mtk_tk_entry *tk_entry)
++bmac_skb_unmap_single_txp(struct mtk_hw_dev *dev, struct mtk_tk_entry *tk_entry)
+ {
+-	__le32 *txp = (__le32 *)(tk_entry->txd_ptr + MT_TXD_SIZE);
+-	dma_addr_t dma_addr;
+-	u32 len;
+-
+-
+-	dma_addr = le32_to_cpu(txp[2]);
+-#ifdef CONFIG_HWIFI_64BIT_SUPPORT
+-	dma_addr |= ((dma_addr_t)GET_FIELD(MAC_TXP_BUF_PTR0_H,
+-			le32_to_cpu(txp[3])) << DMA_ADDR_H_SHIFT);
+-#endif
+-	len = GET_FIELD(MAC_TXP_BUF_LEN0, le32_to_cpu(txp[3]));
+-	dma_unmap_single(dev->dev, dma_addr, len, DMA_TO_DEVICE);
+-}
+-
+-static void
+-bmac_skb_unmap_hif_txp(struct mtk_hw_dev *dev, struct mtk_tk_entry *tk_entry)
+-{
+-	struct hif_txp *txp = (struct hif_txp *)(tk_entry->txd_ptr + MT_TXD_SIZE);
+-	dma_addr_t dma_addr;
+-	u32 len;
+-	int i = 0;
+-
+-	for (i = 0 ; i < txp->nbuf; i++) {
+-		dma_addr = le32_to_cpu(txp->buf[i]);
+-#ifdef CONFIG_HWIFI_64BIT_SUPPORT
+-		dma_addr |= ((dma_addr_t)GET_FIELD(HIF_TXP_BUF_PTR_H,
+-				le16_to_cpu(txp->len[i])) << DMA_ADDR_H_SHIFT);
+-#endif
+-		len = GET_FIELD(HIF_TXP_BUF_LEN, le16_to_cpu(txp->len[i]));
+-		dma_unmap_single(dev->dev, dma_addr, len, DMA_TO_DEVICE);
+-	}
++	/* All legacy HIF TXP segments refer to one DMA mapping. */
++	if (tk_entry->pkt_dma_len)
++		dma_unmap_single(dev->dev, tk_entry->pkt_pa, tk_entry->pkt_dma_len,
++				 DMA_TO_DEVICE);
+ }
+ 
+ static void
+@@ -338,7 +311,7 @@
+ 
+ 		ops->write_mac_txd = bmac_write_mac_txd;
+ 		ops->write_mac_txp = bmac_write_mac_txp;
+-		ops->skb_unmap_mac_txp = bmac_skb_unmap_mac_txp;
++		ops->skb_unmap_mac_txp = bmac_skb_unmap_single_txp;
+ 
+ 		switch (chip_drv->hw_caps->hif_txd_ver) {
+ 		case HIF_TXD_V3_0:
+@@ -355,12 +328,12 @@
+ 		default:
+ 			ops->write_hif_txd = bmac_write_hif_txd;
+ 			ops->write_hif_txp = bmac_write_hif_txp;
+-			ops->skb_unmap_hif_txp = bmac_skb_unmap_hif_txp;
++			ops->skb_unmap_hif_txp = bmac_skb_unmap_single_txp;
+ 		}
+ 
+ 		ops->write_hif_txd_legacy = bmac_write_hif_txd;
+ 		ops->write_hif_txp_legacy = bmac_write_hif_txp;
+-		ops->skb_unmap_hif_txp_legacy = bmac_skb_unmap_hif_txp;
++		ops->skb_unmap_hif_txp_legacy = bmac_skb_unmap_single_txp;
+ 	} else {
+ 		ops->write_txd = bmac_write_mac_txd;
+ 
+@@ -369,7 +342,7 @@
+ 		else
+ 			ops->write_txp = bmac_write_mac_txp;
+ 
+-		ops->skb_unmap_txp = bmac_skb_unmap_mac_txp;
++		ops->skb_unmap_txp = bmac_skb_unmap_single_txp;
+ 	}
+ 
+ 	ops->write_mcu_txd = bmac_write_mcu_txd;
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -882,6 +882,40 @@
+ }
+ 
+ 
++static int
++bmac_map_single_txp(struct mtk_hw_dev *dev, struct mtk_tk_entry *tk_entry,
++		    struct sk_buff *skb, unsigned int max_len)
++{
++	unsigned int len;
++	dma_addr_t addr;
++
++	if (unlikely(!skb || !skb->len || skb->len > max_len))
++		return -EMSGSIZE;
++
++	/* PCI reads a fixed prefix. Pad the mapping without changing the
++	 * frame length advertised in TXP. The caller owns the skb on error.
++	 */
++	len = max_t(unsigned int, skb->len, MT_CT_PARSE_LEN);
++	if (unlikely(skb_is_nonlinear(skb) || skb->len < len)) {
++		if (skb_shared(skb))
++			return -EINVAL;
++		if (skb_linearize(skb))
++			return -ENOMEM;
++		if (skb->len < len && __skb_pad(skb, len - skb->len, false))
++			return -ENOMEM;
++	}
++
++	addr = dma_map_single(dev->dev, skb->data, len, DMA_TO_DEVICE);
++	if (unlikely(dma_mapping_error(dev->dev, addr))) {
++		dev_err_ratelimited(dev->dev, "%s(): dma map fail for tkid %d\n",
++				    __func__, tk_entry->sid.idx);
++		return -ENOMEM;
++	}
++	tk_entry->pkt_pa = addr;
++	tk_entry->pkt_dma_len = len;
++	return 0;
++}
++
+ int
+ bmac_write_mac_txp(struct mtk_hw_dev *dev, struct mtk_tk_entry *tk_entry,
+ 				void *tx_pkt_info)
+@@ -889,21 +923,16 @@
+ 	__le32 *txp = (__le32 *)(tk_entry->txd_ptr + MT_TXD_SIZE);
+ 	struct tx_pkt_info *pkt_info = (struct tx_pkt_info *)tx_pkt_info;
+ 	struct _TX_BLK *tx_blk = (struct _TX_BLK *)pkt_info->tx_blk;
+-	struct sk_buff *skb = tk_entry->tx_q.next;
+-
+-	memset(txp, 0, MAC_TXP_SIZE);
++	struct sk_buff *skb = skb_peek(&tk_entry->tx_q);
++	int ret;
+ 
+-	tk_entry->pkt_pa = dma_map_single(dev->dev,
+-		skb->data, skb->len, DMA_TO_DEVICE);
++	ret = bmac_map_single_txp(dev, tk_entry, skb, MAC_TXP_BUF_LEN0_MASK);
++	if (ret)
++		return ret;
+ 
++	memset(txp, 0, MAC_TXP_SIZE);
+ 	tk_entry->fbuf_dma_size += MAC_TXP_SIZE;
+ 
+-	if (unlikely(dma_mapping_error(dev->dev, tk_entry->pkt_pa))) {
+-		dev_err(dev->dev, "%s(): dma map fail for tkid %d\n",
+-			__func__, tk_entry->sid.idx);
+-		return -ENOMEM;
+-	}
+-
+ 	/* dw0 */
+ 	txp[0] = SET_FIELD(MAC_TXP_TOKEN_ID0, tk_entry->sid.idx);
+ 	txp[0] |= MAC_TXP_TOKEN_ID0_VALID_MASK;
+@@ -956,45 +985,29 @@
+ 	struct mtk_hw_bss *bss = sta->bss;
+ 	struct tx_pkt_info *pkt_info = (struct tx_pkt_info *)tx_pkt_info;
+ 	struct _TX_BLK *tx_blk = (struct _TX_BLK *)pkt_info->tx_blk;
+-	struct sk_buff *skb = tk_entry->tx_q.next;
+-	UINT32 index = 0, pl_cnt = 0, last_pl_len;
++	struct sk_buff *skb = skb_peek(&tk_entry->tx_q);
++	unsigned int index, pl_cnt;
++	int ret;
+ 
+ 	txp = (struct hif_txp *)(tk_entry->txd_ptr + MT_TXD_SIZE);
++	ret = bmac_map_single_txp(dev, tk_entry, skb,
++				  ARRAY_SIZE(txp->buf) * HIF_TXP_BUF_LEN_MASK);
++	if (ret)
++		return ret;
+ 	memset(txp, 0, sizeof(*txp));
+-
+-	tk_entry->pkt_pa = dma_map_single(dev->dev,
+-		skb->data, skb->len, DMA_TO_DEVICE);
+-
+ 	tk_entry->fbuf_dma_size += HIF_TXP_SIZE;
+ 
+-	if (unlikely(dma_mapping_error(dev->dev, tk_entry->pkt_pa))) {
+-		dev_err(dev->dev, "%s(): dma map fail for tkid %d\n",
+-			__func__, tk_entry->sid.idx);
+-		return -ENOMEM;
+-	}
+-
+-	/* for testmode, s/w generate a large msdu then separate it */
+-	pl_cnt = skb->len / HIF_TXP_BUF_LEN_MASK +
+-			 ((skb->len % HIF_TXP_BUF_LEN_MASK) ? 1 : 0);
+-	last_pl_len = ((skb->len % HIF_TXP_BUF_LEN_MASK) ?
+-		(skb->len % HIF_TXP_BUF_LEN_MASK) : HIF_TXP_BUF_LEN_MASK);
+-
++	pl_cnt = DIV_ROUND_UP(skb->len, HIF_TXP_BUF_LEN_MASK);
+ 	for (index = 0; index < pl_cnt; index++) {
+-		txp->buf[index] = cpu_to_le32(SET_FIELD(HIF_TXP_BUF_PTR,
+-			tk_entry->pkt_pa+HIF_TXP_BUF_LEN_MASK*index));
+-
+-		if (index == (pl_cnt - 1))
+-			txp->len[index] = SET_FIELD(HIF_TXP_BUF_LEN,
+-				last_pl_len);
+-		else
+-			txp->len[index] = SET_FIELD(HIF_TXP_BUF_LEN,
+-				HIF_TXP_BUF_LEN_MASK);
++		unsigned int offset = index * HIF_TXP_BUF_LEN_MASK;
++		dma_addr_t addr = tk_entry->pkt_pa + offset;
++		u16 len = min_t(unsigned int, skb->len - offset, HIF_TXP_BUF_LEN_MASK);
+ 
++		txp->buf[index] = cpu_to_le32(lower_32_bits(addr));
+ #ifdef CONFIG_HWIFI_64BIT_SUPPORT
+-		txp->len[index] |= SET_FIELD(HIF_TXP_BUF_PTR_H,
+-			tk_entry->pkt_pa >> DMA_ADDR_H_SHIFT);
++		len |= SET_FIELD(HIF_TXP_BUF_PTR_H, upper_32_bits(addr));
+ #endif
+-		txp->len[index] = cpu_to_le16(txp->len[index]);
++		txp->len[index] = cpu_to_le16(len);
+ 	}
+ 
+ 	mld_sta_entry = mtk_wsys_mld_sta_entry_get(sta->mld_sta_idx);
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -2607,7 +2607,7 @@
+ 	if (chip_drv->hw_caps->mac_cap & BIT(CAP_OFFLOAD_TXD)) {
+ 		buf[0].addr = tk_entry->dma_addr;
+ 		buf[0].len = tk_entry->fbuf_dma_size;
+-		if (tk_entry->pkt_pa) {
++		if (tk_entry->pkt_dma_len || tk_entry->pkt_pa) {
+ 			buf[1].addr = tk_entry->pkt_pa;
+ 			buf[1].len = MT_CT_PARSE_LEN;
+ 			pci_dma_add_buf(q, buf, 2, 0, NULL);

@@ -1,0 +1,138 @@
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -244,29 +244,32 @@
+ {
+ 	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
+ 
+-	if (pBAEntry->ORI_BA_Status == Originator_NONE)
++	/* Publish the free slot and adjust its counters under the same
++	 * lock used by ba_alloc_ori_entry().
++	 */
++	NdisAcquireSpinLock(&ba_ctl->BATabLock);
++	if (pBAEntry->ORI_BA_Status == Originator_NONE) {
++		NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 		return;
++	}
+ 
+ 	if (pBAEntry->ORI_BA_Status == Originator_Done) {
+-		NdisAcquireSpinLock(&ba_ctl->BATabLock);
+ 		ba_ctl->numDoneOriginator -= 1;
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+ 			"numAsOriginator= %ld\n",
+ 			ba_ctl->numDoneOriginator);
+-		NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 	}
+ 
+-	NdisAcquireSpinLock(&ba_ctl->BATabLock);
+ 	if (ba_ctl->numAsOriginator != 0)
+ 		ba_ctl->numAsOriginator -= 1;
+ 	else
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+ 			": numAsOriginator = 0, ORI_BA_Status = %d\n",
+ 			pBAEntry->ORI_BA_Status);
+-	NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 
+ 	pBAEntry->ORI_BA_Status = Originator_NONE;
+ 	pBAEntry->Token = 0;
++	NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ }
+ 
+ static UINT announce_non_hw_damsdu_pkt(RTMP_ADAPTER *pAd, PNDIS_PACKET pPacket, UCHAR OpMode)
+@@ -1571,8 +1574,8 @@
+ 
+ 	/* reserve idx 0 to identify BAWcidArray[TID] as empty*/
+ 	for (i = 1; i < MAX_LEN_OF_BA_ORI_TABLE; i++) {
+-		pBAEntry = &ba_ctl->BAOriEntry[i];
+-		if ((pBAEntry->ORI_BA_Status == Originator_NONE)) {
++		if (ba_ctl->BAOriEntry[i].ORI_BA_Status == Originator_NONE) {
++			pBAEntry = &ba_ctl->BAOriEntry[i];
+ 			ba_ctl->numAsOriginator++;
+ 			pBAEntry->ORI_BA_Status = Originator_USED;
+ 			*Idx = i;
+@@ -1824,13 +1827,6 @@
+ 	if (!ba_resrc_ori_prep(pAd, wcid, TID, ori_ba_wsize, amsdu_en, TimeOut))
+ 		goto end;
+ 
+-	/* Don't Support DELAY_BA */
+-	if (ba_info->PolicyNotSupBitmap & (1 << TID)) {
+-		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_WARN,
+-			"STA%d, TID[%d], Err BA Policy\n", wcid, TID);
+-		goto end;
+-	}
+-
+ 	/* set timer to send add ba request */
+ 	if (ba_info->DeclineBitmap & (1 << TID))
+ 		DelayTime = 3000; /* request has been declined, try again after 3 secs*/
+@@ -2218,15 +2214,19 @@
+ 		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 	}
+ 
++	/* The table lock was dropped before walking the per-entry locks.
++	 * Another recipient can have claimed the last slot meanwhile.
++	 */
++	if (i == MAX_LEN_OF_BA_REC_TABLE) {
++		pBAEntry = NULL;
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+-	if (*Idx == MAX_LEN_OF_BA_REC_TABLE) {
+ 		NdisAcquireSpinLock(&ba_ctl->BATabLock);
+ 		release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba_buf->id]);
+ 		NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+ 			"%s: get Idx failed, release ba buf\n", __func__);
+-	}
+ #endif
++	}
+ 
+ done:
+ 	return pBAEntry;
+@@ -2250,9 +2250,9 @@
+ #endif
+ 
+ 	pEntry = entry_get(pAd, wcid);
+-	if (!IS_VALID_ENTRY(pEntry)) {
++	if (!IS_VALID_ENTRY(pEntry) || !pEntry->wdev || tid >= NUM_OF_TID) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+-			"pEntry is INVALID\n");
++			"Invalid recipient BA request: wcid=%u tid=%u\n", wcid, tid);
+ 		return FALSE;
+ 	}
+ 
+@@ -2510,12 +2510,12 @@
+ 				os_free_mem(pBAEntry->ba_rec_dbg);
+ 				pBAEntry->ba_rec_dbg = NULL;
+ 			}
+-		 }
+-	}
+-end:
++		}
+ #ifdef DOT11_EHT_BE
+-	mt_os_lockless_exit(os_lockless_ctx_get());
++end:
++		mt_os_lockless_exit(os_lockless_ctx_get());
+ #endif
++	}
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ }
+ 
+@@ -3827,7 +3827,7 @@
+ 	UINT8 ba_en;
+ 	BOOLEAN sta_is_ps = FALSE;
+ 
+-	if (!VALID_UCAST_ENTRY_WCID(pAd, wcid))
++	if (!VALID_UCAST_ENTRY_WCID(pAd, wcid) || UPriority >= NUM_OF_TID)
+ 		return;
+ 
+ 	pEntry = entry_get(pAd, wcid);
+@@ -3920,8 +3920,10 @@
+ 	if (ba_info->AutoTest)
+ 		ba_autotest_handle(pAd, pEntry, UPriority);
+ 
+-	/* BA has already been setup */
+-	if ((ba_info->TxBitmap & (1 << UPriority)) != 0)
++	/* A rejected BA policy is recorded by PeerAddBARspActionSanity.
++	 * Skip later TX triggers before they reserve an unarmed WaitRes slot.
++	 */
++	if ((ba_info->TxBitmap | ba_info->PolicyNotSupBitmap) & (1 << UPriority))
+ 		goto end;
+ 
+ 	if (!ba_en) {

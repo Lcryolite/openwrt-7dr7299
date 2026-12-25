@@ -1,0 +1,14 @@
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -4404,8 +4404,10 @@
+ 			sta_idle_timeout = link_entry->StaIdleTimeout;
+ 		}
+ 
+-		if (link_entry->NoDataIdleCount <= sta_idle_timeout)
++		if (link_entry->NoDataIdleCount <= sta_idle_timeout) {
++			mt_os_lockless_exit(os_lockless_ctx_get());
+ 			return TRUE;
++		}
+ 	} while ((i < MLD_LINK_MAX) &&
+ 			(link_cnt < mld_entry->link_num));
+ 	mt_os_lockless_exit(os_lockless_ctx_get());

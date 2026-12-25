@@ -1,0 +1,200 @@
+--- a/mt_wifi/hw_ctrl/cmm_asic.c
++++ b/mt_wifi/hw_ctrl/cmm_asic.c
+@@ -2230,65 +2230,67 @@
+ VOID RssiUpdate(RTMP_ADAPTER *pAd)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+-	UINT16 i = 0, j = 0, k = 0, entry_client_num = 0, valid_entry_num = 0;
+-	INT16 total_rssi[MAX_RSSI_LEN];
++	UINT16 i, j, k, valid_entry_num = 0;
++	UINT16 sample_count[MAX_RSSI_LEN] = {0};
++	INT32 total_rssi[MAX_RSSI_LEN] = {0};
+ #ifdef CONFIG_STA_SUPPORT
+ 	PSTA_ADMIN_CONFIG pStaCfg = NULL;
+ #endif /* CONFIG_STA_SUPPORT */
+ 	P_RSSI_PAIR pRssiPair;
+ 	UINT16 max_sta_num = GET_MAX_UCAST_NUM(pAd);
+-#ifdef SW_CONNECT_SUPPORT
+-	STA_TR_ENTRY *tr_entry = NULL;
+-#endif /* SW_CONNECT_SUPPORT */
+ 
+ 	if (pAd->MacTab->Size == 0)
+ 		return;
+-	/* init total rssi variable */
+-	NdisZeroMemory(total_rssi, sizeof(total_rssi));
+ 	os_alloc_mem(pAd, (UCHAR **)&pRssiPair, sizeof(RSSI_PAIR) * MAX_INBAND_WTBL_NUM);
+ 	if (pRssiPair == NULL) {
+ 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_ERROR,
+ 			"Allocate memory failed!\n");
+ 		return;
+ 	}
+-	NdisZeroMemory(pRssiPair, sizeof(RSSI_PAIR) * MAX_INBAND_WTBL_NUM);
+ 
+-	for (i = 0; VALID_UCAST_ENTRY_WCID(pAd, i); i++) {
++	/* Each radio polls its own links in the shared station table. */
++	for (i = 0; i < max_sta_num; i++) {
+ 		pEntry = entry_get(pAd, i);
+ 
+-		if (!IS_VALID_ENTRY(pEntry) || !pEntry->wdev) {
+-			/* Let it have a chance to process below function */
+-			if (i != (max_sta_num - 1))
+-				continue;
+-		} else {
++		if (IS_VALID_ENTRY(pEntry) && pEntry->pAd == pAd && pEntry->wdev
+ #ifdef SW_CONNECT_SUPPORT
+-			/* TODO : SW STA RSSI GET */
+-			tr_entry = tr_entry_get(pAd, i);
+-			if (IS_SW_STA(tr_entry))
+-				continue;
+-#endif /* SW_CONNECT_SUPPORT */
+-			if (valid_entry_num < MAX_INBAND_WTBL_NUM) {
+-				pRssiPair[valid_entry_num].u2WlanIdx = pEntry->wcid;
+-				valid_entry_num++;
+-			}
++		    && !IS_SW_STA(tr_entry_get(pAd, i))
++#endif
++		   ) {
++			RSSI_PAIR *pair = &pRssiPair[valid_entry_num++];
++
++			/* Only a successful reply may authorize a low-RSSI disconnect. */
++			pEntry->RssiSample.Rssi_Updated = FALSE;
++			pair->u2WlanIdx = pEntry->wcid;
++			/* A short reply must not reuse an earlier batch's samples. */
++			NdisFillMemory(pair->rssi, sizeof(pair->rssi), MINIMUM_POWER_VALUE);
+ 		}
+ 
+-		if (((valid_entry_num == MAX_INBAND_WTBL_NUM) || (i == (max_sta_num - 1))) && (valid_entry_num > 0)) {
+-			MtCmdMultiRssi(pAd, pRssiPair, valid_entry_num);
++		if (valid_entry_num && (valid_entry_num == MAX_INBAND_WTBL_NUM || i == max_sta_num - 1)) {
++			if (MtCmdMultiRssi(pAd, pRssiPair, valid_entry_num) != NDIS_STATUS_SUCCESS) {
++				valid_entry_num = 0;
++				continue;
++			}
+ 			for (k = 0; k < valid_entry_num; k++) {
++				if (pRssiPair[k].u2WlanIdx >= max_sta_num)
++					continue;
+ 				pEntry = entry_get(pAd, pRssiPair[k].u2WlanIdx);
+ 
+-				if (!IS_VALID_ENTRY(pEntry) || !pEntry->wdev)
++				if (!IS_VALID_ENTRY(pEntry) || pEntry->pAd != pAd || !pEntry->wdev)
+ 					continue;
+ 
+ 				/* AP */
+ 				if (IS_ENTRY_CLIENT(pEntry)) {
+-					entry_client_num++;
+ 					for (j = 0; j < RX_STREAM_PATH_SINGLE_MODE; j++) {
+-						pEntry->RssiSample.AvgRssi[j] = pRssiPair[k].rssi[j];
+-						pEntry->RssiSample.AckRssi[j] = pRssiPair[k].rssi[j];
+-						pEntry->RssiSample.LastRssi[j] = pRssiPair[k].rssi[j];
+-						total_rssi[j] += pRssiPair[k].rssi[j];
++						CHAR rssi = pRssiPair[k].rssi[j];
++
++						pEntry->RssiSample.AvgRssi[j] = rssi;
++						pEntry->RssiSample.AckRssi[j] = rssi;
++						pEntry->RssiSample.LastRssi[j] = rssi;
++						if (j < pAd->Antenna.field.RxPath && rssi > MINIMUM_POWER_VALUE && rssi < 0) {
++							total_rssi[j] += rssi;
++							sample_count[j]++;
++						}
+ 					}
+ 				}
+ 
+@@ -2326,7 +2328,8 @@
+ 						pEntry->RssiSample.LastRssi[j] = pRssiPair[k].rssi[j];
+ 					}
+ 				}
+-				pEntry->RssiSample.Rssi_Updated = TRUE;
++				pEntry->RssiSample.Rssi_Updated =
++					RTMPAvgRssi(pAd, &pEntry->RssiSample) > MINIMUM_POWER_VALUE;
+ 			}
+ 			valid_entry_num = 0;
+ 		}
+@@ -2336,11 +2339,10 @@
+ #ifdef CONFIG_AP_SUPPORT
+ 	/* AP */
+ 	for (i = 0; i < RX_STREAM_PATH_SINGLE_MODE; i++) {
+-		if (entry_client_num == 0)
+-			break;
++		CHAR avg = sample_count[i] ? total_rssi[i] / sample_count[i] : MINIMUM_POWER_VALUE;
+ 
+-		pAd->ApCfg.RssiSample.LastRssi[i] = total_rssi[i] / entry_client_num;
+-		pAd->ApCfg.RssiSample.AvgRssi[i] = pAd->ApCfg.RssiSample.LastRssi[i];
++		pAd->ApCfg.RssiSample.LastRssi[i] = avg;
++		pAd->ApCfg.RssiSample.AvgRssi[i] = avg;
+ 	}
+ #endif /* CONFIG_AP_SUPPORT */
+ }
+--- a/mt_wifi/hw_ctrl/phy/phystate/phystate.c
++++ b/mt_wifi/hw_ctrl/phy/phystate/phystate.c
+@@ -728,7 +728,7 @@
+ {
+ 	INT32 ret = 0;
+ #ifdef WIFI_UNIFIED_COMMAND
+-	UniCmdPerStaGetMultiRssi(pAd, (UINT_8 *)RssiPair, Num);
++	ret = UniCmdPerStaGetMultiRssi(pAd, (UINT_8 *)RssiPair, Num);
+ #else
+ 	struct cmd_msg *msg;
+ 	CMD_PHY_STATE_SHOW_RSSI_T PhyStatRssi;
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -34359,7 +34359,7 @@
+ 	/* Step 2: Allocate tempotary memory space for use later */
+ 	os_alloc_mem(pAd, (UCHAR **)&pTempBuf, u4CmdNeedMaxBufSize);
+ 	if (!pTempBuf) {
+-		Ret = FALSE;
++		Ret = NDIS_STATUS_RESOURCES;
+ 		goto error;
+ 	}
+ 	os_zero_mem(pTempBuf, u4CmdNeedMaxBufSize);
+@@ -34392,7 +34392,7 @@
+ 	/* Step 4: Send data packet */
+ 	msg = AndesAllocUniCmdMsg(pAd, u4CmdNeedMaxBufSize);
+ 	if (!msg) {
+-		Ret = FALSE;
++		Ret = NDIS_STATUS_RESOURCES;
+ 		goto error;
+ 	}
+ 
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -2067,25 +2067,25 @@
+ static VOID CalFarClientNum(struct _RTMP_ADAPTER *ad, struct _MAC_TABLE_ENTRY *entry, UINT_8 band_idx)
+ {
+ 	UINT8 idx;
+-	CHAR avg_rssi[MAX_RSSI_LEN];
+ 	BOOLEAN far_client_found = FALSE, large_rssi_gap_found = FALSE;
+ 
+-	for (idx = 0; idx < MAX_RSSI_LEN; idx++)
+-		avg_rssi[idx] = ad->ApCfg.RssiSample.LastRssi[idx] - ad->BbpRssiToDbmDelta;
+-
+ 	for (idx = 0; idx < MAX_RSSI_LEN; idx++) {
+-		if (entry->RssiSample.AvgRssi[idx] != -127) {
+-			if (((avg_rssi[idx] - entry->RssiSample.AvgRssi[idx]) >= MAX_VERIWAVE_DELTA_RSSI) &&
+-				(large_rssi_gap_found == FALSE)) {
+-				ad->mcli_ctl.large_rssi_gap_num++;
+-				large_rssi_gap_found = TRUE;
+-			}
++		CHAR avg = ad->ApCfg.RssiSample.LastRssi[idx];
++		CHAR rssi = entry->RssiSample.AvgRssi[idx];
++		INT delta;
++
++		if (avg <= MINIMUM_POWER_VALUE || avg >= 0 || rssi <= MINIMUM_POWER_VALUE || rssi >= 0)
++			continue;
++
++		delta = avg - ad->BbpRssiToDbmDelta - rssi;
++		if (delta >= MAX_VERIWAVE_DELTA_RSSI && !large_rssi_gap_found) {
++			ad->mcli_ctl.large_rssi_gap_num++;
++			large_rssi_gap_found = TRUE;
++		}
+ 
+-			if ((entry->RssiSample.AvgRssi[idx] < FAR_CLIENT_RSSI) && (far_client_found == FALSE))
+-				if ((avg_rssi[idx] - entry->RssiSample.AvgRssi[idx]) >= FAR_CLIENT_DELTA_RSSI) {
+-					ad->nearfar_far_client_num++;
+-					far_client_found = TRUE;
+-				}
++		if (rssi < FAR_CLIENT_RSSI && delta >= FAR_CLIENT_DELTA_RSSI && !far_client_found) {
++			ad->nearfar_far_client_num++;
++			far_client_found = TRUE;
+ 		}
+ 	}
+ }

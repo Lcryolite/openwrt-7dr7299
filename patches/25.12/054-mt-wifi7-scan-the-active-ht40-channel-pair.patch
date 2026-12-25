@@ -1,0 +1,429 @@
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -2153,6 +2153,8 @@
+ 
+ typedef struct _BSS_COEX_SCAN_LAST_RESULT {
+ 	UCHAR   WdevIdx;
++	UCHAR   PrimaryCh;
++	UCHAR   SecondaryCh;
+ 	BOOLEAN bNeedFallBack;
+ 	ULONG   LastScanTime;
+ } BSS_COEX_SCAN_LAST_RESULT, *P_BSS_COEX_SCAN_LAST_RESULT;
+@@ -9171,13 +9173,9 @@
+ 	IN UCHAR OriginatorStatus,
+ 	IN BOOLEAN IsRecipient);
+ 
+-BOOLEAN bss_coex_insert_effected_ch_list(
+-	RTMP_ADAPTER *pAd,
+-	UCHAR Channel,
+-	BCN_IE_LIST *ie_list,
+-	struct wifi_dev *wdev);
+-
+ #ifdef DOT11N_DRAFT3
++VOID bss_coex_insert_effected_ch_list(RTMP_ADAPTER *pAd, BCN_IE_LIST *ie_list);
++
+ BOOLEAN build_trigger_event_table(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN MLME_QUEUE_ELEM *Elem,
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -5005,6 +5005,43 @@
+ 				=>When the value of OSi is the empty set, then the expression (S == OSi for all values of i)
+ 					is defined to be TRUE
+ */
++static BOOLEAN bss_coex_2g_range(RTMP_ADAPTER *pAd, UCHAR primary, UCHAR ext,
++				 BSS_COEX_CH_RANGE *range)
++{
++	CHANNEL_CTRL *ctrl = hc_get_channel_ctrl(pAd->hdev_ctrl);
++	UCHAR secondary;
++	UINT32 center;
++	INT i;
++
++	if (ext != EXTCHA_ABOVE && ext != EXTCHA_BELOW)
++		return FALSE;
++	secondary = GetExtCh(primary, ext);
++	if (!primary || primary >= 14 || !secondary || secondary >= 14)
++		return FALSE;
++
++	range->primaryCh = Channel2Index(pAd, primary);
++	range->secondaryCh = Channel2Index(pAd, secondary);
++	if (range->primaryCh >= ctrl->ChListNum || range->secondaryCh >= ctrl->ChListNum)
++		return FALSE;
++
++	/* Allowed channels can have gaps. Use the HT40 center +/- 25 MHz. */
++	center = (channel_to_frequency(BAND_SELECT_BAND_2G, primary) +
++		  channel_to_frequency(BAND_SELECT_BAND_2G, secondary)) / 2;
++	range->effectChStart = ctrl->ChListNum;
++	range->effectChEnd = 0;
++	for (i = 0; i < ctrl->ChListNum; i++) {
++		UINT32 freq = channel_to_frequency(BAND_SELECT_BAND_2G, ctrl->ChList[i].Channel);
++
++		if (freq < center - 25 || freq > center + 25)
++			continue;
++		if (range->effectChStart == ctrl->ChListNum)
++			range->effectChStart = i;
++		range->effectChEnd = i;
++	}
++
++	return range->effectChStart < ctrl->ChListNum;
++}
++
+ INT GetBssCoexEffectedChRange(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev,
+@@ -5012,7 +5049,6 @@
+ 	IN UCHAR Channel)
+ {
+ 	INT index = 0;
+-	UCHAR cntrCh = 0;
+ 	UCHAR op_ext_cha = wlan_operate_get_ext_cha(wdev);
+ 
+ 	CHANNEL_CTRL *pChCtrl = hc_get_channel_ctrl(pAd->hdev_ctrl);
+@@ -5064,55 +5100,7 @@
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO, "5GHz: Cannot found the CtrlCh(%d) in ChList, something wrong?\n", Channel);
+ 	} else if (wlan_config_get_ch_band(wdev) == CMD_CH_BAND_24G)
+ #endif /* A_BAND_SUPPORT */
+-	{	/* For 2.4GHz band */
+-		for (index = 0; index < pChCtrl->ChListNum; index++) {
+-			if (pChCtrl->ChList[index].Channel == Channel)
+-				break;
+-		}
+-
+-		if (index < pChCtrl->ChListNum) {
+-			/* First get the primary channel */
+-			pCoexChRange->primaryCh = index;
+-
+-			/* Now check about the secondary and central channel */
+-			if (op_ext_cha == EXTCHA_ABOVE) {
+-				if ((index + 4) < pChCtrl->ChListNum) {
+-					cntrCh = index + 2;
+-					pCoexChRange->secondaryCh = index + 4;
+-				}
+-			} else {
+-				if (index >= 4) {
+-					cntrCh = index - 2;
+-					pCoexChRange->secondaryCh = index - 4;
+-				}
+-			}
+-
+-			if (cntrCh) {
+-				pCoexChRange->effectChStart = (cntrCh > 5) ? (cntrCh - 5) : 0;
+-				pCoexChRange->effectChEnd = (cntrCh <= (255 - 5)) ? (cntrCh + 5) : 255;
+-
+-				if (pCoexChRange->effectChStart < MAX_NUM_OF_CHANNELS && pCoexChRange->effectChEnd < MAX_NUM_OF_CHANNELS)
+-					MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+-						 "2.4GHz: Found CtrlCh idx(%d) from the ChList, ExtCh=%s, PriCh=[Idx:%d, CH:%d], SecCh=[Idx:%d, CH:%d], effected Ch=[CH:%d~CH:%d]!\n",
+-						  index,
+-						  ((op_ext_cha == EXTCHA_ABOVE) ? "ABOVE" : "BELOW"),
+-						  pCoexChRange->primaryCh, pChCtrl->ChList[pCoexChRange->primaryCh].Channel,
+-						  pCoexChRange->secondaryCh, pChCtrl->ChList[pCoexChRange->secondaryCh].Channel,
+-						  pChCtrl->ChList[pCoexChRange->effectChStart].Channel,
+-						  pChCtrl->ChList[pCoexChRange->effectChEnd].Channel);
+-				else
+-					MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+-						"pChCtrl->ChList index out of bound.");
+-			}
+-
+-			return TRUE;
+-		}
+-
+-		/* It should not happened! */
+-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+-				 "2.4GHz: Didn't found valid channel range, Ch index=%d, ChListNum=%hhu, CtrlCh=%hhu\n",
+-				  index, pChCtrl->ChListNum, Channel);
+-	}
++		return bss_coex_2g_range(pAd, Channel, op_ext_cha, pCoexChRange);
+ 
+ 	return FALSE;
+ }
+@@ -5122,7 +5110,8 @@
+ VOID APOverlappingBSSScan(RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
+ {
+ 	BOOLEAN needFallBack = FALSE;
+-	UINT chStartIdx, chEndIdx, index, curPriChIdx, curSecChIdx;
++	BOOLEAN cached, complete = TRUE;
++	UINT index;
+ 	BSS_COEX_CH_RANGE  coexChRange;
+ 	USHORT PhyMode = wdev->PhyMode;
+ 	UCHAR Channel = wdev->channel;
+@@ -5148,9 +5137,15 @@
+ 		return;
+ 	}
+ 
++	ht_ext_cha_adjust(pAd, Channel, &ht_bw, &ext_cha, wdev);
++	if (ht_bw != HT_BW_40 || !bss_coex_2g_range(pAd, Channel, ext_cha, &coexChRange))
++		return;
++
+ 	NdisGetSystemUpTime(&Now32);
+-	if (RTMP_TIME_BEFORE(Now32, pScanResult->LastScanTime + BSS_2040_COEX_SCAN_RESULT_VALID_TIME) &&
+-		(pScanResult->LastScanTime != 0)) {
++	cached = pScanResult->LastScanTime && pScanResult->PrimaryCh == Channel &&
++		pScanResult->SecondaryCh == GetExtCh(Channel, ext_cha) &&
++		RTMP_TIME_BEFORE(Now32, pScanResult->LastScanTime + BSS_2040_COEX_SCAN_RESULT_VALID_TIME);
++	if (cached) {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_WARN,
+ 				"leverage result of wdev(%d@BN%d), FallBack=%d (remaining %ld ms)\n",
+ 				pScanResult->WdevIdx, BandIdx, pScanResult->bNeedFallBack,
+@@ -5160,43 +5155,13 @@
+ 		goto coex_scan_result_apply;
+ 	}
+ 
+-	/* Build the effected channel list, if something wrong, return directly. */
+-	/* For 2.4GHz band */
+-	for (index = 0; index < pChCtrl->ChListNum; index++) {
+-		if (pChCtrl->ChList[index].Channel == Channel)
+-			break;
+-	}
+-
+-	/* Check ext_cha invalid */
+-	ht_ext_cha_adjust(pAd, Channel, &ht_bw, &ext_cha, wdev);
+-
+-	if (index < pChCtrl->ChListNum) {
+-		if (ext_cha == EXTCHA_ABOVE) {
+-			curPriChIdx = index;
+-			curSecChIdx = ((index + 4) < pChCtrl->ChListNum) ? (index + 4) : (pChCtrl->ChListNum - 1);
+-			chStartIdx = (curPriChIdx >= 4) ? (curPriChIdx - 4) : 0;
+-			chEndIdx = ((curSecChIdx + 4) < pChCtrl->ChListNum) ? (curSecChIdx + 4) :
+-					   (pChCtrl->ChListNum - 1);
+-		} else {
+-			curPriChIdx = index;
+-			curSecChIdx = (index >= 4) ? (index - 4) : 0;
+-			chStartIdx = (curSecChIdx >= 4) ? (curSecChIdx - 4) : 0;
+-			chEndIdx =  ((curPriChIdx + 4) < pChCtrl->ChListNum) ? (curPriChIdx + 4) :
+-						(pChCtrl->ChListNum - 1);
+-		}
+-	} else {
+-		/* It should not happened! */
+-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
+-				 "2.4GHz: Cannot found the Control Channel(%d) in ChannelList, something wrong?\n", Channel);
+-		return;
+-	}
+-
++	pScanResult->LastScanTime = 0;
++	pScanResult->PrimaryCh = Channel;
++	pScanResult->SecondaryCh = GetExtCh(Channel, ext_cha);
+ #ifdef GREENAP_SUPPORT
+ 	greenap_suspend(pAd, GREENAP_REASON_AP_OVERLAPPING_SCAN);
+ #endif /* GREENAP_SUPPORT */
+ 
+-	GetBssCoexEffectedChRange(pAd, wdev, &coexChRange, Channel);
+-
+ 	/* Before we do the scanning, clear the bEffectedChannel as zero for latter use. */
+ 	for (index = 0; index < pChCtrl->ChListNum; index++)
+ 		pChCtrl->ChList[index].bEffectedChannel = 0;
+@@ -5217,36 +5182,41 @@
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+ 		"Ready to do passive scanning for Channel[%d] to Channel[%d]!\n",
+-		pChCtrl->ChList[chStartIdx].Channel, pChCtrl->ChList[chEndIdx].Channel);
++		pChCtrl->ChList[coexChRange.effectChStart].Channel,
++		pChCtrl->ChList[coexChRange.effectChEnd].Channel);
+ 	/* Now start to do the passive scanning. */
+ 	pAd->CommonCfg.bOverlapScanning = TRUE;
+ 
+-	for (index = chStartIdx; index <= chEndIdx; index++) {
++	for (index = coexChRange.effectChStart; index <= coexChRange.effectChEnd; index++) {
+ 		AsicSetMacTxRx(pAd, ASIC_MAC_TXRX, FALSE);
+-		Channel = pChCtrl->ChList[index].Channel;
+-		wlan_operate_scan(wdev, Channel);
+-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+-			"AP OBSS SYNC - BBP R4 to 20MHz.l\n");
++		complete = wlan_operate_scan(wdev, pChCtrl->ChList[index].Channel);
+ 		AsicSetMacTxRx(pAd, ASIC_MAC_TXRX, TRUE);
++		if (!complete) {
++			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_WARN,
++				"OBSS scan failed on channel %u, using HT20\n",
++				pChCtrl->ChList[index].Channel);
++			break;
++		}
+ 		OS_WAIT(120); /* wait for 120 ms at each channel. */
+ 	}
+ 
+ 	pAd->CommonCfg.bOverlapScanning = FALSE;
+ 
+ 	/* After scan all relate channels, now check the scan result to find out if we need fallback to 20MHz. */
+-	for (index = chStartIdx; index <= chEndIdx; index++) {
++	for (index = coexChRange.effectChStart; index <= coexChRange.effectChEnd; index++) {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+ 			"Channel[Idx=%d, Ch=%d].bEffectedChannel=0x%x!\n",
+ 			index, pChCtrl->ChList[index].Channel, pChCtrl->ChList[index].bEffectedChannel);
+ 
+ 		if ((pChCtrl->ChList[index].bEffectedChannel & (EFFECTED_CH_PRIMARY | EFFECTED_CH_LEGACY))  &&
+-			(index != curPriChIdx)) {
++			(index != coexChRange.primaryCh)) {
+ 			needFallBack = TRUE;
+ 			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+ 				"needFallBack=TRUE due to OP/OT!\n");
+ 		}
+ 
+-		if ((pChCtrl->ChList[index].bEffectedChannel & EFFECTED_CH_SECONDARY)  && (index != curSecChIdx)) {
++		if ((pChCtrl->ChList[index].bEffectedChannel & EFFECTED_CH_SECONDARY) &&
++			(index != coexChRange.secondaryCh)) {
+ 			needFallBack = TRUE;
+ 			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_INFO,
+ 				"needFallBack=TRUE due to OS!\n");
+@@ -5258,8 +5228,11 @@
+ 
+ 	/* update last scan result */
+ 	pScanResult->WdevIdx = wdev->wdev_idx;
+-	pScanResult->LastScanTime = Now32;
++	if (!complete)
++		needFallBack = TRUE;
+ 	pScanResult->bNeedFallBack = needFallBack;
++	if (complete)
++		NdisGetSystemUpTime(&pScanResult->LastScanTime);
+ 
+ coex_scan_result_apply:
+ 	/* If need fallback, now do it. */
+@@ -5276,7 +5249,8 @@
+ 		wlan_operate_set_ht_bw(wdev, ht_bw, ext_cha);
+ 	}
+ #ifdef GREENAP_SUPPORT
+-	greenap_resume(pAd, GREENAP_REASON_AP_OVERLAPPING_SCAN);
++	if (!cached)
++		greenap_resume(pAd, GREENAP_REASON_AP_OVERLAPPING_SCAN);
+ #endif /* GREENAP_SUPPORT */
+ }
+ #endif /* DOT11N_DRAFT3 */
+--- a/mt_wifi/common/fsm/ap_mgmt_sync.c
++++ b/mt_wifi/common/fsm/ap_mgmt_sync.c
+@@ -388,8 +388,6 @@
+ 	BOOLEAN LegacyBssExist = FALSE;
+ 	UCHAR MaxSupportedRate = 0;
+ 	struct legacy_rate *legacy_rate = &ie_list->cmm_ies.rate;
+-	BOOL APrecorded = FALSE;
+-	int macidx = 0;
+ #if defined(MWDS)
+ 	ULONG Bssidx = 0;
+ #endif
+@@ -500,16 +498,10 @@
+ 	}
+ 
+ #endif /* WDS_SUPPORT */
+-	if ((wlan_config_get_ch_band(wdev) == CMD_CH_BAND_24G) && (WorkChannel != wdev->channel)) {
+-		for (macidx = 0; macidx < pAd->CommonCfg.BssCoexApCnt; macidx++) {
+-			if (MAC_ADDR_EQUAL(pAd->CommonCfg.BssCoexApMac[macidx], ie_list->Addr2)) {
+-				APrecorded = TRUE;
+-				break;
+-			}
+-		}
+-		if (!APrecorded && (pAd->CommonCfg.BssCoexApCnt < AP_MAC_CNT))
+-			bss_coex_insert_effected_ch_list(pAd, WorkChannel, ie_list, wdev);
+-	}
++#ifdef DOT11N_DRAFT3
++	if (pAd->CommonCfg.bOverlapScanning && wlan_config_get_ch_band(wdev) == CMD_CH_BAND_24G)
++		bss_coex_insert_effected_ch_list(pAd, ie_list);
++#endif
+ 
+ #ifdef MWDS
+ 		Bssidx = BssTableSearch(ScanTab, ie_list->Bssid, ie_list->Channel);
+--- a/mt_wifi/protocol/ax/bss_ops.c
++++ b/mt_wifi/protocol/ax/bss_ops.c
+@@ -1873,73 +1873,42 @@
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+ 
+-BOOLEAN bss_coex_insert_effected_ch_list(
+-		RTMP_ADAPTER *pAd, UCHAR Channel,
+-		BCN_IE_LIST *ie_list,
+-		struct wifi_dev *wdev)
+-{
+-	BOOLEAN Inserted = FALSE;
+-#ifdef DOT11_N_SUPPORT
+ #ifdef DOT11N_DRAFT3
+-
+-	if (pAd->CommonCfg.bOverlapScanning == TRUE) {
+-		INT index, secChIdx;
+-		ADD_HTINFO *pAdd_HtInfo;
+-		struct freq_oper oper;
+-		CHANNEL_CTRL *pChCtrl;
+-		struct common_ies *cmm_ies = &ie_list->cmm_ies;
+-
+-		os_zero_mem(&oper, sizeof(oper));
+-		hc_radio_query_by_wdev(wdev, &oper);
+-
+-		pChCtrl = hc_get_channel_ctrl(pAd->hdev_ctrl);
+-
+-		for (index = 0; index < pChCtrl->ChListNum; index++) {
+-			/* found the effected channel, mark that. */
+-			if (pChCtrl->ChList[index].Channel == ie_list->Channel) {
+-				secChIdx = -1;
+-
+-				if (HAS_HT_CAPS_EXIST(cmm_ies->ie_exists) && HAS_HT_OP_EXIST(cmm_ies->ie_exists)) {
+-					/* This is a 11n AP. */
+-					pChCtrl->ChList[index].bEffectedChannel |= EFFECTED_CH_PRIMARY; /* 2;	// 2 for 11N 20/40MHz AP with primary channel set as this channel. */
+-					pAdd_HtInfo = &cmm_ies->ht_op.AddHtInfo;
+-
+-					if (pAdd_HtInfo->ExtChanOffset == EXTCHA_BELOW) {
+-						if (ie_list->Channel > 14)
+-							secChIdx = ((index > 0) ? (index - 1) : -1);
+-						else
+-							secChIdx = ((index >= 4) ? (index - 4) : -1);
+-					} else if (pAdd_HtInfo->ExtChanOffset == EXTCHA_ABOVE) {
+-						if (ie_list->Channel > 14)
+-							secChIdx = (((index + 1) < pChCtrl->ChListNum) ? (index + 1) : -1);
+-						else
+-							secChIdx = (((index + 4) < pChCtrl->ChListNum) ? (index + 4) : -1);
+-					}
+-
+-					if (secChIdx >= 0)
+-						pChCtrl->ChList[secChIdx].bEffectedChannel |= EFFECTED_CH_SECONDARY; /* 1; */
+-
+-					if ((Channel == ie_list->Channel) || ((Channel != ie_list->Channel) &&
+-						(pAdd_HtInfo->ExtChanOffset != oper.ext_cha))) {
+-						COPY_MAC_ADDR(pAd->CommonCfg.BssCoexApMac[pAd->CommonCfg.BssCoexApCnt],
+-							ie_list->Addr2);
+-						pAd->CommonCfg.BssCoexApCnt++;
+-						Inserted = TRUE;
+-					}
+-				} else {
+-					/* This is a legacy AP. */
+-					pChCtrl->ChList[index].bEffectedChannel |=  EFFECTED_CH_LEGACY; /* 4; 1 for legacy AP. */
+-					COPY_MAC_ADDR(pAd->CommonCfg.BssCoexApMac[pAd->CommonCfg.BssCoexApCnt],
+-						ie_list->Addr2);
+-					pAd->CommonCfg.BssCoexApCnt++;
+-					Inserted = TRUE;
+-				}
+-			}
++VOID bss_coex_insert_effected_ch_list(RTMP_ADAPTER *pAd, BCN_IE_LIST *ie_list)
++{
++	CHANNEL_CTRL *ctrl = hc_get_channel_ctrl(pAd->hdev_ctrl);
++	P_BSS_COEX_SCAN_LAST_RESULT scan = &pAd->CommonCfg.BssCoexScanLastResult;
++	struct common_ies *ies = &ie_list->cmm_ies;
++	UCHAR index = Channel2Index(pAd, ie_list->Channel);
++	UCHAR secondary = 0, i;
++
++	if (index >= ctrl->ChListNum)
++		return;
++
++	if (HAS_HT_CAPS_EXIST(ies->ie_exists) && HAS_HT_OP_EXIST(ies->ie_exists)) {
++		UCHAR ext = ies->ht_op.AddHtInfo.ExtChanOffset;
++
++		ctrl->ChList[index].bEffectedChannel |= EFFECTED_CH_PRIMARY;
++		if (ext == EXTCHA_ABOVE || ext == EXTCHA_BELOW) {
++			secondary = GetExtCh(ie_list->Channel, ext);
++			index = Channel2Index(pAd, secondary);
++			if (index < ctrl->ChListNum)
++				ctrl->ChList[index].bEffectedChannel |= EFFECTED_CH_SECONDARY;
+ 		}
++	} else {
++		ctrl->ChList[index].bEffectedChannel |= EFFECTED_CH_LEGACY;
+ 	}
+ 
+-#endif /* DOT11N_DRAFT3 */
+-#endif /* DOT11_N_SUPPORT */
+-	return Inserted;
+-}
++	/* Track distinct overlapping APs without losing channel flags in dense areas. */
++	if (ie_list->Channel == scan->PrimaryCh && (!secondary || secondary == scan->SecondaryCh))
++		return;
++	if (pAd->CommonCfg.BssCoexApCnt >= AP_MAC_CNT)
++		return;
++	for (i = 0; i < pAd->CommonCfg.BssCoexApCnt; i++)
++		if (MAC_ADDR_EQUAL(pAd->CommonCfg.BssCoexApMac[i], ie_list->Addr2))
++			return;
+ 
++	COPY_MAC_ADDR(pAd->CommonCfg.BssCoexApMac[pAd->CommonCfg.BssCoexApCnt], ie_list->Addr2);
++	pAd->CommonCfg.BssCoexApCnt++;
++}
++#endif /* DOT11N_DRAFT3 */

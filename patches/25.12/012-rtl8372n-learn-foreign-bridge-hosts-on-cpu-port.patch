@@ -1,0 +1,348 @@
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -1,6 +1,8 @@
++#include <linux/etherdevice.h>
+ #include <linux/version.h>
+ #include <linux/regmap.h>
+ #include <linux/if_bridge.h>
++#include <linux/unaligned.h>
+ 
+ #include "rtl837x.h"
+ 
+@@ -236,6 +238,8 @@
+ struct rtl8372n {
+ 	struct rtl8372n_pcs pcs[RTL8372N_NUM_PORTS];
+ 	netdev_features_t csum_feature_backup;
++	/* DSA FDB work and RTNL VLAN updates share the indirect data window. */
++	struct mutex table_lock;
+ 	u16 pvid[RTL8372N_NUM_PORTS];
+ 	bool dsa_tag_8021q_vid[RTL8372N_VLAN_MAX+1];
+ };
+@@ -322,9 +326,11 @@
+ static int rtl8372n_get_vlan_4k(struct rtl837x_priv *priv, u32 vid,
+ 				 struct rtl837x_vlan_4k *vlan4k)
+ {
++	struct rtl8372n *chip = priv->chip_data;
++	struct rtl837x_vlan_data vlan;
+ 	int ret;
+ 
+-	struct rtl837x_vlan_data vlan;
++	guard(mutex)(&chip->table_lock);
+ 	vlan.vid = vid;
+ 
+ 	ret = rtl837x_vlan_get(priv, &vlan);
+@@ -344,9 +350,11 @@
+ static int rtl8372n_set_vlan_4k(struct rtl837x_priv *priv,
+ 			       const struct rtl837x_vlan_4k *vlan4k)
+ {
++	struct rtl8372n *chip = priv->chip_data;
++	struct rtl837x_vlan_data vlan = {};
+ 	int ret;
+-	
+-	struct rtl837x_vlan_data vlan = {0};
++
++	guard(mutex)(&chip->table_lock);
+ 	vlan.vid = vlan4k->vid;
+ 	vlan.mbr = vlan4k->member;
+ 	vlan.untag = vlan4k->untag;
+@@ -1262,20 +1270,21 @@
+ 					20, 20000);
+ }
+ 
+-/* Called during setup or under RTNL. Mode and type zero select dynamic
+- * entries on the specified ports, preserving static bridge addresses.
+- */
+-static int rtl8372n_flush_dynamic(struct rtl837x_priv *priv, u32 ports)
++/* Mode zero selects a port mask. Preserve static entries on fast age. */
++static int rtl8372n_flush_ports(struct rtl837x_priv *priv, u32 ports, bool all)
+ {
++	struct rtl8372n *chip = priv->chip_data;
+ 	int ret;
+ 
++	guard(mutex)(&chip->table_lock);
+ 	ret = rtl8372n_wait_flush(priv);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = regmap_update_bits(priv->map, RTL8373_L2_TBL_FLUSH_MODE_ADDR,
+ 				 RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK |
+-				 RTL8373_L2_TBL_FLUSH_MODE_FLUSH_MODE_MASK, 0);
++				 RTL8373_L2_TBL_FLUSH_MODE_FLUSH_MODE_MASK,
++				 all ? RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK : 0);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1289,12 +1298,129 @@
+ 
+ static void rtl8372n_port_fast_age(struct dsa_switch *ds, int port)
+ {
+-	int ret = rtl8372n_flush_dynamic(ds->priv, BIT(port));
++	int ret = rtl8372n_flush_ports(ds->priv, BIT(port), false);
+ 
+ 	if (ret)
+ 		dev_err(ds->dev, "port %d: dynamic FDB flush failed (%d)\n", port, ret);
+ }
+ 
++/* The L2 indirect interface takes three 32-bit words. Bits 0..47
++ * hold the MAC, 48..59 the VID or FID and 62..65 the port number.
++ */
++#define RTL8372N_LUT_VID	GENMASK(27, 16)
++#define RTL8372N_LUT_IVL	BIT(29)
++#define RTL8372N_LUT_PORT_LO	GENMASK(31, 30)
++#define RTL8372N_LUT_PORT_HI	GENMASK(1, 0)
++#define RTL8372N_LUT_AGE	GENMASK(4, 2)
++#define RTL8372N_LUT_STATIC	BIT(16)
++
++static int rtl8372n_lut_access(struct rtl837x_priv *priv, const u32 entry[3],
++			       bool write)
++{
++	u32 cmd, status;
++	int i, ret;
++
++	ret = rtl837x_ita_wait(priv);
++	if (ret)
++		return ret;
++
++	/* Read method zero selects lookup by MAC and VLAN domain. */
++	ret = regmap_update_bits(priv->map, RTL8373_ITA_L2_CTRL_ADDR,
++				 RTL8373_ITA_L2_CTRL_READ_MTHD_MASK |
++				 RTL8373_ITA_L2_CTRL_ENTRY_CLR_MASK, 0);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 3; i++) {
++		ret = rtl837x_reg_write(priv, RTL8373_ITA_WRITE_DATA0_ADDR(i), entry[i]);
++		if (ret)
++			return ret;
++	}
++
++	cmd = FIELD_PREP(RTL8373_ITA_CTRL0_TLB_TYPE_MASK, TB_TARGET_L2) |
++	      FIELD_PREP(RTL8373_ITA_CTRL0_TLB_ACT_MASK, write ? TB_OP_WRITE : TB_OP_READ) |
++	      RTL8373_ITA_CTRL0_TLB_EXECUTE_MASK;
++	ret = rtl837x_reg_write(priv, RTL8373_ITA_CTRL0_ADDR, cmd);
++	if (ret)
++		return ret;
++
++	ret = rtl837x_ita_wait(priv);
++	if (ret)
++		return ret;
++	ret = rtl837x_reg_read(priv, RTL8373_ITA_L2_CTRL_ADDR, &status);
++	if (ret)
++		return ret;
++	if (!(status & RTL8373_ITA_L2_CTRL_ACT_STS_MASK))
++		return write ? -ENOSPC : -ENOENT;
++
++	return 0;
++}
++
++static int rtl8372n_fdb_update(struct dsa_switch *ds, int port,
++			       const unsigned char *addr, u16 vid, bool add)
++{
++	struct rtl837x_priv *priv = ds->priv;
++	struct rtl8372n *chip = priv->chip_data;
++	u32 entry[3] = { get_unaligned_be32(addr + 2), get_unaligned_be16(addr), 0 };
++	u32 low, mid, high;
++	int ret;
++
++	if (vid > RTL8372N_VLAN_MAX || !is_valid_ether_addr(addr))
++		return -EINVAL;
++
++	/* Unfiltered ports force FID 0. VLAN entries select IVL. */
++	if (vid)
++		entry[1] |= RTL8372N_LUT_IVL | FIELD_PREP(RTL8372N_LUT_VID, vid);
++
++	guard(mutex)(&chip->table_lock);
++	ret = rtl8372n_wait_flush(priv);
++	if (ret)
++		return ret;
++
++	if (add) {
++		entry[1] |= FIELD_PREP(RTL8372N_LUT_PORT_LO, port & 3);
++		entry[2] = FIELD_PREP(RTL8372N_LUT_PORT_HI, port >> 2) |
++			   FIELD_PREP(RTL8372N_LUT_AGE, 6) | RTL8372N_LUT_STATIC;
++	} else {
++		/* DSA may retire the old owner after a MAC move. Never erase
++		 * an autonomously learned replacement or a different port.
++		 */
++		ret = rtl8372n_lut_access(priv, entry, false);
++		if (ret)
++			return ret == -ENOENT ? 0 : ret;
++		ret = rtl837x_reg_read(priv, RTL8373_ITA_READ_DATA0_ADDR(0), &low);
++		if (ret)
++			return ret;
++		ret = rtl837x_reg_read(priv, RTL8373_ITA_READ_DATA0_ADDR(1), &mid);
++		if (ret)
++			return ret;
++		ret = rtl837x_reg_read(priv, RTL8373_ITA_READ_DATA0_ADDR(2), &high);
++		if (ret)
++			return ret;
++		if (low != entry[0] || (mid & ~RTL8372N_LUT_PORT_LO) != entry[1])
++			return -EIO;
++		if (!(high & RTL8372N_LUT_STATIC) ||
++		    FIELD_GET(RTL8372N_LUT_PORT_LO, mid) != (port & 3) ||
++		    FIELD_GET(RTL8372N_LUT_PORT_HI, high) != (port >> 2))
++			return 0;
++		/* Writing the key with zero age and static bit removes it. */
++	}
++
++	return rtl8372n_lut_access(priv, entry, true);
++}
++
++static int rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
++				 const unsigned char *addr, u16 vid, struct dsa_db db)
++{
++	return rtl8372n_fdb_update(ds, port, addr, vid, true);
++}
++
++static int rtl8372n_port_fdb_del(struct dsa_switch *ds, int port,
++				 const unsigned char *addr, u16 vid, struct dsa_db db)
++{
++	return rtl8372n_fdb_update(ds, port, addr, vid, false);
++}
++
+ static int rtl8372n_port_pre_bridge_flags(struct dsa_switch *ds, int port,
+ 					  struct switchdev_brport_flags flags,
+ 					  struct netlink_ext_ack *extack)
+@@ -1383,6 +1509,11 @@
+ 	if (ret)
+ 		goto restore_ingress;
+ 
++	ret = rtl837x_reg_bits_write(priv, RTL8373_PORT_BASED_FID_EN_ADDR,
++				      BIT(port), !filtering);
++	if (ret)
++		goto restore_egress;
++
+ 	ret = rtl8372n_drop_untagged(priv, port, filtering && !chip->pvid[port]);
+ 	if (!ret) {
+ 		if (old != filtering)
+@@ -1390,6 +1521,9 @@
+ 		return 0;
+ 	}
+ 
++	if (rtl837x_reg_bits_write(priv, RTL8373_PORT_BASED_FID_EN_ADDR, BIT(port), !old))
++		dev_err(priv->dev, "port %d: cannot restore FID mode\n", port);
++restore_egress:
+ 	if (rtl8372n_set_egress_mode(priv, port, old))
+ 		dev_err(priv->dev, "port %d: cannot restore egress mode\n", port);
+ restore_ingress:
+@@ -1555,7 +1689,12 @@
+ 	/* A failed join also comes here, without DSA resetting bridge flags. */
+ 	if (rtl837x_reg_write(priv, RTL8373_L2_LRN_PORT_CONSTRT_CTRL_ADDR(port), 0))
+ 		dev_err(ds->dev, "port %d: cannot stop learning\n", port);
+-	rtl8372n_port_fast_age(ds, port);
++	/* DSA has stopped FDB replay for this port. Do not leave static
++	 * entries behind when reusing a port in another bridge.
++	 */
++	ret = rtl8372n_flush_ports(priv, BIT(port), true);
++	if (ret)
++		dev_err(ds->dev, "port %d: bridge FDB flush failed (%d)\n", port, ret);
+ 
+ 	/* Clear the bits for the ports we can not access, leave ourselves */
+ 	if (port_bitmap && rtl8372n_port_remove_isolation(priv, port, port_bitmap))
+@@ -1680,6 +1819,14 @@
+ 		return -ENODEV;
+ 	}
+ 
++	mutex_init(&chip_data->table_lock);
++
++	/* The shared SVL/IVL database has no bridge identifier. DSA keeps
++	 * additional bridges in software and their ports CPU-only.
++	 */
++	ds->max_num_bridges = 1;
++	ds->assisted_learning_on_cpu_port = true;
++
+ 	chip_data->pcs[3].pcs.ops = &rtl8372n_sds_pcs_ops;
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
+ 	chip_data->pcs[3].pcs.neg_mode = true;
+@@ -1928,6 +2075,16 @@
+ 		if (ret)
+ 			return ret;
+ 		if (dsa_port_is_user(dp)) {
++			/* Start in the shared, VLAN-unaware FID. */
++			ret = rtl837x_reg_bits_write(priv, RTL8373_PORT_BASED_FID_ADDR(port),
++						      RTL8373_PORT_BASED_FID_FID_MASK(port), 0);
++			if (ret)
++				return ret;
++			ret = rtl837x_reg_bits_write(priv, RTL8373_PORT_BASED_FID_EN_ADDR,
++						      BIT(port), 1);
++			if (ret)
++				return ret;
++
+ 			/* The VLAN table reset does not program per-port PVIDs. */
+ 			ret = rtl8372n_set_pvid(priv, port, 0);
+ 			if (ret)
+@@ -1992,7 +2149,7 @@
+ 				 downports_mask, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = rtl8372n_flush_dynamic(priv, downports_mask | BIT(cpu_dp->index));
++	ret = rtl8372n_flush_ports(priv, downports_mask | BIT(cpu_dp->index), true);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2090,6 +2247,8 @@
+ 	.port_pre_bridge_flags = rtl8372n_port_pre_bridge_flags,
+ 	.port_bridge_flags = rtl8372n_port_bridge_flags,
+ 	.port_fast_age = rtl8372n_port_fast_age,
++	.port_fdb_add = rtl8372n_port_fdb_add,
++	.port_fdb_del = rtl8372n_port_fdb_del,
+ 
+ 	.port_bridge_join = rtl8372n_port_bridge_join,
+ 	.port_bridge_leave = rtl8372n_port_bridge_leave,
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -215,6 +215,7 @@
+ extern int rtl837x_rtl8224_sds_reg_bits_read(struct rtl837x_priv *priv, u8 sds_idx, u16 sds_page, u16 sds_reg, u16 mask, u16 *pdata);
+ extern int rtl837x_rtl8224_sds_reg_bits_write(struct rtl837x_priv *priv, u8 sds_idx, u16 sds_page, u16 sds_reg, u16 mask, u16 data);
+ 
++int rtl837x_ita_wait(struct rtl837x_priv *priv);
+ extern int rtl837x_vlan_set(struct rtl837x_priv *priv, struct rtl837x_vlan_data *vlan);
+ extern int rtl837x_vlan_get(struct rtl837x_priv *priv, struct rtl837x_vlan_data *vlan);
+ 
+--- a/src/rtl837x_common.c
++++ b/src/rtl837x_common.c
+@@ -663,7 +663,7 @@
+ /** --------------------Common Funcs------------------**/
+ /** ================================================= **/
+ 
+-static int rtl837x_vlan_wait(struct rtl837x_priv *priv)
++int rtl837x_ita_wait(struct rtl837x_priv *priv)
+ {
+ 	u32 tmp;
+ 
+@@ -677,7 +677,7 @@
+ 	int ret;
+ 	u32 tmp;
+ 
+-	ret = rtl837x_vlan_wait(priv);
++	ret = rtl837x_ita_wait(priv);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -694,7 +694,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return rtl837x_vlan_wait(priv);
++	return rtl837x_ita_wait(priv);
+ }
+ 
+ int rtl837x_vlan_get(struct rtl837x_priv *priv, struct rtl837x_vlan_data *vlan)
+@@ -702,7 +702,7 @@
+ 	int ret;
+ 	u32 tmp;
+ 
+-	ret = rtl837x_vlan_wait(priv);
++	ret = rtl837x_ita_wait(priv);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -715,7 +715,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = rtl837x_vlan_wait(priv);
++	ret = rtl837x_ita_wait(priv);
+ 	if (ret)
+ 		return ret;
+ 

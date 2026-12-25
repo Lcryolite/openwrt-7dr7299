@@ -1,0 +1,62 @@
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -1167,9 +1167,11 @@
+ 	struct pci_dma_cb *cb;
+ 	struct pci_dma_desc *desc;
+ 	struct sk_buff *skb;
++	int limit = budget ? budget : NAPI_POLL_WEIGHT;
+ 	int done = 0;
+ 
+-	while (done < budget) {
++	/* A zero RX budget still allows a bounded batch of TX completions. */
++	while (done < limit) {
+ 		cb = &q->cb[q->tail];
+ 		desc = cb->alloc_va;
+ 
+@@ -1182,7 +1184,7 @@
+ 
+ 			dma_unmap_single(to_device(trans),
+ 				cb->pkt_pa, skb->len, DMA_TO_DEVICE);
+-			dev_kfree_skb(skb);
++			napi_consume_skb(skb, budget);
+ 			cb->pkt = NULL;
+ 		}
+ 
+@@ -1212,10 +1214,14 @@
+ 	mt_rcu_read_unlock();
+ 	local_bh_enable();
+ 
+-	if (done < budget && napi_complete_done(napi, done))
++	/* Only a full batch needs a repoll. TX completions are not RX work. */
++	if (!budget || done == budget)
++		return budget;
++
++	if (napi_complete_done(napi, 0))
+ 		pci_dma_irq_enable(vec_data, q->hw_int_mask);
+ 
+-	return done;
++	return 0;
+ }
+ 
+ static int
+@@ -1829,7 +1835,7 @@
+ 
+ static int
+ pci_dma_queue_napi_init(struct pci_trans *trans,
+-	struct pci_queue *q, u8 res_id, void *cb)
++	struct pci_queue *q, u8 res_id, int (*cb)(struct napi_struct *, int))
+ {
+ 	u8 map_id = ffs(q->hw_int_mask) - 1;
+ 
+@@ -1842,7 +1848,10 @@
+ 	q->resource_idx = res_id;
+ 	trans->isr_map[q->isr_map_idx][map_id] = &q->napi;
+ #if (KERNEL_VERSION(6, 6, 0) <= LINUX_VERSION_CODE)
+-	netif_napi_add(&trans->napi_dev, &q->napi, cb);
++	if (cb == pci_dma_tx_done_poll)
++		netif_napi_add_tx(&trans->napi_dev, &q->napi, cb);
++	else
++		netif_napi_add(&trans->napi_dev, &q->napi, cb);
+ #else
+ 	netif_napi_add(&trans->napi_dev, &q->napi, cb, NAPI_POLL_WEIGHT);
+ #endif

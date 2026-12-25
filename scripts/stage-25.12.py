@@ -96,20 +96,46 @@ def main():
                  "036-mt-hwifi-unwind-wdma-start-failures.patch",
                  "037-mt-hwifi-bound-mlo-aggregation-and-release-phys.patch",
                  "038-mt-hwifi-validate-bmac-rx-descriptor-lengths.patch",
-                 "039-mt-wifi7-unwind-partial-radio-registration.patch"):
+                 "039-mt-wifi7-unwind-partial-radio-registration.patch",
+                 "040-mt-hwifi-batch-irq-and-trim-rx-poll.patch",
+                 "041-mt-wifi7-refresh-offload-on-restart.patch",
+                 "042-mt-hwifi-quiesce-wed-irq-before-napi-teardown.patch",
+                 "043-mt-wifi7-balance-station-lookup-rcu.patch",
+                 "044-mt-hwifi-match-cut-through-tx-dma-mappings.patch",
+                 "045-mt-hwifi-account-tx-only-napi-polls.patch",
+                 "046-mt-wifi7-balance-mlo-idle-check.patch",
+                 "047-mt-wifi7-fix-block-ack-session-allocation.patch",
+                 "048-mt7992-serialize-fe-recovery-and-check-dma-restart.patch",
+                 "049-mt-hwifi-unwind-failed-wed-recovery.patch",
+                 "050-mt-hwifi-preserve-optional-rx-chain-rcpi.patch",
+                 "051-mt-wifi7-fix-rssi-chain-averaging-and-ack-rcpi.patch",
+                 "052-mt-wifi7-isolate-radio-rssi-polling-and-averages.patch",
+                 "053-mt-wifi7-initialize-partial-management-rssi-samples.patch",
+                 "054-mt-wifi7-scan-the-active-ht40-channel-pair.patch",
+                 "055-mt-wifi7-rank-acs-by-measured-channel-occupancy.patch",
+                 "056-mt-wifi7-fix-smart-carrier-sense-traffic-accounting.patch",
+                 "057-mt-wifi7-fix-apcli-roaming-candidates-and-beacon-rssi.patch",
+                 "058-mt-wifi7-ignore-missing-ap-rssi-samples.patch",
+                 "059-mt-wifi7-keep-beacons-and-channel-ownership-through-acs.patch",
+                 "060-mt-wifi7-prefer-measured-channels-and-cleaner-ht40-extension.patch",
+                 "061-mt-wifi7-isolate-rejected-channel-scan-settings.patch"):
         files[f"package/mtk/drivers/mt_wifi7/patches/{name}"] = (patches / name).read_text()
     for name in ("010-warp-wed-instance-config.patch", "011-warp-bind-and-unwind-wed-client.patch",
                  "012-warp-wo-dma-and-irq-lifetime.patch", "013-warp-validate-wo-firmware-regions.patch",
                  "014-warp-unwind-wed-and-wdma-rings.patch", "015-warp-wo-command-lifetime.patch",
                  "016-warp-bound-buffer-pools-and-unwind-dma.patch",
-                 "017-warp-propagate-wdma-start-errors.patch"):
+                 "017-warp-propagate-wdma-start-errors.patch",
+                 "018-warp-check-wo-rings-and-recover-wed-reset.patch",
+                 "019-warp-keep-wo-registers-through-reset-and-check-acks.patch"):
         files[f"package/mtk/drivers/warp/patches/{name}"] = (patches / name).read_text()
     for name in ("003-sfp-poll-and-vlan-state.patch", "004-bridge-join-rollback.patch",
                  "005-mdio-and-vlan-errors.patch", "006-rollback-vlan-and-fix-switch-isolation.patch",
                  "007-rtl8372n-serdes-link-and-mdio.patch",
                  "008-rtl8372n-check-setup-and-nested-mdio.patch",
                  "009-rtl8372n-switch-egress-mode-and-restore-conduit.patch",
-                 "010-rtl8372n-avoid-reporting-invalid-mib-samples.patch"):
+                 "010-rtl8372n-avoid-reporting-invalid-mib-samples.patch",
+                 "011-rtl8372n-offload-bridge-learning-and-flooding.patch",
+                 "012-rtl8372n-learn-foreign-bridge-hosts-on-cpu-port.patch"):
         files[f"{DSA}/patches/{name}"] = (patches / name).read_text()
     for name in ("999-zzz-5400-7992-factory.patch", "999-zzz-5401-dsa-special-tag.patch",
                  "999-zzz-5402-hnat-device-refs.patch", "999-zzz-5403-hnat-table-lifetime.patch",
@@ -121,7 +147,11 @@ def main():
                  "999-zzz-5409-hnat-check-pppoe-and-transport-offsets.patch",
                  "999-zzz-5410-hnat-fix-vlan-ownership-and-wdma-slot-reuse.patch",
                  "999-zzz-5411-hnat-balance-radio-and-device-references.patch",
-                 "999-zzz-5412-hnat-validate-pdma-return-destinations.patch"):
+                 "999-zzz-5412-hnat-validate-pdma-return-destinations.patch",
+                 "999-zzz-5413-hnat-preserve-native-vlan-and-nat66-paths.patch",
+                 "999-zzz-5414-hnat-skip-flooded-bridge-unicast.patch",
+                 "999-zzz-5415-hnat-batch-fdb-invalidations.patch",
+                 "999-zzz-5417-rtl8-4-steer-traffic-by-port-and-flow.patch"):
         files[f"{SOC}/patches-6.12/{name}"] = (patches / name).read_text()
 
     # extra-init takes a field mask. The source uses pad numbers for three LEDs.

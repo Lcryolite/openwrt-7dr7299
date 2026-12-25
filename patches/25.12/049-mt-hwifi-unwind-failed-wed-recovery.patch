@@ -1,0 +1,84 @@
+--- a/wlan_hwifi/bus/mtk_wed.c
++++ b/wlan_hwifi/bus/mtk_wed.c
+@@ -928,11 +928,26 @@
+ 	return trans->dma_ops->alloc_resource(hw, profile);
+ }
+ 
++static void wed_remove_client(void *hw)
++{
++	struct wed_trans *trans = to_wed_trans(hw);
++
++	if (trans->enable) {
++		warp_client_remove(hw);
++		trans->enable = false;
++		trans->wifi_hw = NULL;
++	}
++}
++
+ static void
+ wed_free_resource(void *hw)
+ {
+ 	struct wed_trans *trans = to_wed_trans(hw);
+ 
++	/* A failed L1 restart may have cleared READY with the WED IRQ
++	 * still registered. Release it before the PCI vectors disappear.
++	 */
++	wed_remove_client(hw);
+ 	trans->dma_ops->free_resource(hw);
+ }
+ 
+@@ -948,7 +963,11 @@
+ wed_preinit_device(void *hw)
+ {
+ 	struct wed_trans *trans = to_wed_trans(hw);
++	struct mtk_hw_dev *dev = to_hw_dev(trans);
+ 
++	/* Reuse the registered client only for the duration of L1 recovery. */
++	if (!test_bit(HWIFI_STATE_RESET, &dev->state))
++		wed_remove_client(hw);
+ 	return trans->dma_ops->preinit_device(hw);
+ }
+ 
+@@ -1075,11 +1094,8 @@
+ 			return ret;
+ 	}
+ 	ret = trans->dma_ops->init_device(hw);
+-	if (ret && trans->enable && !test_bit(HWIFI_STATE_RESET, &dev->state)) {
+-		warp_client_remove(hw);
+-		trans->enable = false;
+-		trans->wifi_hw = NULL;
+-	}
++	if (ret && !test_bit(HWIFI_STATE_RESET, &dev->state))
++		wed_remove_client(hw);
+ 	return ret;
+ }
+ 
+@@ -1096,11 +1112,8 @@
+ 		synchronize_irq(trans->irq);
+ 	trans->dma_ops->exit_device(hw);
+ 
+-	if (trans->enable && !test_bit(HWIFI_STATE_RESET, &dev->state)) {
+-		warp_client_remove(hw);
+-		trans->enable = false;
+-		trans->wifi_hw = NULL;
+-	}
++	if (!test_bit(HWIFI_STATE_RESET, &dev->state))
++		wed_remove_client(hw);
+ }
+ 
+ static void
+@@ -1297,7 +1310,13 @@
+ 		if (test_bit(HWIFI_STATE_RESET, &dev->state)) {
+ 			ret = warp_dma_handler(hw, WARP_DMA_RX);
+ 			if (ret) {
+-				set_bit(HWIFI_STATE_RESET_FAILED, &dev->state);
++				/* START is still clear, so bus rollback skips wed_stop().
++				 * Undo this ring start before PCI releases its queues.
++				 */
++				if (warp_dma_handler(hw, WARP_DMA_DISABLE))
++					dev_warn(dev->dev, "WDMA busy during L1 rollback\n");
++				if (warp_reset_handler(hw, WIFI_ERR_RECOV_STOP_PDMA0))
++					dev_warn(dev->dev, "WED reset failed during L1 rollback\n");
+ 				return ret;
+ 			}
+ 		} else {

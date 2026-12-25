@@ -1,0 +1,330 @@
+--- a/warp.h
++++ b/warp.h
+@@ -77,6 +77,7 @@
+ 	void *proc_rtqm;
+ 	void *proc_rro;
+ 	struct mutex ring_lock;
++	bool eint_enabled;
+ };
+ 
+ struct warp_ctrl {
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -722,6 +722,7 @@
+ 
+ 	warp->idx = idx;
+ 	mutex_init(&warp->ring_lock);
++	warp->eint_enabled = false;
+ 	warp->pdev = NULL;
+ 	warp->slot_id = wed_get_slot_map(idx);
+ 	cfg->hw_tx_en = CFG_HW_TX_SUPPORT;
+@@ -1201,30 +1202,43 @@
+ 	dma_wmb();
+ 	/*hw setting for wed enable*/
+ 	warp_wpdma_ring_init_hw(wed, wifi);
+-	/*enable wed interrupt*/
++#endif
++#if defined(WED_RX_D_SUPPORT) && defined(WED_RX_HW_RRO_2_0)
++	/* WO replies on CCIF. Keep the data IRQs masked until it accepts
++	 * the MIOD and feedback ring configuration.
++	 */
++	ret = warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw);
++	if (ret) {
++		dev_err(&warp->pdev->dev, "WO ring configuration failed (%d)\n", ret);
++		if (ret > 0)
++			ret = -EIO;
++		goto end;
++	}
++#endif
++
++#ifdef WED_HIF_TXD_SUPPORT
++	hif_txd_init_hw(wed, wifi);
++#endif
++#ifdef WED_PAO_SUPPORT
++	warp_pao_init_hw(wed, wifi);
++#endif
++#ifdef WED_INTER_AGENT_SUPPORT
++	warp_eint_init_hw(wed);
++	WRITE_ONCE(warp->eint_enabled, true);
++	warp_eint_ctrl_hw(wed, true);
+ 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
+ 			true, bus->pcie_ints_offset, warp->idx);
+-	/*enable wed ext interrupt*/
+-	warp_eint_init_hw(wed);
+-	warp_eint_ctrl_hw(wed, true);
+-#endif
+-#ifdef WED_RX_D_SUPPORT
+-#ifdef WED_RX_HW_RRO_2_0
+-	/* setup cfg to wo*/
+-	warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw);
+-#endif
+-#endif
+-
+-#ifdef WED_HIF_TXD_SUPPORT
+-	hif_txd_init_hw(wed, wifi);
+-#endif
+-#ifdef WED_PAO_SUPPORT
+-	warp_pao_init_hw(wed, wifi);
+ #endif
+ 	return 0;
+ end:
+-	/* No WPDMA rings or interrupts have been enabled on this path. */
+ 	warp_reset_hw(wed, WARP_RESET_INTERFACE);
++#ifdef WED_HIF_TXD_SUPPORT
++	hif_txd_exit(wed);
++#endif
++#ifdef WED_DYNAMIC_RXBM_SUPPORT
++	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_RXBM))
++		unregist_ul_dybm_task(wed);
++#endif
+ #ifdef WED_RX_HW_RRO_3_0
+ 	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))
+ 		wed_rx_page_bm_exit(wed);
+@@ -1238,6 +1252,17 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL(warp_ring_init);
++
++static void warp_stop_eint(struct warp_entry *warp)
++{
++	/* A shared PCI interrupt may already be past the enabled check.
++	 * Drain it before the final mask and before freeing any ring.
++	 */
++	WRITE_ONCE(warp->eint_enabled, false);
++	warp_eint_ctrl_hw(&warp->wed, false);
++	synchronize_irq(warp->wed.irq);
++	warp_eint_ctrl_hw(&warp->wed, false);
++}
+ 
+ /*
+ *
+@@ -1257,7 +1282,7 @@
+ 
+ 	guard(mutex)(&warp->ring_lock);
+ 	/*Reset Ring and HW setting*/
+-	warp_eint_ctrl_hw(wed, false);
++	warp_stop_eint(warp);
+ 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
+ 			false, bus->pcie_ints_offset, warp->idx);
+ 	warp_reset_hw(wed, WARP_RESET_INTERFACE);
+@@ -1349,7 +1374,7 @@
+ 
+ 	warp = warp_entry_get_by_privdata(priv_data);
+ 
+-	if (!warp)
++	if (!warp || !READ_ONCE(warp->eint_enabled))
+ 		return;
+ 
+ 	wed = &warp->wed;
+@@ -1420,11 +1445,12 @@
+ 	case WIFI_ERR_RECOV_STOP_PDMA0: {
+ 		guard(mutex)(&warp->ring_lock);
+ 
++		warp_stop_eint(warp);
+ 		ret = warp_reset_hw(wed, WARP_RESET_IDX_ONLY);
+ 		if (ret) {
+ 			warp_dbg(WARP_DBG_INF, "%s(): Reset index failed, change to reset module!\n",
+ 				 __func__);
+-			warp_reset_hw(wed, WARP_RESET_IDX_MODULE);
++			ret = warp_reset_hw(wed, WARP_RESET_IDX_MODULE);
+ 		}
+ 
+ 		wed_tx_ring_reset(wed);
+--- a/regs/reg_v3/warp_hw.c
++++ b/regs/reg_v3/warp_hw.c
+@@ -2182,8 +2182,9 @@
+ 
+ 	/* WOCPU Enter SER */
+ #ifdef WED_RX_HW_RRO_2_0
+-	warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_SER_RESET);
+-	warp_dbg(WARP_DBG_INF, "%s(): WOCPU Enter SER\n", __func__);
++	warp_woctrl_enter_state(warp, WO_STATE_SER_RESET);
++	if (warp->woif.wo_ctrl.cur_state != WO_STATE_SER_RESET)
++		ret = -EIO;
+ #endif
+ 
+ 	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0)) {
+@@ -2246,8 +2247,10 @@
+ 
+ 	/* WOCPU Enter SER */
+ #ifdef WED_RX_HW_RRO_2_0
+-	warp_woctrl_exit_state((struct warp_entry *)wed->warp, WO_STATE_SER_RESET);
+-	warp_dbg(WARP_DBG_INF, "%s(): WOCPU Exit SER\n", __func__);
++	if (warp->woif.wo_ctrl.cur_state == WO_STATE_SER_RESET)
++		warp_woctrl_exit_state(warp, WO_STATE_SER_RESET);
++	if (warp->woif.wo_ctrl.cur_state != WO_STATE_ENABLE)
++		ret = -EIO;
+ #endif
+ 	return ret;
+ }
+@@ -4483,7 +4486,7 @@
+ 
+ 	switch (reset_type) {
+ 	case WARP_RESET_IDX_ONLY:
+-
++	case WARP_RESET_IDX_MODULE:
+ 		/* TX data offload path reset */
+ 		if (reset_tx_traffic(wed, reset_type)) {
+ 			warp_dbg(WARP_DBG_ERR, "%s():reset_tx_traffic fail\n", __func__);
+@@ -4491,8 +4494,10 @@
+ 		}
+ 
+ 		/* TX free done reset - rx path */
+-		if (reset_rx_traffic(wed, reset_type))
++		if (reset_rx_traffic(wed, reset_type)) {
+ 			warp_dbg(WARP_DBG_ERR, "%s():reset_rx_traffic fail\n", __func__);
++			ret = -EIO;
++		}
+ 
+ #ifdef WED_RX_D_SUPPORT
+ 		/* Rx data offload path reset */
+@@ -4509,6 +4514,8 @@
+ 			reset_interface(wed, wdma);
+ 		}
+ 		break;
++	default:
++		return -EINVAL;
+ 	}
+ 
+ 	return ret;
+--- a/mcu/warp_woctrl.c
++++ b/mcu/warp_woctrl.c
+@@ -18,6 +18,7 @@
+ #include "warp_hw.h"
+ #include "warp_woif.h"
+ #include <linux/device.h>
++#include <linux/iopoll.h>
+ #include <linux/reset.h>
+ 
+ #define WOCPU_DLM_DEV_NODE "mediatek,wocpu_dlm"
+@@ -193,7 +194,7 @@
+ 	}
+ }
+ 
+-static void warp_woctrl_send_msg_and_wait_rsp(struct warp_entry *warp, u8 state)
++static int warp_woctrl_send_msg_and_wait_rsp(struct warp_entry *warp, u8 state)
+ {
+ 	struct warp_msg_cmd cmd = {0};
+ 	u8 wo_state = state;
+@@ -209,9 +210,7 @@
+ 	cmd.msg = &wo_state;
+ 	cmd.msg_len = sizeof(u8);
+ 
+-	warp_msg_send_cmd(warp->idx, &cmd);
+-
+-	warp_dbg(WARP_DBG_INF, "%s(): got wocpu msg response\n", __func__);
++	return warp_msg_send_cmd(warp->idx, &cmd);
+ }
+ 
+ static void warp_woctrl_wakeup_wo(struct warp_entry *warp, u8 state)
+@@ -225,41 +224,37 @@
+ 
+ static int warp_woctrl_reset_wocpu(struct warp_entry *warp)
+ {
+-	int ret;
+-	struct device_node *node = of_find_compatible_node(NULL, NULL, WOCPU_DLM_DEV_NODE);
+-	struct reset_control *rst_warp = of_reset_control_get(node, "wocpu_rst");
+-
+-	if (IS_ERR(rst_warp)) {
+-		warp_dbg(WARP_DBG_OFF, "%s(): can't get reset control, rst_warp=%ld\n",
+-			__func__, PTR_ERR(rst_warp));
+-		return WARP_FAIL_STATUS;
+-	}
+-
+-	ret = reset_control_assert(rst_warp);
+-	if (ret) {
+-		warp_dbg(WARP_DBG_OFF, "%s(): unable to assert, ret:%d\n", __func__, ret);
+-		return WARP_FAIL_STATUS;
+-	}
+-
+-	warp_dbg(WARP_DBG_OFF, "%s(): wait for wocpu assert\n", __func__);
+-
+-	do {
+-		ret = reset_control_status(rst_warp);
+-	} while (ret <= 0);
+-
+-	warp_dbg(WARP_DBG_OFF, "%s(): wocpu is assert\n", __func__);
+-
+-	ret = reset_control_deassert(rst_warp);
+-
+-	if (ret) {
+-		warp_dbg(WARP_DBG_OFF, "%s(): unable to deassert, ret:%d\n", __func__, ret);
+-		return WARP_FAIL_STATUS;
+-	}
+-
+-	/* clear fwdl parameter */
+-	warp_fwdl_clear(warp);
+-
+-	return WARP_OK_STATUS;
++	struct device_node *node;
++	struct reset_control *rst;
++	int ret, status, deassert;
++
++	node = of_find_compatible_node(NULL, NULL, WOCPU_DLM_DEV_NODE);
++	if (!node)
++		return -ENODEV;
++	rst = of_reset_control_get(node, "wocpu_rst");
++	of_node_put(node);
++	if (IS_ERR(rst))
++		return PTR_ERR(rst);
++
++	ret = reset_control_assert(rst);
++	if (ret)
++		goto put;
++
++	/* A controller error is terminal. Always release the asserted line,
++	 * even when the status bit never changes.
++	 */
++	ret = read_poll_timeout(reset_control_status, status, status != 0,
++				10, jiffies_to_usecs(WOCPU_TIMEOUT), false, rst);
++	if (status < 0)
++		ret = status;
++	deassert = reset_control_deassert(rst);
++	if (!ret)
++		ret = deassert;
++	if (!ret)
++		warp_fwdl_clear(warp);
++put:
++	reset_control_put(rst);
++	return ret;
+ }
+ 
+ static int warp_woctrl_enter_disable_state(struct warp_entry *warp)
+@@ -302,7 +297,7 @@
+ 			/* gating -> enable */
+ 			warp_woctrl_wakeup_wo(warp, WO_STATE_ENABLE);
+ 	} else if (wo_ctrl->cur_state == WO_STATE_SER_RESET)
+-		warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
++		return warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_ENABLE);
+ 	else {
+ 		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+ 			warp_woctrl_state_to_string(wo_ctrl->cur_state));
+@@ -361,15 +356,10 @@
+ {
+ 	struct warp_wo_ctrl *wo_ctrl = &warp->woif.wo_ctrl;
+ 
+-	if (wo_ctrl->cur_state == WO_STATE_ENABLE)
+-		warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_SER_RESET);
+-	else {
+-		warp_dbg(WARP_DBG_OFF, "%s(), wrong state:%s\n", __func__,
+-			warp_woctrl_state_to_string(wo_ctrl->cur_state));
+-		return WARP_FAIL_STATUS;
+-	}
+-
+-	return WARP_OK_STATUS;
++	if (wo_ctrl->cur_state != WO_STATE_ENABLE)
++		return -EINVAL;
++
++	return warp_woctrl_send_msg_and_wait_rsp(warp, WO_STATE_SER_RESET);
+ }
+ 
+ static bool warp_woctrl_sanity_check(struct warp_entry *warp, u8 state)
+@@ -438,6 +428,8 @@
+ 	if (ret == WARP_OK_STATUS) {
+ 		wo_ctrl->prev_state = wo_ctrl->cur_state;
+ 		wo_ctrl->cur_state = state;
++	} else {
++		dev_err(&warp->pdev->dev, "WO transition to %u failed (%d)\n", state, ret);
+ 	}
+ }
+ 

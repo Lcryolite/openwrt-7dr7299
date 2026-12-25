@@ -106,6 +106,13 @@ for band in 0 1; do
 done
 read_image_file etc/modules.d/66-mt7992 | grep -F 'mt7992 option_type=5 rro_mode=4'
 read_image_file lib/wifi/mtwifi.uc | grep -A1 -F '"type": "mtwifi"' | grep -F '"disabled": "1"'
+read_image_file lib/wifi/mtwifi.uc | grep -Fx '        "noscan": 0,'
+for path in lib/wifi/mtwifi.uc usr/share/ucode/mtwifi/converter.uc; do
+  read_image_file "$path" | cmp - "$source_dir/package/mtk/applications/mtwifi-cfg-ucode/files/$path"
+done
+for path in usr/share/ucode/hnat/{detect,utils/sysnet}.uc; do
+  read_image_file "$path" | cmp - "$source_dir/package/mtk/applications/hnat-detect/files/$path"
+done
 
 read_image_file sbin/sysupgrade | grep -F "list_conffiles | awk '{ print \$1 }' | sort -u"
 read_image_file etc/uci-defaults/11_network-migrate-bridges |

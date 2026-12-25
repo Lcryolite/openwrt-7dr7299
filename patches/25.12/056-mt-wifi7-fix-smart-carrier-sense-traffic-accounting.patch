@@ -1,0 +1,105 @@
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7893,43 +7893,42 @@
+ 	UINT16 StaNum,
+ 	UINT32 Length)
+ {
+-	struct UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T *prEventResult;
++	const struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T *stats = (const void *)Data;
+ 	PMAC_TABLE_ENTRY pEntry = NULL;
+ 	UINT32 Idx, k;
+-	ULONG tx_bytes, rx_bytes, tx_fail_bytes;
++	ULONG tx_bytes, rx_bytes;
+ 	struct _RTMP_ADAPTER *pMacEntrypAd = NULL;
+-	UINT32 tx_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
+-	UINT32 rx_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
+-	UINT32 tx_fail_bytes_adm[MAX_ACCESS_CAT_NUM] = {0};
++	UINT32 tx_bytes_adm[MAX_ACCESS_CAT_NUM];
++	UINT32 rx_bytes_adm[MAX_ACCESS_CAT_NUM];
+ 
+-	prEventResult = (struct UNI_EVENT_ALL_STA_TXRX_ADM_STAT_T *)Data;
++	if (StaNum > Length / sizeof(*stats)) {
++		MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_WARN,
++			"incomplete ADM statistics for %u stations (%u bytes)\n", StaNum, Length);
++		return;
++	}
++
++	for (Idx = 0; Idx < StaNum; Idx++) {
++		const struct UNI_EVENT_ONE_STA_TXRX_ADM_STAT_T *sta = &stats[Idx];
++		UINT16 wcid = le2cpu16(sta->u2WlanIdx);
+ 
+-	for (Idx = 0; (VALID_UCAST_ENTRY_WCID(pAd, prEventResult->arTxRxAdmStatResult[Idx].u2WlanIdx) && Idx < StaNum); Idx++) {
+-		pEntry = entry_get(pAd, prEventResult->arTxRxAdmStatResult[Idx].u2WlanIdx);
++		if (!VALID_UCAST_ENTRY_WCID(pAd, wcid))
++			continue;
++		pEntry = entry_get(pAd, wcid);
+ 
+ 		if (pEntry && pEntry->wdev && (IS_ENTRY_CLIENT(pEntry) ||
+ 			IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) && pEntry->Sst == SST_ASSOC) {
+ 			tx_bytes = 0;
+ 			rx_bytes = 0;
+-			tx_fail_bytes = 0;
+-			for (k = 0; k < MAX_ACCESS_CAT_NUM; k++) {
+-				tx_bytes_adm[k] += prEventResult->arTxRxAdmStatResult[Idx].au4TxBytesAdm[k];
+-				rx_bytes_adm[k] += prEventResult->arTxRxAdmStatResult[Idx].au4RxBytesAdm[k];
+-				tx_fail_bytes_adm[k] += prEventResult->arTxRxAdmStatResult[Idx].au4TxFailBytesAdm[k];
+-				tx_bytes += prEventResult->arTxRxAdmStatResult[Idx].au4TxBytesAdm[k];
+-				rx_bytes += prEventResult->arTxRxAdmStatResult[Idx].au4RxBytesAdm[k];
+-				tx_fail_bytes += prEventResult->arTxRxAdmStatResult[Idx].au4TxFailBytesAdm[k];
+-			}
+-
+-			/* In MAC tx, some MPDU will be retry(when tx fail), so fw include tx_bytes
+-			(all tx bytes)and tx_fail_bytes, but driver only need really tx_bytes.
+-			really_tx_bytes = tx_bytes - tx_fail_bytes */
+-			if (tx_bytes > tx_fail_bytes)
+-				tx_bytes -= tx_fail_bytes;
+ 
++			/* Firmware includes failed MPDUs in each station's per-AC TX bytes. */
+ 			for (k = 0; k < MAX_ACCESS_CAT_NUM; k++) {
+-				if (tx_bytes_adm[k] > tx_fail_bytes_adm[k])
+-					tx_bytes_adm[k] -= tx_fail_bytes_adm[k];
++				UINT32 tx = le2cpu32(sta->au4TxBytesAdm[k]);
++				UINT32 failed = le2cpu32(sta->au4TxFailBytesAdm[k]);
++
++				tx_bytes_adm[k] = tx > failed ? tx - failed : 0;
++				rx_bytes_adm[k] = le2cpu32(sta->au4RxBytesAdm[k]);
++				tx_bytes += tx_bytes_adm[k];
++				rx_bytes += rx_bytes_adm[k];
+ 			}
+ 
+ 			/* sta counter by mpdu, per link */
+@@ -8465,7 +8464,7 @@
+ 	UINT32 tags_len;
+ 	UINT32 fixed_len = sizeof(*event);
+ 
+-	if (Length < fixed_len) {
++	if (Length < fixed_len + sizeof(*tlv)) {
+ 		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_WARN,
+ 			"invalid length = %d\n",
+ 			Length);
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -4623,7 +4623,7 @@
+ 	INT32 Ret;
+ 	UNI_CMD_SCS_PARAM_T pParamCtrl;
+ 	UINT16	eTput = 0;
+-	UINT8	ActiveSTA = 0;
++	UINT16	ActiveSTA = 0;
+ 	UINT8	u1BandIdx;
+ 	UINT16	j = 0;
+ 	BOOL	fgRxOnly = FALSE;
+@@ -4636,11 +4636,9 @@
+ 		goto error;
+ 	}
+ 	if (pSCSCtrl->SCSEnable == SCS_ENABLE) {
+-		/* Algorithm is not work in RX_only */
+-		/* TX byte <10% TR ratio*/
+-		/* Note : Need to calculate : pSCSCtrl->OneSecTxByteCount,
+-		pSCSCtrl->OneSecRxByteCount*/
+-		if ((pSCSCtrl->OneSecTxByteCount) * 9 <  pSCSCtrl->OneSecRxByteCount) {
++		/* TX below 10% of total traffic. Widen before multiplying bytes. */
++		if ((UINT64)pSCSCtrl->OneSecTxByteCount * TxTrafficTh <
++		    pSCSCtrl->OneSecRxByteCount) {
+ 			pSCSCtrl->PDreset = TRUE;
+ 			fgRxOnly = TRUE;
+ 		} else {

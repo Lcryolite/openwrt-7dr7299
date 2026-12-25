@@ -1,0 +1,199 @@
+--- a/mt_wifi/ap/ap_autoChSel.c
++++ b/mt_wifi/ap/ap_autoChSel.c
+@@ -3272,6 +3272,81 @@
+ 	return IntlgntAvgSelectClearChWithinBW160(pAd, wdev);
+ }
+ 
++/* Prefer complete measurements, then keep the configured priority order. */
++static BOOLEAN acs_busy_better(UCHAR prio, UINT32 worst, UINT32 primary,
++			      UCHAR old_prio, UINT32 old_worst, UINT32 old_primary)
++{
++	if ((worst > ACS_BUSY_FULL) != (old_worst > ACS_BUSY_FULL))
++		return worst <= ACS_BUSY_FULL;
++	if ((primary > ACS_BUSY_FULL) != (old_primary > ACS_BUSY_FULL))
++		return primary <= ACS_BUSY_FULL;
++	if (prio != old_prio)
++		return prio > old_prio;
++	if (worst != old_worst)
++		return worst < old_worst;
++	return primary < old_primary;
++}
++
++/* A live radio need not switch on a tie or a sub-threshold idle-time gain. */
++static INT acs_busy_primary(AUTO_CH_CTRL *ctrl, UCHAR operating, INT best,
++			    UINT32 worst, UCHAR threshold)
++{
++	AUTOCH_SEL_CH_LIST *list = ctrl->AutoChSelCtrl.AutoChSelChList;
++	UINT32 *busy = ctrl->pChannelInfo->chanbusytime;
++	INT count = ctrl->AutoChSelCtrl.ChListNum;
++	UINT32 old_worst = 0;
++	INT i, old;
++
++	if (!operating || list[best].Channel == operating)
++		return best;
++	for (old = 0; old < count; old++)
++		if (list[old].Channel == operating)
++			break;
++	if (old == count || list[old].Priority != list[best].Priority)
++		return best;
++
++	for (i = 0; i < count; i++)
++		if (list[i].CentralChannel == list[old].CentralChannel && busy[i] > old_worst)
++			old_worst = busy[i];
++
++	if (old_worst == worst && busy[old] == busy[best])
++		return old;
++	if (old_worst > ACS_BUSY_FULL || worst > ACS_BUSY_FULL)
++		return best;
++	if (!IsExceedThr(threshold, ACS_BUSY_FULL - old_worst, ACS_BUSY_FULL - busy[old],
++			 ACS_BUSY_FULL - worst, ACS_BUSY_FULL - busy[best]))
++		return old;
++	return best;
++}
++
++#ifdef DOT11_N_SUPPORT
++static VOID acs_busy_extension(RTMP_ADAPTER *ad, struct wifi_dev *wdev,
++			       AUTO_CH_CTRL *ctrl, UCHAR primary)
++{
++	UINT32 above = ACS_BUSY_FULL + 1, below = ACS_BUSY_FULL + 1;
++	INT i;
++
++	/* Only compare both eligible HT40 directions during automatic 2.4 GHz startup. */
++	if (wdev->channel || ctrl->AutoChSelCtrl.IsABand || !ad->CommonCfg.bBssCoexEnable ||
++	    wlan_config_get_ht_bw(wdev) != BW_40 ||
++	    !ExtChCheck(ad, primary, EXTCHA_ABOVE, wdev) ||
++	    !ExtChCheck(ad, primary, EXTCHA_BELOW, wdev))
++		return;
++
++	for (i = 0; i < ctrl->AutoChSelCtrl.ChListNum; i++) {
++		UCHAR ch = ctrl->AutoChSelCtrl.AutoChSelChList[i].Channel;
++
++		if (ch == GetExtCh(primary, EXTCHA_ABOVE))
++			above = ctrl->pChannelInfo->chanbusytime[i];
++		else if (ch == GetExtCh(primary, EXTCHA_BELOW))
++			below = ctrl->pChannelInfo->chanbusytime[i];
++	}
++
++	if (above <= ACS_BUSY_FULL && below <= ACS_BUSY_FULL && above != below)
++		wlan_config_set_ext_cha(wdev, above < below ? EXTCHA_ABOVE : EXTCHA_BELOW);
++}
++#endif
++
+ static inline UCHAR SelectClearChannelBusyTime(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN struct wifi_dev *wdev)
+@@ -3413,18 +3488,12 @@
+ 				SubGroupMaxBusyTimeChIdx = ChannelIdx;
+ 			}
+ 
+-			if (pAutoChSelCtrl->AutoChSelChList[ChannelIdx].Priority > maxChPrio) {
+-
++			if (acs_busy_better(pAutoChSelCtrl->AutoChSelChList[ChannelIdx].Priority,
++					    SubGroupMaxBusyTime, pChannelInfo->chanbusytime[ChannelIdx],
++					    maxChPrio, SubGroupMaxBusyTime, SubGroupMinBusyTime)) {
+ 				SubGroupMinBusyTime = pChannelInfo->chanbusytime[ChannelIdx];
+ 				SubGroupMinBusyTimeChIdx = ChannelIdx;
+ 				maxChPrio = pAutoChSelCtrl->AutoChSelChList[ChannelIdx].Priority;
+-
+-			} else if (pAutoChSelCtrl->AutoChSelChList[ChannelIdx].Priority == maxChPrio
+-				&& pChannelInfo->chanbusytime[ChannelIdx] < SubGroupMinBusyTime) {
+-
+-				SubGroupMinBusyTime = pChannelInfo->chanbusytime[ChannelIdx];
+-				SubGroupMinBusyTimeChIdx = ChannelIdx;
+-
+ 			}
+ 
+ 			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_INFO,
+@@ -3500,16 +3569,9 @@
+ 			if ((i+j) < MAX_NUM_OF_CHANNELS + 1) {
+ 				CurChPrio = pAutoChSelCtrl->AutoChSelChList[pSubGroupMinBusyTimeChIdxTable[i+j]].Priority;
+ 
+-				/*swap in 3 scenarios:
+-				1. Higher priority
+-				2. Same priority, smaller maximum busy time
+-				3. Same priority, same maximum busy time,
+-					smaller minimum busy time*/
+-				if (MaxChPrio < CurChPrio
+-				|| (MaxChPrio == CurChPrio && pSubGroupMaxBusyTimeTable[i] > pSubGroupMaxBusyTimeTable[i+j])
+-				|| (MaxChPrio == CurChPrio && pSubGroupMaxBusyTimeTable[i] == pSubGroupMaxBusyTimeTable[i+j]
+-					&& pSubGroupMinBusyTimeTable[i] > pSubGroupMinBusyTimeTable[i+j])) {
+-
++				if (acs_busy_better(CurChPrio, pSubGroupMaxBusyTimeTable[i+j],
++						    pSubGroupMinBusyTimeTable[i+j], MaxChPrio,
++						    pSubGroupMaxBusyTimeTable[i], pSubGroupMinBusyTimeTable[i])) {
+ 					/*update MaxChPrio*/
+ 					MaxChPrio = CurChPrio;
+ 					/*Swap pSubGroupMaxBusyTimeTable[i]
+@@ -3612,10 +3674,14 @@
+ #endif
+ 
+-		MinBusyTime = pSubGroupMinBusyTimeTable[0];
+-		/*Select primary channel, whose busy time is minimum in the group*/
+-		CandidateChIdx1 = pSubGroupMinBusyTimeChIdxTable[0];
++		CandidateChIdx1 = acs_busy_primary(pAutoChCtrl, wdev->channel,
++					pSubGroupMinBusyTimeChIdxTable[0], pSubGroupMaxBusyTimeTable[0],
++					pAd->ApCfg.AcsCfg.ACSSwChThr);
++		MinBusyTime = pChannelInfo->chanbusytime[CandidateChIdx1];
+ 		CandidateCh1 = pAutoChSelCtrl->AutoChSelChList[CandidateChIdx1].Channel;
+ 		pDfsParam->band_bw = pAutoChSelCtrl->AutoChSelChList[CandidateChIdx1].Bw;
++#ifdef DOT11_N_SUPPORT
++		acs_busy_extension(pAd, wdev, pAutoChCtrl, CandidateCh1);
++#endif
+ 
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
+ 				 "Rule 3 Channel Busy time value : Select Primary Channel %d, priority %d\n",
+@@ -5166,6 +5232,12 @@
+ 		pACSChList[ChIdx].SkipChannel = AutoChannelSkipListCheck(pAd, pACSChList[ChIdx].Channel);
+ 
+ 	for (ChIdx = 0; ChIdx < pChCtrl->ChListNum; ChIdx++) {
++#ifdef OCE_SUPPORT
++		/* Restrict the normal filtered list by channel number, never by array index. */
++		if (IS_OCE_ENABLE(pwdev) && pACSChList[ChIdx].Channel != 1 &&
++		    pACSChList[ChIdx].Channel != 6 && pACSChList[ChIdx].Channel != 11)
++			pACSChList[ChIdx].SkipChannel = TRUE;
++#endif
+ 		/* 2.4G only support for BW20 auto-channel selection */
+ 		pACSChList[ChIdx].Bw = BW_20;
+ 		pACSChList[ChIdx].CentralChannel = pACSChList[ChIdx].Channel;
+@@ -5220,41 +5292,6 @@
+ 	}
+ #endif
+ 
+-#ifdef OCE_SUPPORT
+-
+-		if (IS_OCE_ENABLE(pwdev)) {
+-			ChListNum = 0;
+-			for (ChIdx = 0; ChIdx < pChCtrl->ChListNum; ChIdx++) {
+-				if ((pACSChList[ChIdx].Channel != 1 && pACSChList[ChIdx].Channel != 6 &&
+-					pACSChList[ChIdx].Channel != 11)
+-#ifdef WIFI_MD_COEX_SUPPORT
+-					|| (!IsChannelSafe(pAd, pACSChList[ChIdx].Channel))
+-#endif
+-					)
+-					continue;
+-				else
+-					AddChannelToAutoSelectList(pAutoChCtrl, pACSChList, ChIdx, &ChListNum);
+-			}
+-#ifdef WIFI_MD_COEX_SUPPORT
+-			/* Include pwr_back_off channels*/
+-			if (ChListNum == 0) {
+-				for (ChIdx = 0; ChIdx < pChCtrl->ChListNum; ChIdx++) {
+-					if ((pACSChList[ChIdx].Channel != 1 && pACSChList[ChIdx].Channel != 6 &&
+-						pACSChList[ChIdx].Channel != 11)
+-						|| (!IsPwrChannelSafe(pAd, pACSChList[ChIdx].Channel) && !IsChannelSafe(pAd, pACSChList[ChIdx].Channel)))
+-						continue;
+-					else
+-						AddChannelToAutoSelectList(pAutoChCtrl, pACSChList, ChIdx, &ChListNum);
+-				}
+-			}
+-#endif
+-			if (ChListNum == 0) {
+-				for (ChIdx = 1; ChIdx <= 11; ChIdx += 5)
+-					AddChannelToAutoSelectList(pAutoChCtrl, pACSChList, ChIdx, &ChListNum);
+-			}
+-		}
+-#endif /* OCE_SUPPORT */
+-
+ 	pAutoChCtrl->AutoChSelCtrl.ChListNum = ChListNum;
+ 	os_free_mem(pACSChList);
+ }

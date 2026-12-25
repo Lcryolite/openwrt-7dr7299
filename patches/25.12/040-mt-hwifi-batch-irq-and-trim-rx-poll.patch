@@ -1,0 +1,75 @@
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -95,8 +95,7 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&trans->irq_lock, flags);
+-	vec_data->int_ena_mask &= ~clear;
+-	vec_data->int_ena_mask |= set;
++	WRITE_ONCE(vec_data->int_ena_mask, (vec_data->int_ena_mask & ~clear) | set);
+ 	trans->int_mask_map[vec_data->isr_map_idx].int_ena_mask &= ~clear;
+ 	trans->int_mask_map[vec_data->isr_map_idx].int_ena_mask |= set;
+ 	bus_write(to_bus_trans(trans), addr,
+@@ -1112,15 +1111,20 @@
+ 	atomic_inc(&bus_trans->bus_dbg.irq_cnt);
+ #endif
+ 	ints = bus_read(bus_trans, trans->int_mask_map[map_idx].int_sts_addr);
+-	ints &= vec_data->int_ena_mask;
++	ints &= READ_ONCE(vec_data->int_ena_mask);
++	if (!ints)
++		goto end;
+ 	bus_write(bus_trans, trans->int_mask_map[map_idx].int_sts_addr, ints);
+ 
+ 	if (test_bit(PCI_STATE_ISR_PEDING, &trans->state))
+ 		goto end;
+ 
++	/* The MT7992 INTx vector covers multiple TX and RX rings. Mask the
++	 * entire snapshot before any poll can re-enable its own ring.
++	 */
++	pci_dma_irq_disable(vec_data, ints);
+ 	while (ints) {
+-		cur = ffs(ints)-1;
+-		pci_dma_irq_disable(vec_data, 1 << cur);
++		cur = __ffs(ints);
+ 
+ 		if (trans->isr_map[map_idx][cur]) {
+ #ifdef CONFIG_HWIFI_DBG_ISR
+@@ -1129,7 +1133,7 @@
+ 			else if (map_idx == RSS_IDX && bus_trans->bus_dbg.rss_ring_irq_cnt)
+ 				atomic_inc(&bus_trans->bus_dbg.rss_ring_irq_cnt[cur]);
+ #endif
+-			napi_schedule(trans->isr_map[map_idx][cur]);
++			napi_schedule_irqoff(trans->isr_map[map_idx][cur]);
+ 		}
+ 
+ 		ints &= ints-1;
+@@ -1552,9 +1556,12 @@
+ 	if (likely(rx_info->len && rx_info->len <= dma_buf->alloc_size))
+ 		rx_info->pkt = pci_dma_rx_pkt_alloc(to_device(trans), rq, &new_buf, false);
+ 	if (likely(rx_info->pkt)) {
+-		dma_sync_single_for_cpu(to_device(trans), pkt_pa, mapped, DMA_FROM_DEVICE);
++		/* Leave the unused tail of the WED token owned by the device. */
++		dma_sync_single_range_for_cpu(to_device(trans), pkt_pa, 0,
++					      rx_info->len, DMA_FROM_DEVICE);
+ 		memcpy(new_buf.alloc_va, pkt_va, rx_info->len);
+-		dma_sync_single_for_device(to_device(trans), pkt_pa, mapped, DMA_FROM_DEVICE);
++		dma_sync_single_range_for_device(to_device(trans), pkt_pa, 0,
++						 rx_info->len, DMA_FROM_DEVICE);
+ 	}
+ 
+ 	/* A failed copy allocation drops the frame but keeps the mapped
+@@ -1762,8 +1769,12 @@
+ 	vec_data = &trans->vec_data[q->vec_id];
+ 	rq = (struct pci_rx_queue *)q;
+ 
+-	q->tail = bus_get_field(to_bus_trans(trans),
+-			q->hw_didx_addr, q->hw_didx_mask);
++	/* DDONE and RRO magic counters identify ready descriptors without
++	 * a PCIe read. Keep the final DIDX check before unmasking the ring.
++	 */
++	if (rq->get_pkt_method == GET_PKT_IO)
++		q->tail = bus_get_field(to_bus_trans(trans),
++				       q->hw_didx_addr, q->hw_didx_mask);
+ 
+ 	mt_rcu_read_lock();
+ 

@@ -1,0 +1,14 @@
+--- a/mt_wifi/hw_ctrl/hwifi_main.c
++++ b/mt_wifi/hw_ctrl/hwifi_main.c
+@@ -123,8 +123,10 @@
+ 	mt_os_lockless_enter(os_lockless_ctx_get());
+ 
+ 	mac_sta = mt_os_lockless_access_pointer(os_lockless_ctx_get(), sta->mac_sta);
+-	if (!mac_sta)
++	if (!mac_sta) {
++		mt_os_lockless_exit(os_lockless_ctx_get());
+ 		return -EINVAL;
++	}
+ 
+ 	if (is_A4)
+ 		mac_sta->patch_condition_map |= MAC_STA_CONDITION_A4_ENTRY;

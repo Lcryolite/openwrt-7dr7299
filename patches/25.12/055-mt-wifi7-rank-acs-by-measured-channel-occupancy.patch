@@ -1,0 +1,361 @@
+--- a/mt_wifi/include/ap/ap_autoChSel_cmm.h
++++ b/mt_wifi/include/ap/ap_autoChSel_cmm.h
+@@ -236,6 +236,7 @@
+ 	UCHAR ChListNum;
+ 	ACS_CH_LIST_STATE ACSChStat;
+ 	UCHAR IsABand;
++	UINT64 mib_start_ns;
+ 	UINT32 pre_obss_time;
+ 	UINT32 pre_tx_air_time;
+ 	UINT32 pre_rx_air_time;
+--- a/mt_wifi/ap/ap_autoChSel.c
++++ b/mt_wifi/ap/ap_autoChSel.c
+@@ -150,22 +150,24 @@
+ 	pBss->ExtChOffset = ExtChOffset;
+ 	pBss->Rssi = Rssi;
+ }
+-VOID UpdatePreACSInfo(
+-	IN PRTMP_ADAPTER pAd,
+-	IN struct wifi_dev *pwdev)
++
++/* ACS stores busy time in thousandths of one percent. */
++#define ACS_BUSY_FULL 100000U
++
++static UINT32 acs_busy_time(UINT32 busy_us, UINT32 dwell_us)
++{
++	if (busy_us >= dwell_us)
++		return ACS_BUSY_FULL;
++	return div_u64((UINT64)busy_us * ACS_BUSY_FULL, dwell_us);
++}
++
++static BOOLEAN acs_read_mib(RTMP_ADAPTER *pAd, UCHAR BandIdx, RTMP_MIB_PAIR *Reg)
+ {
+-#ifdef WIFI_UNIFIED_COMMAND
+-	RTMP_MIB_PAIR Reg[UNI_CMD_MIB_MAX_PAIR];
+-#else /* WIFI_UNIFIED_COMMAND */
+-	RTMP_MIB_PAIR Reg[7];
+-#endif /* !WIFI_UNIFIED_COMMAND */
+-	UCHAR BandIdx = HcGetBandByWdev(pwdev);
+-	AUTO_CH_CTRL *pAutoChCtrl = HcGetAutoChCtrl(pAd);
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	RTMP_CHIP_CAP * cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+-	NdisZeroMemory(Reg, sizeof(Reg));
++	Reg[5].Value = ~0ULL;
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	if (cap->uni_cmd_support) {
+ 		Reg[0].Counter = UNI_CMD_RMAC_CNT_OBSS_AIRTIME;
+@@ -175,7 +177,11 @@
+ 		Reg[4].Counter = UNI_CMD_MIB_CNT_CCA_NAV_TX_TIME;
+ 		Reg[5].Counter = UNI_CMD_MIB_CNT_P_CCA_TIME;
+ 		Reg[6].Counter = UNI_CMD_MIB_CNT_CCA_TIME;
+-		UniCmdMib(pAd, BandIdx, Reg, 7);
++		Reg[6].Value = ~0ULL;
++		return UniCmdMib(pAd, BandIdx, Reg, 7) == NDIS_STATUS_SUCCESS &&
++			Reg[5].Value != ~0ULL && Reg[6].Value != ~0ULL &&
++			Reg[5].Counter == UNI_CMD_MIB_CNT_P_CCA_TIME &&
++			Reg[6].Counter == UNI_CMD_MIB_CNT_CCA_TIME;
+ 	} else
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 	{
+@@ -185,7 +191,28 @@
+ 		Reg[3].Counter = RMAC_CNT_NONWIFI_AIRTIME;/*AIRTIME13 Non Wifi Air time */
+ 		Reg[4].Counter = MIB_CNT_CCA_NAV_TX_TIME;/* M0SDR9 Channel Busy Time */
+ 		Reg[5].Counter = MIB_CNT_P_CCA_TIME;/* M0SDR16 Primary Channel Busy Time */
+-		MtCmdMultipleMibRegAccessRead(pAd, BandIdx, Reg, 6);
++		return MtCmdMultipleMibRegAccessRead(pAd, BandIdx, Reg, 6) == NDIS_STATUS_SUCCESS &&
++			Reg[5].Value != ~0ULL;
++	}
++}
++
++VOID UpdatePreACSInfo(
++	IN PRTMP_ADAPTER pAd,
++	IN struct wifi_dev *pwdev)
++{
++#ifdef WIFI_UNIFIED_COMMAND
++	RTMP_MIB_PAIR Reg[UNI_CMD_MIB_MAX_PAIR];
++#else /* WIFI_UNIFIED_COMMAND */
++	RTMP_MIB_PAIR Reg[7];
++#endif /* !WIFI_UNIFIED_COMMAND */
++	UCHAR BandIdx = HcGetBandByWdev(pwdev);
++	AUTO_CH_CTRL *pAutoChCtrl = HcGetAutoChCtrl(pAd);
++
++	NdisZeroMemory(Reg, sizeof(Reg));
++	pAutoChCtrl->AutoChSelCtrl.mib_start_ns = mt_os_get_boottime_ns();
++	if (!acs_read_mib(pAd, BandIdx, Reg)) {
++		pAutoChCtrl->AutoChSelCtrl.mib_start_ns = 0;
++		return;
+ 	}
+ 	pAutoChCtrl->AutoChSelCtrl.pre_obss_time = Reg[0].Value;
+ 	pAutoChCtrl->AutoChSelCtrl.pre_tx_air_time = Reg[1].Value;
+@@ -247,9 +274,6 @@
+ {
+ 	UCHAR BandIdx = HcGetBandByWdev(pwdev);
+ 	AUTO_CH_CTRL *pAutoChCtrl = HcGetAutoChCtrl(pAd);
+-#ifdef WIFI_UNIFIED_COMMAND
+-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+-#endif /* WIFI_UNIFIED_COMMAND */
+ #ifdef ACS_CTCC_SUPPORT
+ 	CHANNEL_CTRL *ch_ctrl = NULL;
+ 	INT score = 0;
+@@ -269,44 +293,32 @@
+ 		RTMP_MIB_PAIR Reg[7];
+ #endif /* !WIFI_UNIFIED_COMMAND */
+ 		UINT32 cca_cnt;
+-		UINT32 current_cca_cnt;
++		UINT64 start_ns = pAutoChCtrl->AutoChSelCtrl.mib_start_ns;
++		UINT64 dwell_us = div_u64(mt_os_get_boottime_ns() - start_ns, 1000);
+ 
++		pAutoChCtrl->AutoChSelCtrl.mib_start_ns = 0;
+ 		NdisZeroMemory(Reg, sizeof(Reg));
++		if (!start_ns || !dwell_us || dwell_us > 0xffffffffU || !acs_read_mib(pAd, BandIdx, Reg)) {
++			/* Rank a missing sample after a fully occupied channel. */
++			pAutoChCtrl->pChannelInfo->chanbusytime[ch_index] = ACS_BUSY_FULL + 1;
++			pAutoChCtrl->pChannelInfo->chanbusytime_psc[ch_index] = ACS_BUSY_FULL + 1;
++#ifdef OFFCHANNEL_SCAN_FEATURE
++			pAd->ChannelInfo.chanbusytime[ch_index] = 0;
++			pAd->ChannelInfo.cca_nav_tx_time[ch_index] = 0;
++			pAd->ScanCtrl.ScanTimeActualDiff = 0;
++#endif
++			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
++				"No valid ACS counters for channel index %d\n", ch_index);
++			return;
++		}
+ 
+-		current_cca_cnt = AsicGetCCACnt(pAd, BandIdx);
+-		cca_cnt = (UINT32)(current_cca_cnt - pAutoChCtrl->AutoChSelCtrl.pre_cca_nav_tx_time);
++		cca_cnt = (UINT32)(Reg[4].Value - pAutoChCtrl->AutoChSelCtrl.pre_cca_nav_tx_time);
+ 		pAd->RalinkCounters.OneSecFalseCCACnt += cca_cnt;
+ 		pAutoChCtrl->pChannelInfo->cca_nav_tx_time[ch_index] = cca_cnt;
+ #ifdef OFFCHANNEL_SCAN_FEATURE
+ 		pAd->ChannelInfo.cca_nav_tx_time[ch_index] = cca_cnt;
+ #endif
+ 
+-		/*
+-			do busy time statistics for primary channel
+-			scan time 200ms, beacon interval 100 ms
+-		*/
+-#ifdef WIFI_UNIFIED_COMMAND
+-		if (cap->uni_cmd_support) {
+-			Reg[0].Counter = UNI_CMD_RMAC_CNT_OBSS_AIRTIME;
+-			Reg[1].Counter = UNI_CMD_MIB_CNT_TX_DUR_CNT;
+-			Reg[2].Counter = UNI_CMD_MIB_CNT_RX_DUR_CNT;
+-			Reg[3].Counter = UNI_CMD_RMAC_CNT_NONWIFI_AIRTIME;
+-			Reg[4].Counter = UNI_CMD_MIB_CNT_CCA_NAV_TX_TIME;
+-			Reg[5].Counter = UNI_CMD_MIB_CNT_P_CCA_TIME;
+-			Reg[6].Counter = UNI_CMD_MIB_CNT_CCA_TIME;
+-			UniCmdMib(pAd, BandIdx, Reg, 7);
+-		} else
+-#endif /* WIFI_UNIFIED_COMMAND */
+-		{
+-			Reg[0].Counter = RMAC_CNT_OBSS_AIRTIME;/* RMAC.AIRTIME14 OBSS Air time */
+-			Reg[1].Counter = MIB_CNT_TX_DUR_CNT;/* M0SDR36 TX Air time */
+-			Reg[2].Counter = MIB_CNT_RX_DUR_CNT;/* M0SDR37 RX Air time */
+-			Reg[3].Counter = RMAC_CNT_NONWIFI_AIRTIME;/*AIRTIME13 Non Wifi Air time */
+-			Reg[4].Counter = MIB_CNT_CCA_NAV_TX_TIME;/* M0SDR9 Channel Busy Time */
+-			Reg[5].Counter = MIB_CNT_P_CCA_TIME;/* M0SDR16 Primary Channel Busy Time */
+-			MtCmdMultipleMibRegAccessRead(pAd, BandIdx, Reg, 6);
+-		}
+-
+ 		show_phy_channel_info(pAd, Reg);
+ 
+ 		pAutoChCtrl->pChannelInfo->obss_time[ch_index] = (UINT32)(Reg[0].Value - pAutoChCtrl->AutoChSelCtrl.pre_obss_time);
+@@ -316,37 +328,15 @@
+ 		pAutoChCtrl->pChannelInfo->full_cca_time[ch_index] = (UINT32)(Reg[6].Value - pAutoChCtrl->AutoChSelCtrl.pre_full_pcca_time);
+ 		BusyTime = (UINT32)(Reg[5].Value - pAutoChCtrl->AutoChSelCtrl.pre_pcca_time);
+ 		pAutoChCtrl->pChannelInfo->pcca_time[ch_index] = BusyTime;
++		pAutoChCtrl->pChannelInfo->chanbusytime[ch_index] = acs_busy_time(BusyTime, dwell_us);
++		pAutoChCtrl->pChannelInfo->chanbusytime_psc[ch_index] =
++			acs_busy_time(pAutoChCtrl->pChannelInfo->full_cca_time[ch_index], dwell_us);
++
+ #ifdef OFFCHANNEL_SCAN_FEATURE
+ 		if (pAd->ScanCtrl.CurrentGivenChan_Index >= MAX_AWAY_CHANNEL)
+ 			return;
+ 		else if ((pAd->ScanCtrl.ScanTime[pAd->ScanCtrl.CurrentGivenChan_Index]) != 0)
+ 			mt_get_time(&pAd->ScanCtrl.ScanTimeActualEnd);
+-#endif
+-
+-#ifdef AP_QLOAD_SUPPORT
+-		/* QLOAD ALARM, ever alarm from QLOAD module */
+-	if (QLOAD_DOES_ALARM_OCCUR(pAd))
+-		pAutoChCtrl->pChannelInfo->chanbusytime[ch_index] = (BusyTime * 100) / AUTO_CHANNEL_SEL_TIMEOUT;
+-	else
+-		pAutoChCtrl->pChannelInfo->chanbusytime[ch_index] = (BusyTime * 100) / 200;
+-#else
+-		pAutoChCtrl->pChannelInfo->chanbusytime[ch_index] = (BusyTime * 100) / 200;
+-#endif/* AP_QLOAD_SUPPORT */
+-
+-	#ifdef AP_QLOAD_SUPPORT
+-		/* QLOAD ALARM, ever alarm from QLOAD module */
+-	if (QLOAD_DOES_ALARM_OCCUR(pAd))
+-		pAutoChCtrl->pChannelInfo->chanbusytime_psc[ch_index] =
+-			(pAutoChCtrl->pChannelInfo->full_cca_time[ch_index] * 100) / AUTO_CHANNEL_SEL_TIMEOUT;
+-	else
+-		pAutoChCtrl->pChannelInfo->chanbusytime_psc[ch_index] =
+-			(pAutoChCtrl->pChannelInfo->full_cca_time[ch_index] * 100) / 200;
+-#else
+-		pAutoChCtrl->pChannelInfo->chanbusytime_psc[ch_index] =
+-			(pAutoChCtrl->pChannelInfo->full_cca_time[ch_index] * 100) / 200;
+-#endif/* AP_QLOAD_SUPPORT */
+-
+-#ifdef OFFCHANNEL_SCAN_FEATURE
+ 		pAd->ChannelInfo.chanbusytime[ch_index] = BusyTime;
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+ 		"channel busy time[%d] = %d\n", ch_index, BusyTime);
+@@ -360,10 +350,9 @@
+ #endif
+ 
+ #ifdef ACS_CTCC_SUPPORT
+-		score = 100 - BusyTime/(AUTO_CHANNEL_SEL_TIMEOUT * 10);
+-		if (score < 0)
+-			score = 0;
+-		pAutoChCtrl->pChannelInfo->supp_ch_list[ch_index].busy_time = (BusyTime * 100) / AUTO_CHANNEL_SEL_TIMEOUT;
++		score = 100 - pAutoChCtrl->pChannelInfo->chanbusytime[ch_index] / 1000;
++		pAutoChCtrl->pChannelInfo->supp_ch_list[ch_index].busy_time =
++			pAutoChCtrl->pChannelInfo->chanbusytime[ch_index];
+ 		pAutoChCtrl->pChannelInfo->channel_score[ch_index].score = score;
+ 		pAutoChCtrl->pChannelInfo->channel_score[ch_index].channel = ch_ctrl->ChList[ch_index].Channel;
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_WARN, "channel %d busytime %d\n",
+@@ -4933,25 +4922,30 @@
+ 		ULONG wait_time = 200; /* Wait for 200 ms at each channel. */
+ #endif
+ 
++		BOOLEAN tuned;
++
+ #ifdef ACS_CTCC_SUPPORT
+ #ifdef CONFIG_6G_SUPPORT
+ 		if (pAutoChCtrl->AutoChSelCtrl.PSC_ACS)
+-			wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[i].channel);
++			tuned = wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[i].channel);
+ 		else
+ #endif
+-			wlan_operate_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[i].channel);
++			tuned = wlan_operate_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[i].channel);
+ #else
+ #ifdef CONFIG_6G_SUPPORT
+ 		if (pAutoChCtrl->AutoChSelCtrl.PSC_ACS)
+-			wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[i].Channel);
++			tuned = wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[i].Channel);
+ 		else
+ #endif
+-			wlan_operate_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[i].Channel);
++			tuned = wlan_operate_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[i].Channel);
+ #endif
+ 		pAd->ApCfg.current_channel_index = i;
+ 		pAd->ApCfg.AutoChannel_Channel = pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[i].Channel;
+ 
+-		UpdatePreACSInfo(pAd, pwdev);
++		if (tuned)
++			UpdatePreACSInfo(pAd, pwdev);
++		else
++			pAutoChCtrl->AutoChSelCtrl.mib_start_ns = 0;
+ 
+ #ifdef AP_QLOAD_SUPPORT
+ 		/* QLOAD ALARM, ever alarm from QLOAD module */
+@@ -5759,6 +5753,7 @@
+ 	RALINK_TIMER_STRUCT *ScanTimer;
+ 	CHAR Idx;
+ 	ULONG wait_time = 200; /* Wait for 200 ms at each channel. */
++	BOOLEAN tuned;
+ 	UCHAR NewCh = 0;
+ 	UCHAR bss_idx = 0;
+ 	struct wifi_dev *bss_wdev = NULL;
+@@ -5904,19 +5899,19 @@
+ #ifdef ACS_CTCC_SUPPORT
+ #ifdef CONFIG_6G_SUPPORT
+ 		if (pAutoChCtrl->AutoChSelCtrl.PSC_ACS)
+-			wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[Idx].channel);
++			tuned = wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[Idx].channel);
+ 		else
+ #endif
+-			wlan_operate_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[Idx].channel);
++			tuned = wlan_operate_scan(pwdev, pAutoChCtrl->pChannelInfo->supp_ch_list[Idx].channel);
+ #else
+ 		if (pAd->ApCfg.current_channel_index < pAutoChCtrl->AutoChSelCtrl.ChListNum)
+ 			pAd->ApCfg.AutoChannel_Channel = pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[Idx].Channel;
+ #ifdef CONFIG_6G_SUPPORT
+ 		if (pAutoChCtrl->AutoChSelCtrl.PSC_ACS)
+-			wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[Idx].Channel);
++			tuned = wlan_operate_full_bw_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[Idx].Channel);
+ 		else
+ #endif
+-			wlan_operate_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[Idx].Channel);
++			tuned = wlan_operate_scan(pwdev, pAutoChCtrl->AutoChSelCtrl.AutoChSelChList[Idx].Channel);
+ #endif
+ 		/*check ScanningDwell time is configured*/
+ 		if (pAutoChCtrl->AutoChSelCtrl.ScanningDwell != 0)
+@@ -5938,7 +5933,10 @@
+ 			}
+ 
+ 		}
+-		UpdatePreACSInfo(pAd, pwdev);
++		if (tuned)
++			UpdatePreACSInfo(pAd, pwdev);
++		else
++			pAutoChCtrl->AutoChSelCtrl.mib_start_ns = 0;
+ 
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_INFO,
+ 			"pre_obss_time = %u, pre_tx_air_time = %u, pre_rx_air_time = %u\n",
+--- a/mt_wifi/common/scan.c
++++ b/mt_wifi/common/scan.c
+@@ -768,17 +768,8 @@
+ 	UINT stay_time = 0;
+ 	BOOLEAN bScanPassive = FALSE;
+ 	RALINK_TIMER_STRUCT *sc_timer = NULL;
+-	AUTO_CH_CTRL *pAutoChCtrl = NULL;
+-#ifdef OFFCHANNEL_SCAN_FEATURE
+-#ifdef WIFI_UNIFIED_COMMAND
+-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+-#endif /* WIFI_UNIFIED_COMMAND */
+-#endif /* OFFCHANNEL_SCAN_FEATURE */
+-	UCHAR band_idx = BAND0;
+ 	SCAN_CTRL *ScanCtrl = get_scan_ctrl_by_wdev(pAd, wdev);
+ 
+-	band_idx = HcGetBandByWdev(wdev);
+-	pAutoChCtrl = HcGetAutoChCtrl(pAd);
+ 	bScanPassive = scan_active_probe_disallowed(pAd, ScanCtrl->Channel);
+ 
+ 	if (bScanPassive) {
+@@ -818,12 +809,6 @@
+ 	ScanCtrl->OffChScan_Ongoing = TRUE;
+ 
+ 	if (ScanCtrl->state == OFFCHANNEL_SCAN_START) {
+-#ifdef WIFI_UNIFIED_COMMAND
+-		RTMP_MIB_PAIR Reg[UNI_CMD_MIB_MAX_PAIR];
+-#else /* WIFI_UNIFIED_COMMAND */
+-		RTMP_MIB_PAIR Reg[1];
+-#endif /* !WIFI_UNIFIED_COMMAND */
+-
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO,
+ 			"offchannel scan setting stay time current state = %d\n", ScanCtrl->state);
+ 		stay_time = ScanCtrl->ScanTime[ScanCtrl->CurrentGivenChan_Index];
+@@ -834,26 +819,13 @@
+ 		if (bScanPassive)
+ 			*ScanType = ScanCtrl->Offchan_Scan_Type[ScanCtrl->CurrentGivenChan_Index];
+ 
+-		NdisZeroMemory(Reg, sizeof(Reg));
+-#ifdef WIFI_UNIFIED_COMMAND
+-		if (cap->uni_cmd_support) {
+-			Reg[0].Counter = UNI_CMD_MIB_CNT_P_CCA_TIME;
+-			UniCmdMib(pAd, band_idx, Reg, 1);
+-		}
+-		else
+-#endif /* WIFI_UNIFIED_COMMAND */
+-		{
+-			Reg[0].Counter = MIB_CNT_P_CCA_TIME;
+-			MtCmdMultipleMibRegAccessRead(pAd, band_idx, Reg, 1);
+-		}
+-		pAutoChCtrl->AutoChSelCtrl.pre_pcca_time = Reg[0].Value;
++		/* UpdatePreACSInfo already sampled P-CCA and CCA/NAV together. */
+ 		mt_get_time(&ScanCtrl->ScanTimeActualStart);
+ #ifdef ZERO_PKT_LOSS_SUPPORT
+ 		/*read channel stats initial reading*/
+ 		mt_get_time(&pAd->ScanCtrl.ScanTimeStartMibEvent);
+-		read_channel_stats(pAd, band_idx, &(ScanCtrl->OffCannelScanStartStats));
++		read_channel_stats(pAd, HcGetBandByWdev(wdev), &(ScanCtrl->OffCannelScanStartStats));
+ #endif
+-		pAutoChCtrl->AutoChSelCtrl.pre_cca_nav_tx_time = AsicGetCCACnt(pAd, band_idx);
+ 		goto set_stay_time;
+ 	}
+ #endif
