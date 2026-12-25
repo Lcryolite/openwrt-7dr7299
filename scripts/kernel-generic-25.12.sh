@@ -4,7 +4,7 @@ set -euo pipefail
 cd "${1:?Expected the pinned Wi-Fi 7 source tree}"
 # Use ImmortalWrt's refreshed 6.12.122 series only where the stable kernel
 # changed the backport base. git restore also retires now-upstream patches.
-ref=8ad73ba681cad9344e94cd4ca2093d681fe28471
+ref=${2:?Pass the reviewed ImmortalWrt commit}
 git fetch --no-tags --depth=1 https://github.com/immortalwrt/immortalwrt.git "$ref"
 # Martin Schiller's guard for the socket helper added in Linux 6.12.119.
 git restore --source="$ref" --worktree -- \

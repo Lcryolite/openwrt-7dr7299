@@ -18,10 +18,16 @@ done
 sha256sum -c sha256sums --quiet
 (( $(stat -c %s "$image") <= 96 * 1024 * 1024 ))
 grep -E '^kernel - 6\.12\.123(~|[- ])' "$manifest"
+for version in 'dnsmasq-full - 2.93-r6' 'dropbear - 2026.95-r2' 'libopenssl3 - 3.5.10-r1'; do
+  grep -Fx "$version" "$manifest" || {
+    echo "Missing reviewed package $version" >&2
+    exit 1
+  }
+done
 for package in fitblk kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp \
   kmod-mt_wifi7 kmod-mt_hwifi kmod-mtk_pci kmod-mt7992 kmod-mediatek_hnat \
   kmod-mtk_wed kmod-warp mt7988-wo-firmware mtwifi-cfg-ucode wifi-profile \
-  luci-app-mtwifi-cfg luci-theme-bootstrap firewall4 dropbear kmod-dummy kmod-nft-fullcone; do
+  luci-app-mtwifi-cfg luci-theme-bootstrap firewall4 kmod-dummy kmod-nft-fullcone; do
   grep -q "^$package - " "$manifest" || {
     echo "Missing $package" >&2
     exit 1
@@ -31,6 +37,7 @@ if grep -Ei '^(swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7d
   echo "Unexpected package in clean firmware" >&2
   exit 1
 fi
+/usr/bin/python3 "$scripts/verify-25.12-fit.py" "$image" "$recovery"
 bash "$scripts/verify-25.12-board.sh" "$image"
 mkdir "$out"
 "$source_dir/staging_dir/host/bin/fwtool" -i "$out/metadata.json" "$image"
