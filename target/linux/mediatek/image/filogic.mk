@@ -3483,6 +3483,18 @@ define Device/tplink_tl-7dr-common
   ARTIFACTS := preloader.bin bl31-uboot.fip
 endef
 
+define Device/tplink_tl-7dr7299-v1
+  DEVICE_MODEL := TL-7DR7299
+  DEVICE_VARIANT := v1
+  DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1
+  $(call Device/tplink_tl-7dr-common)
+  DEVICE_DTS_LOADADDR := 0x47f00000
+  KERNEL_LOADADDR := 0x48000000
+  DEVICE_PACKAGES += kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp kmod-usb3 mt7988-wo-firmware
+  ARTIFACTS :=
+endef
+TARGET_DEVICES += tplink_tl-7dr7299-v1
+
 define Device/tplink_tl-7dr7230-v1
   DEVICE_MODEL := TL-7DR7230
   DEVICE_VARIANT := v1

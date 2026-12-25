@@ -49,15 +49,15 @@ let all_devnames = l1.list();
  * change SSID/security from LuCI or UCI later.
  *
  * @param {string} band - mtwifi band name: 2g, 5g, or 6g.
- * @returns {Object} Default htmode, htbsscoex, and ssid values.
+ * @returns {Object} Default htmode and ssid values.
  */
 function get_band_defaults(band) {
     if (band == "2g") {
-        return { htmode: "EHT40", htbsscoex: 1, ssid: "ImmortalWrt-2.4G" };
+        return { htmode: "EHT40", ssid: "ImmortalWrt-2.4G" };
     } else if (band == "5g") {
-        return { htmode: "EHT160", htbsscoex: 0, ssid: "ImmortalWrt-5G" };
+        return { htmode: "EHT160", ssid: "ImmortalWrt-5G" };
     } else {
-        return { htmode: "EHT160", htbsscoex: 0, ssid: "ImmortalWrt-6G" };
+        return { htmode: "EHT160", ssid: "ImmortalWrt-6G" };
     }
 }
 
@@ -107,13 +107,14 @@ for (let devname in all_devnames) {
     // call helper functions to batch set properties
     set_section_options("wireless", devname, {
         "type": "mtwifi",
+        "disabled": "1",
         "band": band,
         "channel": "auto",
         "txpower": 100,
         "htmode": defs.htmode,
         "country": "CN",
         "mu_beamformer": 1,
-        "noscan": defs.htbsscoex,
+        "noscan": 0,
         "serialize": 1
     });
 

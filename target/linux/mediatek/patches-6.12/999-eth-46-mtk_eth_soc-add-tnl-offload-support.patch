@@ -28,7 +28,7 @@ v2: Add encrypted tunnel offload support
  	__raw_writel(val, eth->base + reg);
 @@ -2767,13 +2770,14 @@ static int mtk_poll_rx(struct napi_struc
  	int done = 0, bytes = 0;
- 	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
+ 	dma_addr_t dma_addr;
  	int ppe_idx = 0;
 +	u8 tops_crsn = 0;
  

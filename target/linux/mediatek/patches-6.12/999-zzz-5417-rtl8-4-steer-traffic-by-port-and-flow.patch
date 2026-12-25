@@ -1,0 +1,56 @@
+--- a/net/dsa/tag_rtl8_4.c
++++ b/net/dsa/tag_rtl8_4.c
+@@ -124,6 +124,10 @@
+ static struct sk_buff *rtl8_4_tag_xmit(struct sk_buff *skb,
+ 				       struct net_device *dev)
+ {
++	/* mtk_select_queue() maps the physical port to a per-conduit
++	 * QDMA queue, just as for the native MediaTek tag.
++	 */
++	skb_set_queue_mapping(skb, dsa_user_to_port(dev)->index);
+ 	skb_push(skb, RTL8_4_TAG_LEN);
+ 
+ 	dsa_alloc_etype_header(skb, RTL8_4_TAG_LEN);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2874,7 +2874,7 @@
+ 		u32 sport = 0;
+ 		u16 cdrt = 0;
+ 		int mac = 0;
+-		bool to_ppd = false;
++		bool to_ppd = false, rtl8_4;
+ 
+ 		/* The release paths below hand the descriptor back with the
+ 		 * buffer it still holds, so only overwrite its address when
+@@ -2932,6 +2932,7 @@
+ 
+ 		if (!netdev)
+ 			netdev = eth->netdev[mac];
++		rtl8_4 = mtk_rtl8_4_conduit(netdev);
+ 		ppe_idx = eth->mac[mac]->ppe_idx;
+ 		/* NPU tunnel decap: CLS steers the packet to NPU, and NPU
+ 		 * forwards it to the PPE that matches the ingress GMAC
+@@ -3038,9 +3039,7 @@
+ 			skb_hnat_alg(skb) = 0;
+ 			skb_hnat_filled(skb) = 0;
+ 			skb_hnat_set_cdrt(skb, cdrt);
+-			skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+-			if (mtk_rtl8_4_conduit(netdev))
+-				skb_hnat_magic_tag(skb) = 0;
++			skb_hnat_magic_tag(skb) = rtl8_4 ? 0 : HNAT_MAGIC_TAG;
+ 			skb_hnat_set_tops(skb, 0);
+ 			skb_hnat_set_is_decap(skb, 0);
+ 			skb_hnat_set_is_decrypt(skb, (skb_hnat_cdrt(skb) ? 1 : 0));
+@@ -3094,7 +3093,11 @@
+ 
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+ 			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
+-			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
++			/* RTL8_4 goes directly to PDMA. There is no PPE flow
++			 * index to hash. Let RPS dissect the inner protocol.
++			 */
++			hash = rtl8_4 ? MTK_RXD5_FOE_ENTRY :
++				trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
+ 			if (hash != MTK_RXD5_FOE_ENTRY)
+ 				skb_set_hash(skb, jhash_1word(hash, 0),
+ 					     PKT_HASH_TYPE_L4);

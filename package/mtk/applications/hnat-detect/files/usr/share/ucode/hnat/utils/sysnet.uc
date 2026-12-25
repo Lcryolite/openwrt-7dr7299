@@ -131,35 +131,6 @@ export function resolve_ext_devices(dev, roots, depth) {
 };
 
 /*
- * Map an upper device to physical devices.
- * - bridge: resolve physical devices respectively
- * - DSA port: return itself
- * - PHY connect to GMAC: return itself
- */
-export function resolve_endpoints(dev, roots, depth) {
-    if (depth == null) depth = 0;
-    if (depth > 12) return [];
-    if (!dev || fs.stat(net_path(dev)) == null) return [];
-
-    if (is_bridge(dev)) {
-        let mem = br_members(dev);
-        return uniq(merge(...map(mem, m => resolve_endpoints(m, roots, depth + 1))));
-    }
-
-    if (is_switch_port_on_gmac(dev, roots))
-        return [ dev ];
-
-    if (index(roots, dev) >= 0)
-        return [ dev ];
-
-    let lowers = get_lower_devs(dev);
-    if (!length(lowers))
-        return [];
-
-    return uniq(merge(...map(lowers, l => resolve_endpoints(l, roots, depth + 1))));
-};
-
-/*
  * Map an allowed endpoint to its owning GMAC root.
  * - GMAC root endpoint: itself
  * - Switch port endpoint: its lower-chain GMAC root
@@ -177,18 +148,52 @@ export function resolve_gmac_endpoint(dev, roots) {
 };
 
 /*
- * Compute a safe numeric prefix for switch ports (e.g. lan1/lan2 -> "lan").
- * Every matching netdev must be a switch port on an MTK GMAC.
- * This avoids accidentally matching Wi-Fi/USB/etc.
+ * Map an upper device to physical devices.
+ * - bridge: resolve physical devices respectively
+ * - DSA port: return itself
+ * - PHY connect to GMAC: return itself
  */
-export function get_switch_prefix(port, roots) {
+export function resolve_endpoints(dev, roots, depth) {
+    if (depth == null) depth = 0;
+    if (depth > 12) return [];
+    if (!dev || fs.stat(net_path(dev)) == null) return [];
+
+    if (is_bridge(dev)) {
+        let mem = br_members(dev);
+        return uniq(merge(...map(mem, m => resolve_endpoints(m, roots, depth + 1))));
+    }
+
+    /* The external switch bypasses the PPE. Never select its conduit
+     * for ping-pong traffic, even when it is first in brif. Keep all
+     * GMAC roots visible to resolve_ext_devices() to prevent loops.
+     */
+    let root = resolve_gmac_endpoint(dev, roots);
+    if (root) {
+        let tag = fs.readfile(net_path(root, 'dsa/tagging'));
+        if (tag == null)
+            return root == dev ? [ dev ] : [];
+        return trim(tag) == 'mtk' ? [ dev ] : [];
+    }
+
+    let lowers = get_lower_devs(dev);
+    if (!length(lowers))
+        return [];
+
+    return uniq(merge(...map(lowers, l => resolve_endpoints(l, roots, depth + 1))));
+};
+
+/*
+ * Compute a safe numeric prefix for switch ports (e.g. lan1/lan2 -> "lan").
+ * Only group the switch ports selected for this zone. A common prefix
+ * can otherwise pull RTL8_4 ports back into the driver's LAN group.
+ */
+export function get_switch_prefix(port, ports) {
     let m = match(port, /^([A-Za-z_-]+)[0-9]+$/);
     if (!m) return null;
     let pref = m[1];
 
-    /* Do not include devices outside the supported GMAC topology. */
     for (let d in get_net_devices()) {
-        if (index(d, pref) == 0 && !is_switch_port_on_gmac(d, roots))
+        if (index(d, pref) == 0 && index(ports, d) < 0)
             return null;
     }
 

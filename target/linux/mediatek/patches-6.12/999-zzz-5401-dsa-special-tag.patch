@@ -1,0 +1,24 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -46,1 +46,3 @@
+-#endif
++#endif
++
++static bool mtk_uses_dsa(struct net_device *dev);
+@@ -2009,1 +2011,1 @@
+-		if (mtk_is_netsys_v3_or_greater(eth) && netdev_uses_dsa(dev))
++		if (mtk_is_netsys_v3_or_greater(eth) && mtk_uses_dsa(dev))
+@@ -3039,1 +3041,6 @@
+-			skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
++			skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
++#if IS_ENABLED(CONFIG_NET_DSA)
++			if (netdev_uses_dsa(netdev) &&
++			    netdev->dsa_ptr->tag_ops->proto == DSA_TAG_PROTO_RTL8_4)
++				skb_hnat_magic_tag(skb) = 0;
++#endif
+@@ -4994,1 +5001,1 @@
+-	val &= ~0xffff;
++	val &= ~(0xffff | MTK_GDMA_SPECIAL_TAG);
+@@ -5001,1 +5008,1 @@
+-	if (eth->netdev[id] && netdev_uses_dsa(eth->netdev[id]))
++	if (eth->netdev[id] && mtk_uses_dsa(eth->netdev[id]))

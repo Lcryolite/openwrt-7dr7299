@@ -11,7 +11,7 @@
  {
  	__raw_writel(val, eth->base + reg);
 @@ -2855,16 +2858,21 @@ static int mtk_poll_rx(struct napi_struc
- 	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
+ 	dma_addr_t dma_addr;
  	int ppe_idx = 0;
  	u8 tops_crsn = 0;
 +	struct net_device *rx_ppdev;
@@ -30,8 +30,8 @@
  		int mac = 0;
 +		bool to_ppd = false;
  
- 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
- 		rxd = ring->dma + RX_DESC_OFS(eth, idx);
+ 		/* The release paths below hand the descriptor back with the
+ 		 * buffer it still holds, so only overwrite its address when
 @@ -2875,12 +2883,12 @@ static int mtk_poll_rx(struct napi_struc
  
  		/* find out which mac the packet come from. values start at 1 */

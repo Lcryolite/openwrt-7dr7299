@@ -127,8 +127,8 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add rss support
  	bool xdp_flush = false;
  	int idx;
  	struct sk_buff *skb;
-@@ -2439,16 +2407,15 @@ static int mtk_poll_rx(struct napi_struc
- 	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
+@@ -2439,6 +2407,9 @@ static int mtk_poll_rx(struct napi_struc
+ 	dma_addr_t dma_addr;
  	int ppe_idx = 0;
  
 +	if (unlikely(!ring))
@@ -137,8 +137,9 @@ Subject: [PATCH] net: ethernet: mtk_eth_soc: add rss support
  	while (done < budget) {
  		unsigned int pktlen, *rxdcsum;
  		struct net_device *netdev;
- 		u32 hash, reason;
- 		int mac = 0;
+@@ -2451,10 +2422,6 @@ static int mtk_poll_rx(struct napi_struc
+ 		 */
+ 		dma_addr = DMA_MAPPING_ERROR;
  
 -		ring = mtk_get_rx_ring(eth);
 -		if (unlikely(!ring))

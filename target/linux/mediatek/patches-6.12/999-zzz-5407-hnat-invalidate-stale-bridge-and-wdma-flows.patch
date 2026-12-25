@@ -1,0 +1,693 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1126,6 +1126,8 @@
+ 	struct list_head	pppoe_br_list;
+ 	spinlock_t		cah_lock;
+ 	spinlock_t		entry_lock;
++	u32			bind_generation;
++	u32			flush_count;
+ 	spinlock_t		flow_entry_lock;
+ 	spinlock_t		pppoe_br_lock;
+ 	struct hlist_head *foe_flow[MAX_PPE_NUM];
+@@ -1143,6 +1145,7 @@
+ 	struct hlist_node list;
+ 	struct foe_entry data;
+ 	unsigned long last_update;
++	u32 generation;
+ 	u16 ppe_index;
+ 	u16 hash;
+ };
+@@ -1550,6 +1553,31 @@
+ extern int qos_ul_toggle;
+ extern int hook_toggle;
+ extern int mcast_hook_toggle;
++
++/* Table walks can overlap and must not hold a spinlock for the entire
++ * table. Stop commits during a walk and reject work prepared before it
++ * finished, including the second half of a deferred WDMA bind.
++ */
++static inline void hnat_flush_begin(void)
++{
++	guard(spinlock_bh)(&hnat_priv->entry_lock);
++	hnat_priv->flush_count++;
++}
++
++static inline void hnat_flush_end(void)
++{
++	guard(spinlock_bh)(&hnat_priv->entry_lock);
++	if (!--hnat_priv->flush_count)
++		WRITE_ONCE(hnat_priv->bind_generation, hnat_priv->bind_generation + 1);
++}
++
++static inline bool hnat_can_bind(u32 generation)
++{
++	lockdep_assert_held(&hnat_priv->entry_lock);
++	return READ_ONCE(hook_toggle) && !hnat_priv->flush_count &&
++	       generation == hnat_priv->bind_generation &&
++	       !timer_pending(&hnat_priv->hnat_sma_build_entry_timer);
++}
+ extern int mape_toggle;
+ extern int qos_toggle;
+ extern int l2br_toggle;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/unaligned.h>
+ #include <linux/delay.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if.h>
+@@ -71,7 +72,9 @@
+ {
+ 	int i;
+ 
+-	if (!READ_ONCE(hook_toggle))
++	guard(spinlock_bh)(&hnat_priv->entry_lock);
++	/* An older expiry may race a later flush rearming this timer. */
++	if (!READ_ONCE(hook_toggle) || timer_pending(t))
+ 		return;
+ 
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+@@ -275,30 +278,31 @@
+ 
+ int entry_mac_cmp(struct foe_entry *entry, u8 *mac, enum entry_cmp_flags flags)
+ {
+-	u32 smac_hi, dmac_hi;
+-	u16 smac_lo, dmac_lo;
++	u32 hi = get_unaligned_be32(mac);
++	u16 lo = get_unaligned_be16(mac + 4);
+ 
+-	if (IS_IPV4_GRP(entry)) {
+-		smac_hi = swab32(entry->ipv4_hnapt.smac_hi);
+-		smac_lo = swab16(entry->ipv4_hnapt.smac_lo);
+-		dmac_hi = swab32(entry->ipv4_hnapt.dmac_hi);
+-		dmac_lo = swab16(entry->ipv4_hnapt.dmac_lo);
+-	} else {
+-		smac_hi = swab32(entry->ipv6_5t_route.smac_hi);
+-		smac_lo = swab16(entry->ipv6_5t_route.smac_lo);
+-		dmac_hi = swab32(entry->ipv6_5t_route.dmac_hi);
+-		dmac_lo = swab16(entry->ipv6_5t_route.dmac_lo);
+-	}
++	if (IS_L2_BRIDGE(entry)) {
++		const struct hnat_l2_bridge *l2 = &entry->l2_bridge;
+ 
+-	if ((flags & ENTRY_CMP_SRC) &&
+-	    (smac_hi == *(u32 *)mac) && (smac_lo == *(u16 *)&mac[4]))
+-		return 1;
+-
+-	if ((flags & ENTRY_CMP_DST) &&
+-	    (dmac_hi == *(u32 *)mac) && (dmac_lo == *(u16 *)&mac[4]))
+-		return 1;
++		/* A station can roam after the AP rewrote the source MAC. */
++		return ((flags & ENTRY_CMP_SRC) &&
++			((hi == l2->smac_hi && lo == l2->smac_lo) ||
++			 (hi == l2->new_smac_hi && lo == l2->new_smac_lo))) ||
++		       ((flags & ENTRY_CMP_DST) &&
++			((hi == l2->dmac_hi && lo == l2->dmac_lo) ||
++			 (hi == l2->new_dmac_hi && lo == l2->new_dmac_lo)));
++	}
+ 
+-	return 0;
++	if (IS_IPV4_GRP(entry))
++		return ((flags & ENTRY_CMP_SRC) && hi == entry->ipv4_hnapt.smac_hi &&
++			lo == entry->ipv4_hnapt.smac_lo) ||
++		       ((flags & ENTRY_CMP_DST) && hi == entry->ipv4_hnapt.dmac_hi &&
++			lo == entry->ipv4_hnapt.dmac_lo);
++
++	return ((flags & ENTRY_CMP_SRC) && hi == entry->ipv6_5t_route.smac_hi &&
++		lo == entry->ipv6_5t_route.smac_lo) ||
++	       ((flags & ENTRY_CMP_DST) && hi == entry->ipv6_5t_route.dmac_hi &&
++		lo == entry->ipv6_5t_route.dmac_lo);
+ }
+ 
+ int entry_ip_cmp(struct foe_entry *entry,
+@@ -403,6 +407,7 @@
+ 		return 0;
+ 	}
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		entry = hnat_priv->foe_table_cpu[i];
+ 		cnt = 0;
+@@ -410,6 +415,11 @@
+ 			if (entry->bfib1.state == BIND &&
+ 			    entry_mac_cmp(entry, mac, ENTRY_CMP_ANY)) {
+ 				spin_lock_bh(&hnat_priv->entry_lock);
++				if (!entry_hnat_is_bound(entry) ||
++				    !entry_mac_cmp(entry, mac, ENTRY_CMP_ANY)) {
++					spin_unlock_bh(&hnat_priv->entry_lock);
++					continue;
++				}
+ 				__entry_delete(entry);
+ 				spin_unlock_bh(&hnat_priv->entry_lock);
+ 				if (debug_level >= 2)
+@@ -423,6 +433,7 @@
+ 			hnat_cache_clr(i);
+ 		ret += cnt;
+ 	}
++	hnat_flush_end();
+ 
+ 	if (!ret && debug_level >= 2)
+ 		pr_info("%s: entry not found\n", __func__);
+@@ -442,6 +453,7 @@
+ 		return 0;
+ 	}
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		entry = hnat_priv->foe_table_cpu[i];
+ 		cnt = 0;
+@@ -449,6 +461,11 @@
+ 			if (entry->bfib1.state == BIND &&
+ 			    entry_ip_cmp(entry, is_ipv4, addr, ENTRY_CMP_ANY)) {
+ 				spin_lock_bh(&hnat_priv->entry_lock);
++				if (!entry_hnat_is_bound(entry) ||
++				    !entry_ip_cmp(entry, is_ipv4, addr, ENTRY_CMP_ANY)) {
++					spin_unlock_bh(&hnat_priv->entry_lock);
++					continue;
++				}
+ 				__entry_delete(entry);
+ 				spin_unlock_bh(&hnat_priv->entry_lock);
+ 				if (debug_level >= 2)
+@@ -462,6 +479,7 @@
+ 			hnat_cache_clr(i);
+ 		ret += cnt;
+ 	}
++	hnat_flush_end();
+ 
+ 	if (!ret && debug_level >= 2)
+ 		pr_info("%s: entry not found\n", __func__);
+@@ -498,6 +516,7 @@
+ 	struct foe_entry *entry;
+ 	int index, i, cnt;
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		entry = hnat_priv->foe_table_cpu[i];
+ 		cnt = 0;
+@@ -506,6 +525,10 @@
+ 				continue;
+ 
+ 			spin_lock_bh(&hnat_priv->entry_lock);
++			if (!pppoe_br_entry_match(entry, rule)) {
++				spin_unlock_bh(&hnat_priv->entry_lock);
++				continue;
++			}
+ 			__entry_delete(entry);
+ 			spin_unlock_bh(&hnat_priv->entry_lock);
+ 			if (debug_level >= 2)
+@@ -518,6 +541,7 @@
+ 		if (cnt > 0)
+ 			hnat_cache_clr(i);
+ 	}
++	hnat_flush_end();
+ }
+ 
+ static bool pppoe_br_rule_eq(const struct pppoe_br_rule *a,
+@@ -629,6 +653,7 @@
+ 	if (port < 0)
+ 		return -EINVAL;
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		entry = hnat_priv->foe_table_cpu[i];
+ 		cnt = 0;
+@@ -636,7 +661,16 @@
+ 			if (entry->bfib1.state != BIND)
+ 				continue;
+ 
+-			if (IS_IPV4_GRP(entry)) {
++			guard(spinlock_bh)(&hnat_priv->entry_lock);
++			if (!entry_hnat_is_bound(entry))
++				continue;
++
++			if (IS_L2_BRIDGE(entry)) {
++				if (entry->l2_bridge.winfo.bssid != bssid ||
++				    entry->l2_bridge.winfo.wcid != wcid ||
++				    entry->l2_bridge.iblk2.dp != port)
++					continue;
++			} else if (IS_IPV4_GRP(entry)) {
+ 				if (entry->ipv4_hnapt.winfo.bssid != bssid ||
+ 				    entry->ipv4_hnapt.winfo.wcid != wcid ||
+ 				    entry->ipv4_hnapt.iblk2.dp != port)
+@@ -658,9 +692,7 @@
+ 					continue;
+ 			}
+ 
+-			spin_lock_bh(&hnat_priv->entry_lock);
+ 			__entry_delete(entry);
+-			spin_unlock_bh(&hnat_priv->entry_lock);
+ 			if (debug_level >= 2)
+ 				pr_info("[%s]: delete entry idx = %d_%d\n",
+ 					__func__, i, index);
+@@ -671,6 +703,7 @@
+ 			hnat_cache_clr(i);
+ 		ret += cnt;
+ 	}
++	hnat_flush_end();
+ 
+ 	if (!ret && debug_level >= 2)
+ 		pr_info("%s: entry not found\n", __func__);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -348,25 +348,49 @@
+ 	return NULL;
+ }
+ 
++static bool hnat_matches_egress(struct foe_entry *entry, int gmac,
++				const struct dsa_port *dp, int port_id)
++{
++	u16 *vlan1, *vlan2, *sp_tag;
++	int dest;
++
++	if (IS_L2_BRIDGE(entry))
++		dest = entry->l2_bridge.iblk2.dp;
++	else if (IS_IPV4_GRP(entry))
++		dest = entry->ipv4_hnapt.iblk2.dp;
++	else if (IS_IPV6_GRP(entry))
++		dest = entry->ipv6_5t_route.iblk2.dp;
++	else
++		return false;
++
++	if (dest != gmac)
++		return false;
++	if (!dp)
++		return true;
++	if (!entry->bfib1.vlan_layer ||
++	    hnat_entry_vlan_fields(entry, &vlan1, &vlan2, &sp_tag))
++		return false;
++	if (IS_DSA_TAG_PROTO_8021Q(dp))
++		return *vlan1 == (port_id | GENMASK(11, 10));
++
++	return IS_DSA_TAG_PROTO_MTK(dp) && port_id < 8 && (*sp_tag & BIT(port_id));
++}
++
+ static void foe_clear_ethdev_bind_entries(struct net_device *dev)
+ {
+ 	struct net_device *master_dev = dev;
+-	const struct dsa_port *dp;
++	const struct dsa_port *dp = NULL;
+ 	struct foe_entry *entry;
+ 	struct mtk_mac *mac;
+-	bool match_dev = false;
+ 	int port_id, gmac;
+-	int cnt;
+ 	u32 i, hash_index;
+-	u32 dsa_tag;
++	bool changed;
+ 
+-	/* Get the master device if the device is slave device */
+ 	port_id = hnat_dsa_get_port(&master_dev);
+ 	mac = hnat_get_mac(master_dev);
+ 	if (!mac)
+ 		return;
+ 	gmac = HNAT_GMAC_FP(mac->id);
+-
+ 	if (gmac < 0)
+ 		return;
+ 
+@@ -374,81 +398,62 @@
+ 		dp = dsa_port_from_netdev(dev);
+ 		if (IS_ERR(dp))
+ 			return;
+-
+-		if (IS_DSA_TAG_PROTO_8021Q(dp))
+-			dsa_tag = port_id | GENMASK(11, 10);
+-		else
+-			dsa_tag = BIT(port_id);
+ 	}
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+-		cnt = 0;
++		changed = false;
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+ 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+ 			if (!entry_hnat_is_bound(entry))
+ 				continue;
+ 
+-			match_dev = (IS_IPV4_GRP(entry)) ? entry->ipv4_hnapt.iblk2.dp == gmac :
+-							   entry->ipv6_5t_route.iblk2.dp == gmac;
+-
+-			if (match_dev && port_id >= 0) {
+-				if (IS_DSA_TAG_PROTO_8021Q(dp)) {
+-					match_dev = (IS_IPV4_GRP(entry)) ?
+-						entry->ipv4_hnapt.vlan1 == dsa_tag :
+-						entry->ipv6_5t_route.vlan1 == dsa_tag;
+-				} else {
+-					match_dev = (IS_IPV4_GRP(entry)) ?
+-						!!(entry->ipv4_hnapt.sp_tag & dsa_tag) :
+-						!!(entry->ipv6_5t_route.sp_tag & dsa_tag);
+-				}
+-			}
+-
+-			if (match_dev) {
+-				spin_lock_bh(&hnat_priv->entry_lock);
++			guard(spinlock_bh)(&hnat_priv->entry_lock);
++			if (entry_hnat_is_bound(entry) &&
++			    hnat_matches_egress(entry, gmac, dp, port_id)) {
+ 				__entry_delete(entry);
+-				spin_unlock_bh(&hnat_priv->entry_lock);
+-				if (debug_level >= 2)
+-					pr_info("[%s]: delete entry idx = %d_%d\n",
+-						__func__, i, hash_index);
+-				cnt++;
++				changed = true;
+ 			}
+ 		}
+-
+-		/* clear HWNAT cache */
+-		if (cnt > 0)
++		if (changed)
+ 			hnat_cache_clr(i);
+ 	}
++	hnat_flush_end();
+ }
+ 
+ void foe_clear_all_bind_entries(void)
+ {
+ 	struct foe_entry *entry;
+ 	int i, hash_index;
+-	int cnt;
++	bool changed;
+ 
+-	for (i = 0; i < CFG_PPE_NUM; i++) {
++	hnat_flush_begin();
++	spin_lock_bh(&hnat_priv->entry_lock);
++	if (READ_ONCE(hook_toggle))
++		mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
++	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+ 			     SMA, SMA_ONLY_FWD_CPU);
+-		cnt = 0;
++	spin_unlock_bh(&hnat_priv->entry_lock);
++
++	for (i = 0; i < CFG_PPE_NUM; i++) {
++		changed = false;
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
++			WRITE_ONCE(xlat_pending[i][hash_index], 0);
+ 			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+-			if (entry->bfib1.state == BIND) {
+-				spin_lock_bh(&hnat_priv->entry_lock);
++			if (!entry_hnat_is_bound(entry))
++				continue;
++
++			guard(spinlock_bh)(&hnat_priv->entry_lock);
++			if (entry_hnat_is_bound(entry)) {
+ 				__entry_delete(entry);
+-				spin_unlock_bh(&hnat_priv->entry_lock);
+-				if (debug_level >= 2)
+-					pr_info("[%s]: delete entry idx = %d_%d\n",
+-						__func__, i, hash_index);
+-				cnt++;
++				changed = true;
+ 			}
+ 		}
+-		/* clear HWNAT cache */
+-		if (cnt > 0)
++		if (changed)
+ 			hnat_cache_clr(i);
+ 	}
+-
+-	if (READ_ONCE(hook_toggle))
+-		mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
++	hnat_flush_end();
+ }
+ 
+ static void gmac_ppe_fwd_enable(struct net_device *dev)
+@@ -485,6 +490,8 @@
+ 	struct net_device *dev;
+ 
+ 	dev = netdev_notifier_info_to_dev(ptr);
++	if (!net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
+ 
+ 	switch (event) {
+ 	case NETDEV_UP:
+@@ -496,16 +503,23 @@
+ 	case NETDEV_CHANGE:
+ 		hnat_handle_ext_eth_link_change(dev);
+ 
+-		/* Clear PPE entries if the slave of bond device physical link down */
+-		if (!netif_is_bond_slave(dev) ||
+-		    (!IS_LAN_GRP(dev) && !IS_WAN(dev)))
+-			break;
+-
+-		if (netif_carrier_ok(dev))
+-			break;
+-
+-		foe_clear_ethdev_bind_entries(dev);
++		/* A standalone DSA user port can lose carrier without going down. */
++		if (!netif_carrier_ok(dev) &&
++		    (dsa_user_dev_check(dev) || netif_is_bond_slave(dev) ||
++		     hnat_get_mac(dev)))
++			foe_clear_ethdev_bind_entries(dev);
++		break;
++	case NETDEV_CHANGEUPPER: {
++		struct netdev_notifier_changeupper_info *info = ptr;
++
++		/* A live port may move between bridges without losing carrier. */
++		if (!info->linking && (netif_is_bridge_master(info->upper_dev) ||
++				       netif_is_bond_master(info->upper_dev)) &&
++		    (dsa_user_dev_check(dev) || hnat_get_mac(dev) || IS_WHNAT(dev) ||
++		     dev->netdev_ops->ndo_flow_offload_check))
++			foe_clear_all_bind_entries();
+ 		break;
++	}
+ 	case NETDEV_GOING_DOWN:
+ 		if (!get_wifi_hook_if_index_from_dev(dev))
+ 			extif_put_dev(dev);
+@@ -513,8 +527,8 @@
+ 		if (mcast_hook_toggle)
+ 			hnat_mcast_ifdown_handle(dev->ifindex);
+ 
+-		if (!IS_LAN_GRP(dev) && !IS_WAN(dev) &&
+-		    !find_extif_from_devname(dev->name) &&
++		if (!IS_LAN_GRP(dev) && !IS_WAN(dev) && dev->type != ARPHRD_PPP &&
++		    !IS_WHNAT(dev) && !find_extif_from_devname(dev->name) &&
+ 		    !dev->netdev_ops->ndo_flow_offload_check)
+ 			break;
+ 
+@@ -563,6 +577,7 @@
+ 	int i, hash_index;
+ 	int cnt;
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		if (!hnat_priv->foe_table_cpu[i])
+ 			continue;
+@@ -573,6 +588,10 @@
+ 			if (entry->bfib1.state == BIND && IS_IPV4_HNAPT(entry) &&
+ 			    entry->ipv4_hnapt.cdrt_id == cdrt_idx) {
+ 				spin_lock_bh(&hnat_priv->entry_lock);
++				if (!entry_hnat_is_bound(entry)) {
++					spin_unlock_bh(&hnat_priv->entry_lock);
++					continue;
++				}
+ 				__entry_delete(entry);
+ 				spin_unlock_bh(&hnat_priv->entry_lock);
+ 				if (debug_level >= 2)
+@@ -585,6 +604,7 @@
+ 		if (cnt > 0)
+ 			hnat_cache_clr(i);
+ 	}
++	hnat_flush_end();
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ }
+ EXPORT_SYMBOL(foe_clear_crypto_entry);
+@@ -597,6 +617,7 @@
+ 	int cnt;
+ 	bool is_ipv4, dip_match, dmac_match;
+ 
++	hnat_flush_begin();
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		if (!hnat_priv->foe_table_cpu[i])
+ 			continue;
+@@ -618,6 +639,10 @@
+ 					continue;
+ 
+ 				spin_lock_bh(&hnat_priv->entry_lock);
++				if (!entry_hnat_is_bound(entry)) {
++					spin_unlock_bh(&hnat_priv->entry_lock);
++					continue;
++				}
+ 				__entry_delete(entry);
+ 				spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+@@ -639,6 +664,7 @@
+ 		if (cnt > 0)
+ 			hnat_cache_clr(i);
+ 	}
++	hnat_flush_end();
+ }
+ 
+ void hnat_neigh_update_init(void)
+@@ -1187,6 +1213,7 @@
+ 	u32 hash = skb_hnat_entry(skb);
+ 	u32 ppe = skb_hnat_ppe_id(skb);
+ 	struct foe_entry *foe;
++	u32 generation = READ_ONCE(hnat_priv->bind_generation);
+ 	u8 pending = 0;
+ 
+ 	if (!skb_hnat_is_hashed(skb) || ppe >= CFG_PPE_NUM)
+@@ -1194,8 +1221,13 @@
+ 
+ 	foe = &hnat_priv->foe_table_cpu[ppe][hash];
+ 	if (foe->udib1.state == UNBIND && !skb_hnat_alg(skb) &&
+-	    skb_hnat_reason_ready_bind(skb))
+-		pending = skb_hnat_sport(skb) + 1;
++	    skb_hnat_reason_ready_bind(skb)) {
++		guard(spinlock_bh)(&hnat_priv->entry_lock);
++		if (hnat_can_bind(generation))
++			pending = skb_hnat_sport(skb) + 1;
++		WRITE_ONCE(xlat_pending[ppe][hash], pending);
++		return;
++	}
+ 	WRITE_ONCE(xlat_pending[ppe][hash], pending);
+ }
+ 
+@@ -2374,7 +2406,8 @@
+ {
+ 	struct net_device *master_dev;
+ 	struct foe_entry *foe;
+-	struct foe_entry entry = { 0 };
++	struct foe_entry entry = { 0 }, key;
++	u32 generation = READ_ONCE(hnat_priv->bind_generation);
+ 	struct ethhdr eth = {0};
+ 	struct ipv6hdr *ip6h;
+ 	struct iphdr *iph;
+@@ -2400,8 +2433,9 @@
+ 
+ 	foe = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+ 
+-	if (entry_hnat_is_bound(foe))
++	if (foe->udib1.state != UNBIND)
+ 		return 0;
++	key = *foe;
+ 
+ 	if (ip_hdr(skb)->version == IPVERSION_V4)
+ 		h_proto = ETH_P_IP;
+@@ -2624,15 +2658,14 @@
+ 
+ 	hnat_fill_offload_engine_entry(skb, &entry, dev);
+ 
+-	/* wait for entry written done */
+-	wmb();
+-
+-	if (entry_hnat_is_bound(foe))
++	spin_lock_bh(&hnat_priv->entry_lock);
++	if (!hnat_can_bind(generation) || foe->udib1.state != UNBIND ||
++	    !hnat_flow_entry_match(&key, foe)) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return 0;
+-
+-	spin_lock(&hnat_priv->entry_lock);
++	}
+ 	hnat_foe_entry_commit(foe, &entry, BIND);
+-	spin_unlock(&hnat_priv->entry_lock);
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	if (debug_level >= 7)
+ 		entry_detail(skb_hnat_ppe(skb), skb_hnat_entry(skb));
+@@ -2691,7 +2724,8 @@
+ 			    struct flow_offload_hw_path *hw_path)
+ {
+ 	struct net_device *master_dev = (struct net_device *)dev;
+-	struct foe_entry entry = { 0 };
++	u32 generation = READ_ONCE(hnat_priv->bind_generation);
++	struct foe_entry entry = { 0 }, key = *foe;
+ 	struct hnat_flow_entry *flow_entry;
+ 	struct mtk_mac *mac = NULL;
+ 	struct tcphdr *tcph;
+@@ -3158,6 +3192,10 @@
+ 	if ((skb_hnat_tops(skb) && hw_path->flags & BIT(DEV_PATH_TNL)) ||
+ 	    (!skb_hnat_cdrt(skb) && skb_hnat_is_encrypt(skb) &&
+ 	    skb_dst(skb) && dst_xfrm(skb_dst(skb)))) {
++		guard(spinlock_bh)(&hnat_priv->entry_lock);
++		if (!hnat_can_bind(generation) || foe->udib1.state != UNBIND ||
++		    !hnat_flow_entry_match(&key, foe))
++			return -1;
+ 		hnat_foe_entry_commit(foe, &entry, entry.udib1.state);
+ 		return 0;
+ 	}
+@@ -3423,6 +3461,10 @@
+ 
+ 		spin_lock_bh(&hnat_priv->flow_entry_lock);
+ 
++		if (unlikely(generation != READ_ONCE(hnat_priv->bind_generation))) {
++			spin_unlock_bh(&hnat_priv->flow_entry_lock);
++			return -1;
++		}
+ 		flow_entry = hnat_flow_entry_search(&entry,
+ 						    skb_hnat_ppe(skb),
+ 						    skb_hnat_entry(skb));
+@@ -3439,6 +3481,7 @@
+ 				&hnat_priv->foe_flow[skb_hnat_ppe(skb)][skb_hnat_entry(skb) / 4]);
+ 		}
+ 		memcpy(&flow_entry->data, &entry, sizeof(entry));
++		flow_entry->generation = generation;
+ 		flow_entry->last_update = jiffies;
+ 
+ 		/* We must ensure all info has been updated */
+@@ -3465,7 +3508,8 @@
+ 	/* Final check if the entry is not in UNBIND state,
+ 	 * we should not modify it right now.
+ 	 */
+-	if (unlikely(foe->udib1.state != UNBIND)) {
++	if (unlikely(!hnat_can_bind(generation) || foe->udib1.state != UNBIND ||
++		     !hnat_flow_entry_match(&key, foe))) {
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return -1;
+ 	}
+@@ -3496,6 +3540,7 @@
+ {
+ 	struct foe_entry *hw_entry, entry;
+ 	struct hnat_flow_entry *flow_entry;
++	u32 generation;
+ 	struct ethhdr *eth;
+ 	struct nf_conn *ct;
+ 	enum ip_conntrack_info ctinfo;
+@@ -3532,6 +3577,7 @@
+ 					    skb_hnat_entry(skb));
+ 
+ 	if (unlikely(hw_entry->udib1.state != UNBIND || !flow_entry ||
++		     flow_entry->generation != READ_ONCE(hnat_priv->bind_generation) ||
+ 		     time_after_eq(jiffies, flow_entry->last_update + HNAT_FLOW_TIMEOUT))) {
+ 		if (flow_entry)
+ 			hnat_flow_entry_delete(flow_entry);
+@@ -3539,6 +3585,7 @@
+ 		return NF_ACCEPT;
+ 	}
+ 
++	generation = flow_entry->generation;
+ 	memcpy(&entry, &flow_entry->data, sizeof(entry));
+ 	hnat_flow_entry_delete(flow_entry);
+ 	spin_unlock_bh(&hnat_priv->flow_entry_lock);
+@@ -3798,7 +3845,7 @@
+ 	/* Final check if the entry is not in UNBIND state,
+ 	 * we should not modify it right now.
+ 	 */
+-	if (unlikely(hw_entry->udib1.state != UNBIND ||
++	if (unlikely(!hnat_can_bind(generation) || hw_entry->udib1.state != UNBIND ||
+ 		     !hnat_flow_entry_match(&entry, hw_entry))) {
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return NF_ACCEPT;
+@@ -4317,6 +4364,7 @@
+ static int mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
+ {
+ 	struct foe_entry key = {}, entry = {}, *foe;
++	u32 generation = READ_ONCE(hnat_priv->bind_generation);
+ 	u32 base, ppe, hash;
+ 	bool l2w;
+ 	u8 pending;
+@@ -4362,7 +4410,7 @@
+ 		return -1;
+ 
+ 	spin_lock_bh(&hnat_priv->entry_lock);
+-	if (READ_ONCE(xlat_pending[ppe][hash]) != pending ||
++	if (!hnat_can_bind(generation) || READ_ONCE(xlat_pending[ppe][hash]) != pending ||
+ 	    foe->udib1.state != UNBIND || !hnat_flow_entry_match(&key, foe)) {
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return -1;

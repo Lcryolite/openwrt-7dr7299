@@ -1,0 +1,353 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -767,6 +767,7 @@
+ 	struct hlist_node *n;
+ 	int index;
+ 
++	memset(xlat_pending[ppe_id], 0, sizeof(xlat_pending[ppe_id]));
+ 	spin_lock_bh(&hnat_priv->flow_entry_lock);
+ 	for (index = 0; index < hnat_priv->foe_etry_num / 4; index++) {
+ 		head = &hnat_priv->foe_flow[ppe_id][index];
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1545,7 +1545,7 @@
+ extern int debug_level;
+ extern int mcast_mode;
+ extern int xlat_toggle;
+-extern struct hnat_desc headroom[DEF_ETRY_NUM];
++extern u8 xlat_pending[MAX_PPE_NUM][DEF_ETRY_NUM];
+ extern int qos_dl_toggle;
+ extern int qos_ul_toggle;
+ extern int hook_toggle;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -45,7 +45,6 @@
+ int l2br_toggle;
+ int l4s_toggle;
+ bool pppoe_br_rule_mode;
+-struct hnat_desc headroom[DEF_ETRY_NUM];
+ unsigned int dbg_cpu_reason_cnt[MAX_CRSN_NUM];
+ 
+ /* Per-PPE: serializes the PPE_MIB_SER_* read sequence and the acct accumulation */
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1177,22 +1177,26 @@
+ }
+ #endif
+ 
++/* A translation may replace the skb. Keep the originating port for
++ * each PPE way, with zero reserved for an ineligible slot.
++ */
++u8 xlat_pending[MAX_PPE_NUM][DEF_ETRY_NUM];
++
+ static void mtk_464xlat_pre_process(struct sk_buff *skb)
+ {
++	u32 hash = skb_hnat_entry(skb);
++	u32 ppe = skb_hnat_ppe_id(skb);
+ 	struct foe_entry *foe;
+-
+-	if (skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
+-	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
++	u8 pending = 0;
++
++	if (!skb_hnat_is_hashed(skb) || ppe >= CFG_PPE_NUM)
+ 		return;
+ 
+-	foe = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+-	if (foe->bfib1.state != BIND && skb_hnat_reason_ready_bind(skb))
+-		memcpy(&headroom[skb_hnat_entry(skb)], skb->head,
+-		       sizeof(struct hnat_desc));
+-
+-	if (foe->bfib1.state == BIND)
+-		memset(&headroom[skb_hnat_entry(skb)], 0,
+-		       sizeof(struct hnat_desc));
++	foe = &hnat_priv->foe_table_cpu[ppe][hash];
++	if (foe->udib1.state == UNBIND && !skb_hnat_alg(skb) &&
++	    skb_hnat_reason_ready_bind(skb))
++		pending = skb_hnat_sport(skb) + 1;
++	WRITE_ONCE(xlat_pending[ppe][hash], pending);
+ }
+ 
+ static int hnat_ipv6_addr_equal(u32 *foe_ipv6_ptr, const struct in6_addr *target)
+@@ -4079,7 +4083,11 @@
+ 	struct dst_entry *dst = skb_dst(skb);
+ 	struct neighbour *neigh = NULL;
+ 	struct rtable *rt = (struct rtable *)dst;
++	char ha[ETH_ALEN] __aligned(4);
+ 	u32 nexthop;
++
++	if (!dst || dst->dev->addr_len != ETH_ALEN)
++		return -1;
+ 
+ 	rcu_read_lock_bh();
+ 	if (l2w) {
+@@ -4102,66 +4110,75 @@
+ 			return -1;
+ 		}
+ 	}
++	if (!(READ_ONCE(neigh->nud_state) & NUD_VALID)) {
++		rcu_read_unlock_bh();
++		return -1;
++	}
++	neigh_ha_snapshot(ha, neigh, dst->dev);
+ 	rcu_read_unlock_bh();
+ 
+-	entry->ipv4_dslite.dmac_hi = swab32(*((u32 *)neigh->ha));
+-	entry->ipv4_dslite.dmac_lo = swab16(*((u16 *)&neigh->ha[4]));
++	entry->ipv4_dslite.dmac_hi = swab32(*((u32 *)ha));
++	entry->ipv4_dslite.dmac_lo = swab16(*((u16 *)&ha[4]));
+ 	entry->ipv4_dslite.smac_hi = swab32(*((u32 *)out->dev_addr));
+ 	entry->ipv4_dslite.smac_lo = swab16(*((u16 *)&out->dev_addr[4]));
+ 
+ 	return 0;
+ }
+ 
+-static int mtk_464xlat_get_hash(struct sk_buff *skb, u32 *hash, bool l2w)
++static int mtk_464xlat_get_key(struct sk_buff *skb, struct foe_entry *key, bool l2w)
+ {
+ 	struct in6_addr addr_v6, prefix;
+ 	struct ipv6hdr *ip6h;
+ 	struct iphdr *iph;
+ 	struct tcpudphdr *pptr, _ports;
+-	struct foe_entry tmp;
+ 	u32 addr, protoff;
+ 
+ 	if (l2w) {
+ 		ip6h = ipv6_hdr(skb);
++		if (ip6h->nexthdr != IPPROTO_TCP && ip6h->nexthdr != IPPROTO_UDP)
++			return -1;
++		key->bfib1.udp = ip6h->nexthdr == IPPROTO_UDP;
+ 		if (mtk_ppe_get_xlat_v4_by_v6(&ip6h->daddr, &addr))
+ 			return -1;
+ 		protoff = IPV6_HDR_LEN;
+ 
+-		tmp.bfib1.pkt_type = IPV4_HNAPT;
+-		tmp.ipv4_hnapt.sip = ntohl(ip6h->saddr.s6_addr32[3]);
+-		tmp.ipv4_hnapt.dip = ntohl(addr);
++		key->bfib1.pkt_type = IPV4_HNAPT;
++		key->ipv4_hnapt.sip = ntohl(ip6h->saddr.s6_addr32[3]);
++		key->ipv4_hnapt.dip = ntohl(addr);
+ 	} else {
+ 		iph = ip_hdr(skb);
++		if (ip_is_fragment(iph) ||
++		    (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP))
++			return -1;
++		key->bfib1.udp = iph->protocol == IPPROTO_UDP;
+ 		if (mtk_ppe_get_xlat_v6_by_v4(&iph->saddr, &addr_v6, &prefix))
+ 			return -1;
+ 
+ 		protoff = iph->ihl * 4;
+ 
+-		tmp.bfib1.pkt_type = IPV6_5T_ROUTE;
+-		tmp.ipv6_5t_route.ipv6_sip0 = ntohl(addr_v6.s6_addr32[0]);
+-		tmp.ipv6_5t_route.ipv6_sip1 = ntohl(addr_v6.s6_addr32[1]);
+-		tmp.ipv6_5t_route.ipv6_sip2 = ntohl(addr_v6.s6_addr32[2]);
+-		tmp.ipv6_5t_route.ipv6_sip3 = ntohl(addr_v6.s6_addr32[3]);
+-		tmp.ipv6_5t_route.ipv6_dip0 = ntohl(prefix.s6_addr32[0]);
+-		tmp.ipv6_5t_route.ipv6_dip1 = ntohl(prefix.s6_addr32[1]);
+-		tmp.ipv6_5t_route.ipv6_dip2 = ntohl(prefix.s6_addr32[2]);
+-		tmp.ipv6_5t_route.ipv6_dip3 = ntohl(iph->daddr);
+-	}
+-
+-	pptr = skb_header_pointer(skb, protoff,
++		key->bfib1.pkt_type = IPV6_5T_ROUTE;
++		key->ipv6_5t_route.ipv6_sip0 = ntohl(addr_v6.s6_addr32[0]);
++		key->ipv6_5t_route.ipv6_sip1 = ntohl(addr_v6.s6_addr32[1]);
++		key->ipv6_5t_route.ipv6_sip2 = ntohl(addr_v6.s6_addr32[2]);
++		key->ipv6_5t_route.ipv6_sip3 = ntohl(addr_v6.s6_addr32[3]);
++		key->ipv6_5t_route.ipv6_dip0 = ntohl(prefix.s6_addr32[0]);
++		key->ipv6_5t_route.ipv6_dip1 = ntohl(prefix.s6_addr32[1]);
++		key->ipv6_5t_route.ipv6_dip2 = ntohl(prefix.s6_addr32[2]);
++		key->ipv6_5t_route.ipv6_dip3 = ntohl(iph->daddr);
++	}
++
++	pptr = skb_header_pointer(skb, skb_network_offset(skb) + protoff,
+ 				  sizeof(_ports), &_ports);
+ 	if (unlikely(!pptr))
+ 		return -1;
+ 
+ 	if (l2w) {
+-		tmp.ipv4_hnapt.sport = ntohs(pptr->src);
+-		tmp.ipv4_hnapt.dport = ntohs(pptr->dst);
++		key->ipv4_hnapt.sport = ntohs(pptr->src);
++		key->ipv4_hnapt.dport = ntohs(pptr->dst);
+ 	} else {
+-		tmp.ipv6_5t_route.sport = ntohs(pptr->src);
+-		tmp.ipv6_5t_route.dport = ntohs(pptr->dst);
+-	}
+-
+-	*hash = hnat_get_ppe_hash(&tmp);
++		key->ipv6_5t_route.sport = ntohs(pptr->src);
++		key->ipv6_5t_route.dport = ntohs(pptr->dst);
++	}
+ 
+ 	return 0;
+ }
+@@ -4171,8 +4188,7 @@
+ {
+ 	entry->bfib1.cah = 1;
+ 	entry->bfib1.ttl = 1;
+-	entry->bfib1.state = BIND;
+-	entry->bfib1.time_stamp = readl(hnat_priv->fe_base + 0x0010) & (0xFF);
++
+ 	if (l2w) {
+ 		entry->bfib1.pkt_type = IPV4_DSLITE;
+ 		entry->bfib1.udp = ipv6_hdr(skb)->nexthdr ==
+@@ -4272,35 +4288,20 @@
+ static int mtk_464xlat_fill_l2(struct foe_entry *entry, struct sk_buff *skb,
+ 			       const struct net_device *dev, bool l2w)
+ {
+-	const unsigned int *port_reg;
+-	int port_index;
+-	u16 sp_tag;
+-
+-	if (l2w)
+-		entry->ipv4_dslite.sp_tag = ETH_P_IP;
+-	else {
+-		if (IS_DSA_LAN(dev)) {
+-			port_reg = of_get_property(dev->dev.of_node,
+-						   "reg", NULL);
+-			if (unlikely(!port_reg))
+-				return -1;
+-
+-			port_index = be32_to_cpup(port_reg);
+-			sp_tag = BIT(port_index);
+-
+-			entry->bfib1.vlan_layer = 1;
+-			entry->bfib1.vpm = 0;
+-			entry->ipv6_6rd.sp_tag = sp_tag;
+-		} else
+-			entry->ipv6_6rd.sp_tag = ETH_P_IPV6;
+-	}
+-
+-	if (mtk_464xlat_fill_mac(entry, skb, dev, l2w))
++	struct net_device *conduit = (struct net_device *)dev;
++	int port = hnat_dsa_get_port(&conduit);
++	struct mtk_mac *mac = hnat_get_mac(conduit);
++
++	/* Match the fixed egress GMACs in mtk_464xlat_fill_info2(). */
++	if (!mac || mac->id != (l2w ? MTK_GMAC2_ID : MTK_GMAC1_ID))
+ 		return -1;
+ 
+-	return 0;
+-}
+-
++	entry->ipv6_6rd.sp_tag = l2w ? ETH_P_IP : ETH_P_IPV6;
++	if (port >= 0 && hnat_dsa_fill_stag(dev, entry, entry->ipv6_6rd.sp_tag, 0) < 0)
++		return -1;
++
++	return mtk_464xlat_fill_mac(entry, skb, dev, l2w);
++}
+ 
+ static int mtk_464xlat_fill_l3(struct foe_entry *entry, struct sk_buff *skb,
+ 			       struct foe_entry *foe, bool l2w)
+@@ -4315,9 +4316,10 @@
+ 
+ static int mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
+ {
+-	struct foe_entry *foe, entry = {};
+-	u32 hash;
++	struct foe_entry key = {}, entry = {}, *foe;
++	u32 base, ppe, hash;
+ 	bool l2w;
++	u8 pending;
+ 
+ 	if (skb->protocol == htons(ETH_P_IPV6))
+ 		l2w = true;
+@@ -4326,33 +4328,48 @@
+ 	else
+ 		return -1;
+ 
+-	if (mtk_464xlat_get_hash(skb, &hash, l2w))
++	if (mtk_464xlat_get_key(skb, &key, l2w))
+ 		return -1;
+ 
+-	if (hash >= hnat_priv->foe_etry_num)
++	/* The hardware hash is the base of a four-way bucket. A collision
++	 * on another PPE or a reused way must never overwrite a live flow.
++	 */
++	base = hnat_get_ppe_hash(&key);
++	for (ppe = 0; ppe < CFG_PPE_NUM; ppe++) {
++		for (hash = base; hash < base + 4; hash++) {
++			pending = READ_ONCE(xlat_pending[ppe][hash]);
++			if (!pending)
++				continue;
++#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
++			key.udib1.sp = pending - 1;
++#endif
++			foe = &hnat_priv->foe_table_cpu[ppe][hash];
++			if (foe->udib1.state == UNBIND && hnat_flow_entry_match(&key, foe))
++				goto found;
++		}
++	}
++	return -1;
++
++found:
++	mtk_464xlat_fill_info1(&entry, skb, l2w);
++#if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
++	entry.bfib1.sp = key.udib1.sp;
++#endif
++	if (mtk_464xlat_fill_l3(&entry, skb, &key, l2w))
+ 		return -1;
+-
+-	if (headroom[hash].crsn != HIT_UNBIND_RATE_REACH &&
+-	    !(hnat_priv->bind_threshold <= 1 &&
+-	      headroom[hash].crsn == HIT_UNBIND))
+-		return -1;
+-
+-	foe = &hnat_priv->foe_table_cpu[headroom_ppe(headroom[hash])][hash];
+-
+-	mtk_464xlat_fill_info1(&entry, skb, l2w);
+-
+-	if (mtk_464xlat_fill_l3(&entry, skb, foe, l2w))
+-		return -1;
+-
+ 	mtk_464xlat_fill_info2(&entry, l2w);
+-
+ 	if (mtk_464xlat_fill_l2(&entry, skb, out, l2w))
+ 		return -1;
+ 
+-	/* We must ensure all info has been updated before set to hw */
+-	wmb();
+-	memcpy(foe, &entry, sizeof(struct foe_entry));
+-
++	spin_lock_bh(&hnat_priv->entry_lock);
++	if (READ_ONCE(xlat_pending[ppe][hash]) != pending ||
++	    foe->udib1.state != UNBIND || !hnat_flow_entry_match(&key, foe)) {
++		spin_unlock_bh(&hnat_priv->entry_lock);
++		return -1;
++	}
++	WRITE_ONCE(xlat_pending[ppe][hash], 0);
++	hnat_foe_entry_commit(foe, &entry, BIND);
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 	return 0;
+ }
+ 
+@@ -4368,7 +4385,7 @@
+ 	const struct net_device *arp_dev = out;
+ 	bool is_virt_dev = false;
+ 
+-	if (xlat_toggle && !mtk_464xlat_post_process(skb, out))
++	if (xlat_toggle && skb_dst(skb) && !mtk_464xlat_post_process(skb, out))
+ 		return 0;
+ 
+ 	if (unlikely(!is_magic_tag_valid(skb)) || skb_hnat_alg(skb))
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/nf_hnat_mtk.h
+@@ -155,16 +155,6 @@
+ #define skb_hnat_ppe(skb)						\
+ 	(skb_hnat_ppe_id(skb) < CFG_PPE_NUM ? skb_hnat_ppe_id(skb) : 0)
+ 
+-#define headroom_iface(h) (h.iface)
+-#define headroom_ppe1(h)						\
+-		((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||		\
+-		 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
+-#define headroom_ppe2(h)						\
+-	((headroom_iface(h) == FOE_MAGIC_GE_LAN2 ||			\
+-	 headroom_iface(h) == FOE_MAGIC_WED2) && CFG_PPE_NUM == 3)
+-#define headroom_ppe(h) \
+-	(headroom_ppe2(h) ? 2 : (headroom_ppe1(h) ? 1 : 0))
+-
+ #define do_ext2ge_fast_try(dev, skb)						\
+ 	((skb_hnat_iface(skb) == FOE_MAGIC_EXT) && !is_from_extge(skb))
+ #define set_from_extge(skb) (HNAT_SKB_CB2(skb)->magic = 0x78786688)

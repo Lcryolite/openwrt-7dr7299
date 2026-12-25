@@ -112,7 +112,7 @@ function get_lan_names(endpoints) {
 	let ports = filter(endpoints, dev => sysnet.is_switch_port_on_gmac(dev, roots));
 	let gmacs = filter(endpoints, dev => index(roots, dev) >= 0);
 	let names = uniq([
-		...map(ports, dev => sysnet.get_switch_prefix(dev, roots) || dev),
+		...map(ports, dev => sysnet.get_switch_prefix(dev, ports) || dev),
 		...gmacs,
 	]);
 
@@ -197,7 +197,7 @@ if (length(lan_ports)) {
 log.info(`chosen: ppd = ${ppd_name || '(keep)'}, wan = ${wan_name || '(keep)'}, lan = ${lan_name}, lan2 = ${lan2_name}`);
 
 /* Rx PPD configuration:
- * - Active Ext devices + LAN endpoint -> first active bridge in the source zone.
+ * - Active Ext devices + LAN endpoint -> active source bridge on the selected GMAC.
  * - No target bridge -> detach Rx PPD.
  */
 const RX_PPD_NAME = "rxppd";
@@ -214,7 +214,11 @@ let rx_ppd_bridge = null;
 let lan_devs = fw4.get_active_zone_devices(zones[lan_zone_name], network.interface);
 if (length(ext_devs) && lan_name) {
 	for (let dev in lan_devs) {
-		if (sysnet.is_up(dev) && sysnet.is_bridge(dev)) {
+		if (!sysnet.is_up(dev) || !sysnet.is_bridge(dev))
+			continue;
+
+		let eps = sysnet.resolve_endpoints(dev, roots);
+		if (length(filter(eps, ep => sysnet.resolve_gmac_endpoint(ep, roots) == ppd_name))) {
 			rx_ppd_bridge = dev;
 			break;
 		}

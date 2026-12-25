@@ -1,0 +1,29 @@
+--- a/net/bridge/br_input.c
++++ b/net/bridge/br_input.c
+@@ -231,9 +231,13 @@
+ 
+ static void __br_handle_local_finish(struct sk_buff *skb)
+ {
+-	struct net_bridge_port *p = br_port_get_rcu(skb->dev);
++	/* The port may have left the bridge while netfilter held the skb. */
++	struct net_bridge_port *p = br_port_get_check_rcu(skb->dev);
+ 	u16 vid = 0;
+ 
++	if (!p)
++		return;
++
+ 	/* check if vlan is allowed, to avoid spoofing */
+ 	if ((p->flags & BR_LEARNING) &&
+ 	    nbp_state_should_learn(p) &&
+@@ -250,10 +254,7 @@
+  */
+ static int br_handle_local_finish(struct net *net, struct sock *sk, struct sk_buff *skb)
+ {
+-	struct net_bridge_port *p = br_port_get_rcu(skb->dev);
+-
+-	if (p->state != BR_STATE_DISABLED)
+-		__br_handle_local_finish(skb);
++	__br_handle_local_finish(skb);
+ 	kfree_skb(skb);
+ 
+ 	return 0;
