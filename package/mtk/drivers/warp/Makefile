@@ -6,13 +6,11 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
+# Upstream: https://github.com/chasey-dev/objs/releases/download/v1/warp_20250613-433271.tar.xz
+# Archive SHA-256: 6537088695c124135b695bf4ce6d4f9febecd3fb41889c4419de77780dca6488
+# WARP fixes 001-009 were authored and signed off by chasey-dev <ellenyoung0912@gmail.com>.
 PKG_NAME:=warp
-P4REV:=
-PKG_SOURCE_DATE:=2025-06-13
-PKG_SOURCE_VERSION:=433271
-PKG_SOURCE:=warp_20250613-433271.tar.xz
-PKG_SOURCE_URL:=https://github.com/chasey-dev/objs/releases/download/v1
-PKG_HASH:=6537088695c124135b695bf4ce6d4f9febecd3fb41889c4419de77780dca6488
+PKG_VERSION:=2025.06.13~433271
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 
 PKG_BUILD_PARALLEL:=1
@@ -33,8 +31,6 @@ PKG_CONFIG_DEPENDS:=$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),CONFIG_$(c)))
 
 include $(INCLUDE_DIR)/package.mk
 
-TAR_CMD=$(HOST_TAR) -C $(1)/.. $(TAR_OPTIONS)
-
 define KernelPackage/warp
   CATEGORY:=MTK Properties
   TITLE:=MTK warp driver
@@ -53,7 +49,6 @@ endef
 
 KCFLAGS += $(addprefix -Wno-error=,missing-prototypes missing-declarations)
 
-
 define Build/Compile
 	+$(MAKE) $(PKG_JOBS) -C "$(LINUX_DIR)" V=1 \
 		CROSS_COMPILE="$(TARGET_CROSS)" \
@@ -68,7 +63,7 @@ TARGET_CFLAGS += \
 	$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),-DCONFIG_$(c)=$(CONFIG_$c)))
 
 MAKE_FLAGS += \
-	$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),CONFIG_$(c)=$(CONFIG_$c))) 
+	$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_$c),CONFIG_$(c)=$(CONFIG_$c)))
 
 TARGET_CFLAGS += -DCONFIG_SUPPORT_OPENWRT
 MAKE_FLAGS += CONFIG_SUPPORT_OPENWRT=y
@@ -81,5 +76,3 @@ endef
 endif
 
 $(eval $(call KernelPackage,warp))
-
-

@@ -1,15 +1,13 @@
 include $(TOPDIR)/rules.mk
 
+# Upstream: https://github.com/chasey-dev/l1parser.git
+# Archive SHA-256: 2fdb0d7f29c3fbc53ae2af4b7a2399b8f2850a800299a934719304ae86ee2568
 PKG_NAME:=l1parser
+PKG_VERSION:=2025.12.11~$(call version_abbrev,081bb31211efc74594d25bfd1bb5811f3408a205)
 PKG_RELEASE:=1
 
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL=https://github.com/chasey-dev/l1parser.git
-PKG_SOURCE_DATE:=2025-12-11
-PKG_SOURCE_VERSION:=081bb31211efc74594d25bfd1bb5811f3408a205
-PKG_MIRROR_HASH:=2fdb0d7f29c3fbc53ae2af4b7a2399b8f2850a800299a934719304ae86ee2568
-
 PKG_LICENSE:=LGPL-2.1
+PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=chasey-dev <ellenyoung0912@gmail.com>
 
 include $(INCLUDE_DIR)/package.mk

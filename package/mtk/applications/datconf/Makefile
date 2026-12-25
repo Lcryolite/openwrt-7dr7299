@@ -7,11 +7,9 @@
 
 include $(TOPDIR)/rules.mk
 
+# Upstream: https://github.com/chasey-dev/objs/releases/download/v1/datconf-19d67f.tar.bz2
+# Archive SHA-256: 926e5da545170e17e7de452fa5bbc52959a772cebf21e3a8a78983b2ab798db1
 PKG_NAME:=datconf
-PKG_REVISION:=19d67f
-PKG_SOURCE:=$(PKG_NAME)-$(PKG_REVISION).tar.bz2
-PKG_SOURCE_URL:=https://github.com/chasey-dev/objs/releases/download/v1
-PKG_HASH:=926e5da545170e17e7de452fa5bbc52959a772cebf21e3a8a78983b2ab798db1
 PKG_RELEASE:=1
 PKG_USE_NINJA:=0
 
@@ -65,7 +63,6 @@ TARGET_LDFLAGS += -L$(STAGING_DIR)/usr/lib
 
 CMAKE_OPTIONS = \
         -DLUAPATH=/usr/lib/lua
-
 
 define Package/libkvcutil/install
 	$(INSTALL_DIR) $(1)/lib
