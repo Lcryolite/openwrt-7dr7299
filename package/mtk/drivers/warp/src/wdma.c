@@ -474,7 +474,8 @@ wdma_exit(struct platform_device *pdev, struct wdma_entry *wdma)
 {
 	if (wdma) {
 		/*remove ring & token buffer*/
-		wdma_ring_exit(wdma);
+		if (!((struct warp_entry *)wdma->warp)->dma_unsafe)
+			wdma_ring_exit(wdma);
 
 		iounmap((void *)wdma->base_addr);
 		memset(wdma, 0, sizeof(*wdma));

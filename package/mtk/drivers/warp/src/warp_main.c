@@ -182,7 +182,7 @@ warp_entry_release(struct warp_entry *warp)
 	/* The final heartbeat, SER thread and proc readers share the boot
 	 * mapping. All three have stopped by the time the client is released.
 	 */
-	if (warp->woif.wo_ctrl.cur_state == WO_STATE_HALT) {
+	if (!warp->dma_unsafe) {
 		warp_fwdl_clear(warp);
 		warp->woif.wo_ctrl.cur_state = WO_STATE_UNDEFINED;
 	}
@@ -410,6 +410,8 @@ warp_probe(struct platform_device *pdev)
 			    struct warp_entry, pdriver);
 	if (warp->pdev)
 		return -EBUSY;
+	if (warp->dma_unsafe)
+		return -EIO;
 	warp->pdev = pdev;
 
 	memset(&warp->wdma.res_ctrl, 0, sizeof(warp->wdma.res_ctrl));
@@ -527,6 +529,15 @@ warp_remove(struct platform_device *pdev)
 #ifdef WED_RX_HW_RRO_2_0
 	wo_proc_exit(warp);
 	wo_exep_proc_exit(warp);
+#ifdef CONFIG_WARP_V3
+	/* WO starts at probe. PCI init or an L1 restart can fail before
+	 * BUS_TRANS_FLAG_START, so the bus may never call wed_stop().
+	 * A failed stop was already retried before PCI queue teardown.
+	 * Never clear its interlock after that teardown retained DMA.
+	 */
+	if (!warp->dma_unsafe && warp->woif.wo_ctrl.cur_state != WO_STATE_HALT)
+		warp_ring_exit(wifi->hw.priv);
+#endif
 	woif_exit(&warp->woif);
 #endif
 	warp_disconnect_wifi(warp);
@@ -862,13 +873,14 @@ warp_cr_search(struct warp_entry *entry, u32 cr)
 /*
 *
 */
-static void
+static int
 warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 {
 #if defined(WED_RX_HW_RRO_3_0) || defined(WED_RX_HW_RRO_3_1)
 	struct wifi_hw *hw = &wifi->hw;
 	bool wifi_cap_rro_3_0 = hw->hw_cap & BIT(WIFI_HW_CAP_RRO_3_0);
 	bool wifi_cap_rro_3_1 = hw->hw_cap & BIT(WIFI_HW_CAP_RRO_3_1);
+	int ret;
 #endif
 
 #ifdef WED_TX_SUPPORT
@@ -889,13 +901,20 @@ warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 	warp_rx_bm_init_hw(wed, wifi);
 
 #if defined(WED_RX_HW_RRO_3_0) || defined(WED_RX_HW_RRO_3_1)
-	if (wifi_cap_rro_3_0 || wifi_cap_rro_3_1)
-		warp_rx_rro_data_ring_init_hw(wed, wifi);
+	if (wifi_cap_rro_3_0 || wifi_cap_rro_3_1) {
+		ret = warp_rx_rro_data_ring_init_hw(wed, wifi);
+		if (ret)
+			return ret;
+	}
 #endif
 #ifdef WED_RX_HW_RRO_3_0
 	if (wifi_cap_rro_3_0) {
-		warp_rx_rro_page_ring_init_hw(wed, wifi);
-		warp_rx_ind_cmd_init_hw(wed, wifi);
+		ret = warp_rx_rro_page_ring_init_hw(wed, wifi);
+		if (ret)
+			return ret;
+		ret = warp_rx_ind_cmd_init_hw(wed, wifi);
+		if (ret)
+			return ret;
 		warp_rx_page_bm_init_hw(wed, wifi);
 
 	}
@@ -910,7 +929,9 @@ warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 #ifdef WED_RX_HW_RRO_2_0
 	warp_rx_rro_init_hw(wed, wifi);
 #endif
-	warp_rx_route_qm_init_hw(wed, wifi);
+	return warp_rx_route_qm_init_hw(wed, wifi);
+#else
+	return 0;
 #endif
 }
 
@@ -1145,6 +1166,27 @@ warp_client_remove(void *priv_data)
 }
 EXPORT_SYMBOL(warp_client_remove);
 
+static void warp_free_pools(struct wed_entry *wed, struct wifi_entry *wifi)
+{
+#ifdef WED_HIF_TXD_SUPPORT
+	hif_txd_exit(wed);
+#endif
+#ifdef WED_DYNAMIC_RXBM_SUPPORT
+	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_RXBM))
+		unregist_ul_dybm_task(wed);
+#endif
+#ifdef WED_RX_HW_RRO_3_0
+	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))
+		wed_rx_page_bm_exit(wed);
+#endif
+#if defined(WED_RX_D_SUPPORT) && !defined(WED_BMU_SUPPORT)
+	wed_rx_bm_exit(wed);
+#endif
+#if defined(WED_HW_TX_SUPPORT) && !defined(WED_BMU_SUPPORT)
+	wed_txbm_exit(wed);
+#endif
+}
+
 /*
 *
 */
@@ -1162,6 +1204,12 @@ warp_ring_init(void *priv_data)
 		return -ENODEV;
 
 	guard(mutex)(&warp->ring_lock);
+#ifdef CONFIG_WARP_V3
+	if (warp->dma_unsafe || warp->woif.wo_ctrl.cur_state != WO_STATE_ENABLE)
+		return -EIO;
+	if (warp->eint_enabled)
+		return -EBUSY;
+#endif
 #ifdef WED_INTER_AGENT_SUPPORT
 	warp_dbg(WARP_DBG_INF, "%s(): wed:%p, wdma:%p, wifi:%p\n", __func__, wed, wdma,
 		 wifi);
@@ -1215,7 +1263,11 @@ warp_ring_init(void *priv_data)
 	/* Publish only fully populated pools to WED. */
 	dma_wmb();
 	/*hw setting for wed enable*/
-	warp_wpdma_ring_init_hw(wed, wifi);
+	ret = warp_wpdma_ring_init_hw(wed, wifi);
+	if (ret) {
+		dev_err(&warp->pdev->dev, "WED ring initialization failed (%d)\n", ret);
+		goto end;
+	}
 #endif
 #if defined(WED_RX_D_SUPPORT) && defined(WED_RX_HW_RRO_2_0)
 	/* WO replies on CCIF. Keep the data IRQs masked until it accepts
@@ -1245,24 +1297,8 @@ warp_ring_init(void *priv_data)
 #endif
 	return 0;
 end:
-	warp_reset_hw(wed, WARP_RESET_INTERFACE);
-#ifdef WED_HIF_TXD_SUPPORT
-	hif_txd_exit(wed);
-#endif
-#ifdef WED_DYNAMIC_RXBM_SUPPORT
-	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_RXBM))
-		unregist_ul_dybm_task(wed);
-#endif
-#ifdef WED_RX_HW_RRO_3_0
-	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))
-		wed_rx_page_bm_exit(wed);
-#endif
-#if defined(WED_RX_D_SUPPORT) && !defined(WED_BMU_SUPPORT)
-	wed_rx_bm_exit(wed);
-#endif
-#if defined(WED_HW_TX_SUPPORT) && !defined(WED_BMU_SUPPORT)
-	wed_txbm_exit(wed);
-#endif
+	if (!warp_reset_hw(wed, WARP_RESET_INTERFACE))
+		warp_free_pools(wed, wifi);
 	return ret;
 }
 EXPORT_SYMBOL(warp_ring_init);
@@ -1299,29 +1335,8 @@ warp_ring_exit(void *priv_data)
 	warp_stop_eint(warp);
 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
 			false, bus->pcie_ints_offset, warp->idx);
-	warp_reset_hw(wed, WARP_RESET_INTERFACE);
-
-#ifdef WED_HIF_TXD_SUPPORT
-	hif_txd_exit(wed);
-#endif
-#ifdef WED_HW_TX_SUPPORT
-#ifndef WED_BMU_SUPPORT
-	wed_txbm_exit(wed);
-#endif
-#endif
-#ifdef WED_RX_D_SUPPORT
-#ifndef WED_BMU_SUPPORT
-	wed_rx_bm_exit(wed);
-#endif
-#ifdef WED_RX_HW_RRO_3_0
-	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))
-		wed_rx_page_bm_exit(wed);
-#endif
-#ifdef WED_DYNAMIC_RXBM_SUPPORT
-	if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_RXBM))
-		unregist_ul_dybm_task(wed);
-#endif /* WED_DYNAMIC_RXBM_SUPPORT */
-#endif /* WED_RX_D_SUPPORT */
+	if (!warp_reset_hw(wed, WARP_RESET_INTERFACE))
+		warp_free_pools(wed, wifi);
 #endif /* WED_INTER_AGENT_SUPPORT */
 }
 EXPORT_SYMBOL(warp_ring_exit);
@@ -1415,6 +1430,11 @@ warp_dma_handler(void *priv_data, int dma_cfg)
 
 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d\n", __func__, dma_cfg);
 #ifdef CONFIG_WARP_V3
+	guard(mutex)(&warp->ring_lock);
+	if (dma_cfg != WARP_DMA_DISABLE &&
+	    (!warp->eint_enabled || warp->dma_unsafe ||
+	     warp->woif.wo_ctrl.cur_state != WO_STATE_ENABLE))
+		return -EIO;
 	return warp_dma_ctrl_hw(&warp->wed, dma_cfg);
 #else
 	warp_dma_ctrl_hw(&warp->wed, dma_cfg);
@@ -1435,6 +1455,12 @@ warp_dma_handler_after_fwdl(void *priv_data, int dma_cfg)
 		return;
 
 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d after FWDL\n", __func__, dma_cfg);
+#ifdef CONFIG_WARP_V3
+	guard(mutex)(&warp->ring_lock);
+	if (!warp->eint_enabled || warp->dma_unsafe ||
+	    warp->woif.wo_ctrl.cur_state != WO_STATE_ENABLE)
+		return;
+#endif
 	warp_dma_ctrl_hw_after_fwdl(&warp->wed, dma_cfg);
 #endif
 }
@@ -1455,10 +1481,13 @@ warp_reset_handler(void *priv_data, u32 ser_status)
 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
 		return -EINVAL;
 
+	guard(mutex)(&warp->ring_lock);
+#ifdef CONFIG_WARP_V3
+	if (warp->dma_unsafe || !warp->eint_enabled)
+		return -EIO;
+#endif
 	switch (ser_status) {
 	case WIFI_ERR_RECOV_STOP_PDMA0: {
-		guard(mutex)(&warp->ring_lock);
-
 		warp_stop_eint(warp);
 		ret = warp_reset_hw(wed, WARP_RESET_IDX_ONLY);
 		if (ret) {
@@ -1467,28 +1496,27 @@ warp_reset_handler(void *priv_data, u32 ser_status)
 			ret = warp_reset_hw(wed, WARP_RESET_IDX_MODULE);
 		}
 
+#ifdef CONFIG_WARP_V3
+		/* WFDMA can still own WED descriptors after a successful L1. */
+		if (wifi->ops->stop_dma && wifi->ops->stop_dma(priv_data))
+			ret = -EIO;
+		if (ret) {
+			/* DMA is not confirmed idle. Do not rewrite the live
+			 * descriptors. A full stop requires a fresh WO probe.
+			 */
+			if (!warp_reset_hw(wed, WARP_RESET_INTERFACE))
+				warp_free_pools(wed, wifi);
+			return ret;
+		}
+#endif
 		wed_tx_ring_reset(wed);
-#ifdef WED_HIF_TXD_SUPPORT
-		hif_txd_exit(wed);
-#endif
-#ifdef WED_HW_TX_SUPPORT
-#ifndef WED_BMU_SUPPORT
-		wed_txbm_exit(wed);
-#endif
-#endif
 #ifdef WED_RX_D_SUPPORT
 #ifdef WED_RX_HW_RRO_2_0
 		wed_rx_ring_reset(wed);
 #endif
 		wdma_tx_ring_reset(wdma);
-#ifndef WED_BMU_SUPPORT
-		wed_rx_bm_exit(wed);
 #endif
-#ifdef WED_RX_HW_RRO_3_0
-		if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))
-			wed_rx_page_bm_exit(wed);
-#endif
-#endif
+		warp_free_pools(wed, wifi);
 		break;
 	}
 
@@ -1497,6 +1525,10 @@ warp_reset_handler(void *priv_data, u32 ser_status)
 		break;
 
 	case WIFI_ETH_ERR_START_WED_RX_TRAFFIC:
+#ifdef CONFIG_WARP_V3
+		if (warp->woif.wo_ctrl.cur_state != WO_STATE_ENABLE)
+			return -EIO;
+#endif
 		warp_restore_hw(wed, wdma, WARP_RESTORE_RX_TRAFFIC);
 		break;
 

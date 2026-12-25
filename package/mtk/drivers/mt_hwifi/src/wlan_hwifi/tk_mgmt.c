@@ -1157,10 +1157,24 @@ mtk_rx_tk_mgmt_exit(struct mtk_hw_dev *dev)
 	mtk_idrm_exit(&tk->base);
 }
 
+/* All HIFs on a radio share the token tables. */
+static bool mtk_tk_dma_unsafe(struct mtk_hw_dev *dev)
+{
+	struct mtk_bus_trans *trans;
+
+	for (trans = dev->bus_trans; trans; trans = trans->next)
+		if (mtk_bus_dma_unsafe(trans))
+			return true;
+	return false;
+}
+
 int
 mtk_tk_init(struct mtk_hw_dev *dev)
 {
 	int ret;
+
+	if (mtk_tk_dma_unsafe(dev))
+		return -EIO;
 
 	ret = mtk_tx_tk_init(dev);
 	if (ret) {
@@ -1204,6 +1218,10 @@ err_tx_tk_init:
 void
 mtk_tk_exit(struct mtk_hw_dev *dev)
 {
+	/* The hardware can still own TX descriptors, skbs and RX pages. */
+	if (mtk_tk_dma_unsafe(dev))
+		return;
+
 	mtk_tx_tk_exit(dev);
 	mtk_tx_tk_bmc_exit(dev);
 	mtk_rx_tk_exit(dev);

@@ -244,7 +244,7 @@ pci_dma_tx_free_cb(struct pci_trans *trans, struct pci_tx_queue *txq, u8 txn)
 
 		kfree(q->cb);
 
-		if (desc->alloc_va)
+		if (desc->alloc_va && !mtk_bus_dma_unsafe(&trans->parent))
 			dma_free_coherent(to_device(trans), desc->alloc_size,
 				desc->alloc_va, desc->alloc_pa);
 	}
@@ -446,7 +446,7 @@ pci_dma_rx_free_cb(struct pci_trans *trans, struct pci_rx_queue *rxq, u8 rxn)
 
 		kfree(q->cb);
 
-		if (desc->alloc_va)
+		if (desc->alloc_va && !mtk_bus_dma_unsafe(&trans->parent))
 			dma_free_coherent(to_device(trans), desc->alloc_size,
 				desc->alloc_va, desc->alloc_pa);
 	}
@@ -909,7 +909,7 @@ pci_dma_exit_rx_event_queue(
 
 	for (i = 0 ; i < q_sz; i++) {
 		cb = &q->cb[i];
-		if (cb->pkt) {
+		if (cb->pkt && !mtk_bus_dma_unsafe(&trans->parent)) {
 			dma_unmap_single(to_device(trans),
 			cb->dma_buf.alloc_pa,
 			cb->dma_buf.alloc_size, DMA_FROM_DEVICE);
@@ -940,7 +940,8 @@ pci_dma_exit_rx_data_queue(
 		cb = &q->cb[i];
 		if (cb->pkt) {
 			if (q->q_attr != Q_RX_DATA_MSDU_PG &&
-			    !test_bit(RQ_FLAG_RX_DATA_TKID, &rq->rq_flags)) {
+			    !test_bit(RQ_FLAG_RX_DATA_TKID, &rq->rq_flags) &&
+			    !mtk_bus_dma_unsafe(&trans->parent)) {
 				dma_unmap_single(to_device(trans), cb->dma_buf.alloc_pa,
 						cb->dma_buf.alloc_size, DMA_FROM_DEVICE);
 				put_page(virt_to_head_page(cb->pkt));
@@ -1939,7 +1940,8 @@ pci_dma_sw_exit_tx_queue(struct pci_trans *trans)
 			continue;
 
 		pci_dma_queue_napi_exit(trans, (struct pci_queue *)tq);
-		pci_dma_exit_tx_queue(trans, tq);
+		if (!test_bit(BUS_TRANS_FLAG_PCI_DMA_UNSAFE, &trans->parent.flag))
+			pci_dma_exit_tx_queue(trans, tq);
 	}
 }
 
@@ -2371,7 +2373,17 @@ pci_dma_stop(void *hw)
 {
 	struct pci_trans *trans = to_pci_trans(hw);
 
-	pci_chip_dma_disable(trans);
+	/* WED and PCI have independent DMA engines. Retry the bounded
+	 * HIF idle poll once before permanently retaining these queues.
+	 */
+	if (pci_chip_dma_disable(trans) && pci_chip_dma_disable(trans)) {
+		struct mtk_hw_dev *dev = to_hw_dev(hw);
+
+		set_bit(BUS_TRANS_FLAG_PCI_DMA_UNSAFE, &trans->parent.flag);
+		if (test_bit(HWIFI_STATE_RESET, &dev->state))
+			set_bit(HWIFI_STATE_RESET_FAILED, &dev->state);
+		dev_err(dev->dev, "PCI DMA did not stop, retaining DMA buffers\n");
+	}
 }
 
 static int
@@ -2402,7 +2414,9 @@ pci_dma_exit_device(void *hw)
 {
 	struct pci_trans *trans = to_pci_trans(hw);
 
-	pci_dma_hw_exit_device(trans);
+	/* Do not rewrite live ring indices. IRQ and NAPI still need draining. */
+	if (!mtk_bus_dma_unsafe(&trans->parent))
+		pci_dma_hw_exit_device(trans);
 	pci_dma_sw_exit_device(trans);
 }
 

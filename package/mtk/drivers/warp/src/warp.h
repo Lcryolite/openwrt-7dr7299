@@ -78,6 +78,7 @@ struct warp_entry {
 	void *proc_rro;
 	struct mutex ring_lock;
 	bool eint_enabled;
+	bool dma_unsafe; /* Interface reset failed. Do not reuse the rings. */
 };
 
 struct warp_ctrl {

@@ -423,7 +423,27 @@ wed_fbuf_v1_init(u8 *fbuf, dma_addr_t pkt_pa, u32 tkid, u8 src)
 		fmac_hif_txd_v1_init(fbuf, pkt_pa, tkid, src);
 }
 
+static void wed_set_dma_unsafe(void *hw, bool unsafe)
+{
+	struct mtk_bus_trans *trans = to_bus_trans(hw);
+
+	assign_bit(BUS_TRANS_FLAG_WED_DMA_UNSAFE, &trans->flag, unsafe);
+}
+
+static int wed_stop_dma(void *hw)
+{
+	struct wed_trans *trans = to_wed_trans(hw);
+
+	/* A ring startup rollback can reach WARP before PCI was started. */
+	if (xchg(&trans->stop_pending, false) && trans->dma_ops->stop)
+		trans->dma_ops->stop(hw);
+	return test_bit(BUS_TRANS_FLAG_PCI_DMA_UNSAFE, &to_bus_trans(hw)->flag) ?
+		-EIO : 0;
+}
+
 static struct wifi_ops wed_ops = {
+	.stop_dma = wed_stop_dma,
+	.set_dma_unsafe = wed_set_dma_unsafe,
 	.config_atc = wed_config_atc,
 	.fbuf_init = wed_fbuf_init,
 	.txinfo_wrapper = wed_txinfo_wrapper,
@@ -968,6 +988,8 @@ wed_preinit_device(void *hw)
 	/* Reuse the registered client only for the duration of L1 recovery. */
 	if (!test_bit(HWIFI_STATE_RESET, &dev->state))
 		wed_remove_client(hw);
+	if (mtk_bus_dma_unsafe(to_bus_trans(hw)))
+		return -EIO;
 	return trans->dma_ops->preinit_device(hw);
 }
 
@@ -1110,9 +1132,16 @@ wed_exit_device(void *hw)
 	 */
 	if (trans->irq)
 		synchronize_irq(trans->irq);
+	/* Retry before releasing PCI buffers, but leave WED mapped until
+	 * PCI IRQ and NAPI have stopped accessing the register proxy.
+	 */
+	if (trans->enable && test_bit(BUS_TRANS_FLAG_WED_DMA_UNSAFE,
+				      &to_bus_trans(hw)->flag))
+		warp_ring_exit(hw);
 	trans->dma_ops->exit_device(hw);
 
-	if (!test_bit(HWIFI_STATE_RESET, &dev->state))
+	if (!test_bit(HWIFI_STATE_RESET, &dev->state) ||
+	    mtk_bus_dma_unsafe(to_bus_trans(hw)))
 		wed_remove_client(hw);
 }
 
@@ -1344,6 +1373,8 @@ wed_stop(void *hw)
 	struct wed_trans *trans = to_wed_trans(hw);
 	struct mtk_hw_dev *dev = to_hw_dev(trans);
 
+	/* WARP v3 stops PCI after quiescing WED, before touching shared rings. */
+	WRITE_ONCE(trans->stop_pending, true);
 	if (trans->enable) {
 		if (!test_bit(HWIFI_STATE_RESET, &dev->state)) {
 			if (warp_dma_handler(hw, WARP_DMA_DISABLE))
@@ -1359,8 +1390,8 @@ wed_stop(void *hw)
 		}
 	}
 
-	if (trans->dma_ops->stop)
-		trans->dma_ops->stop(hw);
+	/* PCI-only and early error paths did not call back into the bus. */
+	wed_stop_dma(hw);
 }
 
 static int

@@ -84,6 +84,7 @@ struct wed_trans {
 	u32 bus_type;
 	u32 irq;
 	bool enable;
+	bool stop_pending;
 	u8 wed_ver;
 	u8 wed_sub_ver;
 	const struct mtk_bus_io_ops *io_ops;

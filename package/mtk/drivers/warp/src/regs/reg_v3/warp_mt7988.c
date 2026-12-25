@@ -38,7 +38,6 @@
 #define WOCPU_MCUSYS_HS_BASE_ADDR			0x15195000
 #define WOCPU_MCUSYS_OFFSET					0x100000
 #define WOCPU_WHOLE_MCUSYS_RESET_MASK 		0x7
-#define WOCPU_WO_MCUSYS_RESET_MASK 			0x20
 
 #define WOCPU_MCU_PERIPHERAL_RESET_ADDR 	0x1503100C
 
@@ -72,22 +71,24 @@ warp_bus_msi_set(struct warp_entry *warp, struct warp_bus *bus, u8 enable)
 /*
 *
 */
-void
-warp_wo_reset(u8 wed_idx)
+int
+warp_wo_reset(struct warp_entry *warp)
 {
-	struct warp_entry *warp = warp_entry_get_by_idx(wed_idx);
-	struct warp_fwdl_ctrl *ctrl;
+	struct warp_fwdl_ctrl *ctrl = &warp->woif.fwdl_ctrl;
 	u32 value;
 
-	if (WARN_ON_ONCE(!warp || !warp->woif.fwdl_ctrl.boot_setting.base_addr))
-		return;
-
-	ctrl = &warp->woif.fwdl_ctrl;
+	/* The boot window is indexed by WED. Keep this core in reset,
+	 * flushing the posted write before any firmware DMA is released.
+	 */
+	if (!ctrl->boot_setting.base_addr)
+		return -ENODEV;
+	warp_fwdl_reset(ctrl, false, warp->idx);
 	fwdl_io_read32(ctrl, WOX_MCU_CFG_LS_WOX_MCU_CFG_WO0_WO1_OFFSET, &value);
-	fwdl_io_write32(ctrl, WOX_MCU_CFG_LS_WOX_MCU_CFG_WO0_WO1_OFFSET,
-			value | WOCPU_WO_MCUSYS_RESET_MASK);
-	fwdl_io_write32(ctrl, WOX_MCU_CFG_LS_WOX_MCU_CFG_WO0_WO1_OFFSET,
-			value & ~WOCPU_WO_MCUSYS_RESET_MASK);
+	if (value & WOX_MCU_CFG_LS_WOX_MCU_CFG_WO0_WO1_WOX_CPU_RSTB_MASK) {
+		dev_err(&warp->pdev->dev, "WO%u CPU reset readback failed\n", warp->idx);
+		return -EIO;
+	}
+	return 0;
 }
 
 /*
@@ -264,7 +265,8 @@ warp_fwdl_reset(struct warp_fwdl_ctrl *ctrl, bool en, u8 wed_idx)
 	u32 value = 0;
 
 	/* clear UART_DBG_STOP before WOCPU software reset release */
-	fwdl_io_write32(ctrl, WOX_MCU_CFG_LS_WOX_MCCR_CLR_OFFSET, 0xc00);
+	if (en)
+		fwdl_io_write32(ctrl, WOX_MCU_CFG_LS_WOX_MCCR_CLR_OFFSET, 0xc00);
 
 	fwdl_io_read32(ctrl, WOX_MCU_CFG_LS_WOX_MCU_CFG_WO0_WO1_OFFSET, &value);
 	if (en)

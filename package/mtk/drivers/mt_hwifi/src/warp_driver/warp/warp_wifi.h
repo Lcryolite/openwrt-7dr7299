@@ -200,6 +200,8 @@ struct wifi_ops {
 	void (*hb_check_notify)(void *priv_data);
 	void (*fbuf_v1_init)(u8 *fbuf, dma_addr_t pkt_pa, u32 tkid, u8 src);
 	void (*set_attach)(void *priv_data, bool enable);
+	void (*set_dma_unsafe)(void *priv_data, bool unsafe);
+	int (*stop_dma)(void *priv_data);
 };
 
 enum {

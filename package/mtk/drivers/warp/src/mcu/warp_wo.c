@@ -563,7 +563,6 @@ static void woif_bus_exit(struct woif_entry *woif)
 	WRITE_ONCE(bus->stopping, true);
 	spin_unlock_bh(&bus->tx_ring.lock);
 	bus->exit(bus);
-	bus_ring_exit(bus);
 }
 
 int woif_bus_tx(u8 idx, u8 *msg, u32 msg_len)
@@ -791,7 +790,7 @@ int32_t woif_init(struct warp_entry *warp, struct warp_bus *bus)
 
 	if (ret) {
 		ctrl->status = WO_FWDL_FAIL;
-		woif_bus_exit(woif);
+		woif_exit(woif);
 		return ret < 0 ? ret : -EIO;
 	}
 
@@ -806,7 +805,15 @@ int32_t woif_init(struct warp_entry *warp, struct warp_bus *bus)
 
 void woif_exit(struct woif_entry *woif)
 {
+	struct warp_entry *warp = container_of(woif, struct warp_entry, woif);
+
 	woif_bus_exit(woif);
+	/* IRQ and tasklet are drained. A WO that did not enter reset can
+	 * still DMA to its CCIF rings and exception log.
+	 */
+	if (warp->dma_unsafe && woif->wo_ctrl.cur_state != WO_STATE_HALT)
+		return;
+	bus_ring_exit(&woif->bus);
 	if (woif->fwdl_ctrl.status == WO_FWDL_FAIL) {
 		warp_dbg(WARP_DBG_OFF, "%s WO FWDL fail:(status:%d):\n", __func__, WO_FWDL_FAIL);
 	}

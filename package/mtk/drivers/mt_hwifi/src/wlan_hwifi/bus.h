@@ -309,6 +309,8 @@ enum {
 	BUS_TRANS_FLAG_TX_OFFLOAD,
 	BUS_TRANS_FLAG_RX_OFFLOAD,
 	BUS_TRANS_FLAG_PREPARED,
+	BUS_TRANS_FLAG_WED_DMA_UNSAFE,
+	BUS_TRANS_FLAG_PCI_DMA_UNSAFE,
 	BUS_TRANS_MAX,
 };
 
@@ -479,6 +481,12 @@ struct mtk_bus_desc {
 #define to_flags(_trans) (&((struct mtk_bus_trans *) _trans)->flags)
 #define to_bus_trans(_bus) ((struct mtk_bus_trans *) _bus)
 #define to_bus_trans_dp(_bus) (*((struct mtk_bus_trans **) _bus))
+
+static inline bool mtk_bus_dma_unsafe(struct mtk_bus_trans *trans)
+{
+	return test_bit(BUS_TRANS_FLAG_WED_DMA_UNSAFE, &trans->flag) ||
+	       test_bit(BUS_TRANS_FLAG_PCI_DMA_UNSAFE, &trans->flag);
+}
 
 static inline void
 dbg_bus_tx_inc(struct mtk_bus_trans *trans)

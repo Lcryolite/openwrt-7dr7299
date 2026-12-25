@@ -75,6 +75,15 @@ static int warp_fwdl_ctrl_init_mcu_mode(struct warp_fwdl_ctrl *ctrl, u8 wed_idx)
 	}
 
 	ret = get_region_info(&ctrl->boot_setting, WOCPU_BOOT_DEV_NODE, wed_idx);
+#ifdef CONFIG_WARP_V3
+	/* Each MT7988 WO has its own 4 KiB boot window. Never drive a
+	 * neighbouring CPU's reset if the DT ranges are out of order.
+	 */
+	if (!ret && (wed_idx >= WARP_WED_NUM ||
+		     ctrl->boot_setting.base_addr_pa != 0x15194000 + wed_idx * 0x100000 ||
+		     ctrl->boot_setting.size < 0x1000))
+		return -EINVAL;
+#endif
 	if (ret)
 		warp_dbg(WARP_DBG_OFF, "WOCPU_BOOT_DEV_NODE fail\n");
 
@@ -90,8 +99,7 @@ static int warp_fwdl_ctrl_init_host_mode(struct warp_fwdl_ctrl *ctrl, u8 wed_idx
 static int warp_fwdl_write_wed_idx_mcu_mode(struct warp_fwdl_ctrl *ctrl,
 		struct wed_entry *wed, u8 wed_idx)
 {
-	warp_dummy_cr_set(wed, WED_DUMMY_CR_FWDL, wed_idx + 1);
-	return 0;
+	return warp_dummy_cr_set(wed, WED_DUMMY_CR_FWDL, wed_idx + 1);
 }
 
 static int warp_fwdl_write_wed_idx_host_mode(struct warp_fwdl_ctrl *ctrl,
@@ -233,9 +241,12 @@ static int warp_fwdl_ready_check_mcu_mode(struct warp_fwdl_ctrl *ctrl,
 {
 	unsigned long timeout = jiffies + FW_DL_TIMEOUT;
 	u32 v;
+	int ret;
 
 	do {
-		warp_dummy_cr_get(wed, WED_DUMMY_CR_FWDL, &v);
+		ret = warp_dummy_cr_get(wed, WED_DUMMY_CR_FWDL, &v);
+		if (ret)
+			return ret;
 		if (!v)
 			return 0;
 		usleep_range(100, 200);
@@ -358,6 +369,12 @@ int warp_fwdl(struct warp_entry *warp)
 	ret = fwdl_ops->fwdl_ready_check(ctrl, &warp->wed);
 	if (ret != 0) {
 		warp_dbg(WARP_DBG_ERR, "%s(): fwdl_ready_check fail\n", __func__);
+#ifdef CONFIG_WARP_V3
+		if (fwdl_ops == &mcu_mode_fwdl_ops && warp_wo_reset(warp)) {
+			warp->dma_unsafe = true;
+			ret = -EIO;
+		}
+#endif
 		goto end;
 	}
 end:

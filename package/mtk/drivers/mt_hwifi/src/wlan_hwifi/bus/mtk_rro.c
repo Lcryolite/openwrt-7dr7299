@@ -1643,9 +1643,11 @@ static void rro_exit_msdu_page_hash(struct pci_trans *trans)
 
 	list_for_each_entry_safe(pg, next, &pages, list) {
 		list_del(&pg->list);
-		dma_unmap_single(to_device(trans), pg->pa,
-				 sizeof(struct msdu_info_page), DMA_FROM_DEVICE);
-		page_frag_free(pg->pkt);
+		if (!mtk_bus_dma_unsafe(&trans->parent)) {
+			dma_unmap_single(to_device(trans), pg->pa,
+					 sizeof(struct msdu_info_page), DMA_FROM_DEVICE);
+			page_frag_free(pg->pkt);
+		}
 		kfree(pg);
 	}
 }
@@ -1768,7 +1770,8 @@ int rro_sw_exit(struct pci_trans *trans)
 #endif
 	rro_exit_dbg(trans);
 	rro_exit_msdu_page_hash(trans);
-	rro_exit_ddr(trans);
+	if (!mtk_bus_dma_unsafe(&trans->parent))
+		rro_exit_ddr(trans);
 	return 0;
 }
 

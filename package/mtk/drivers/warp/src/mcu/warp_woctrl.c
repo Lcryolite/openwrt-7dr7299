@@ -175,6 +175,7 @@ static int warp_woctrl_wakeup_wo(struct warp_entry *warp, u8 state)
 #endif /* (WED_HWRRO_MODE == WED_HWRRO_MODE_WOCPU) */
 }
 
+#ifndef CONFIG_WARP_V3
 static int warp_woctrl_reset_wocpu(struct warp_entry *warp)
 {
 	struct device_node *node;
@@ -203,14 +204,13 @@ static int warp_woctrl_reset_wocpu(struct warp_entry *warp)
 	deassert = reset_control_deassert(rst);
 	if (!ret)
 		ret = deassert;
-#ifndef CONFIG_WARP_V3
 	if (!ret)
 		warp_fwdl_clear(warp);
-#endif
 put:
 	reset_control_put(rst);
 	return ret;
 }
+#endif
 
 static int warp_woctrl_enter_disable_state(struct warp_entry *warp)
 {
@@ -263,7 +263,14 @@ static int warp_woctrl_enter_halt_state(struct warp_entry *warp)
 	else
 		return -EINVAL;
 
+#ifdef CONFIG_WARP_V3
+	/* MT7988 has one shared DLM reset. reset_interface() uses CPU_RSTB
+	 * in this WO's boot window after the final heartbeat check.
+	 */
+	return ret;
+#else
 	return ret ?: warp_woctrl_reset_wocpu(warp);
+#endif
 }
 
 static int warp_woctrl_enter_gating_state(struct warp_entry *warp)

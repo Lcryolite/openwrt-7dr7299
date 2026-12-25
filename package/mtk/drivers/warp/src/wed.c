@@ -1346,6 +1346,8 @@ void
 wed_exit(struct platform_device *pdev, struct wed_entry *wed)
 {
 	wed_ser_exit(wed);
+	if (((struct warp_entry *)wed->warp)->dma_unsafe)
+		goto unmap;
 #ifdef WED_TX_SUPPORT
 	wed_ring_exit(wed);
 #endif
@@ -1361,7 +1363,7 @@ wed_exit(struct platform_device *pdev, struct wed_entry *wed)
 		unregist_dl_dybm_task(wed);
 #endif	/* WED_DYNAMIC_TXBM_SUPPORT */
 
-	/*assign to pdev*/
+unmap:
 	devm_iounmap(&pdev->dev, (void *)wed->base_addr);
 	memset(wed, 0, sizeof(*wed));
 }

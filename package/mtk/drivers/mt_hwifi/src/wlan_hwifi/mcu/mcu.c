@@ -61,6 +61,9 @@ static int
 mcu_write_back_resp(struct mtk_mcu_resp *rx_info, struct mtk_mcu_resp *resp)
 {
 	if (resp && resp->rx_data) {
+		/* rx_len is the caller's buffer capacity until a reply is copied. */
+		if (rx_info->rx_len < 0 || rx_info->rx_len > resp->rx_len)
+			return -EMSGSIZE;
 		resp->rx_len = rx_info->rx_len;
 		resp->seq = rx_info->seq;
 		memcpy(resp->rx_data, rx_info->rx_data, rx_info->rx_len);
@@ -91,17 +94,14 @@ mcu_parse_response(struct mtk_hw_dev *dev,
 		return -EAGAIN;
 
 	result = (struct uni_event_cmd_result *)rx_info.rx_data;
-	if (result &&
-		mcu_txblk->uni_cmd &&
-		mcu_txblk->action == MCU_ACT_SET &&
-		mcu_txblk->ack &&
-		mcu_txblk->cmd != result->cid)
-		return -EAGAIN;
+	if (mcu_txblk->uni_cmd && mcu_txblk->action == MCU_ACT_SET && mcu_txblk->ack) {
+		if (!result || rx_info.rx_len < (int)sizeof(result->cid))
+			return -EPROTO;
+		if (mcu_txblk->cmd != le16_to_cpu(result->cid))
+			return -EAGAIN;
+	}
 
-	if (mcu_write_back_resp(&rx_info, mcu_txblk->resp))
-		return -EINVAL;
-
-	return ret;
+	return mcu_write_back_resp(&rx_info, mcu_txblk->resp);
 }
 
 static int
@@ -230,16 +230,24 @@ _mcu_rx_event(struct mtk_hw_dev *dev, struct mtk_mcu_entry *mcu_entry, struct sk
 int
 mtk_mcu_rx_event(struct mtk_hw_dev *dev, struct sk_buff *skb, u32 mcu_type)
 {
-	int ret;
+	int ret = -EINVAL;
 	struct mtk_mcu_entry *mcu_entry = mcu_get_entry_by_type(&dev->mcu_ctrl, mcu_type);
 	struct mtk_mcu_rx_data rx_data = {0};
 
 	if (!mcu_entry || mcu_entry->state == MCU_STATE_NONE)
-		return -EINVAL;
+		goto drop;
+
+	/* Both RX callbacks and response parsing access the payload directly. */
+	if (skb->len < mcu_entry->rx_ignore_sz + mcu_entry->mcu_rxd_sz) {
+		ret = -EMSGSIZE;
+		goto drop;
+	}
+	ret = skb_linearize(skb);
+	if (ret)
+		goto drop;
 
 	skb_pull(skb, mcu_entry->rx_ignore_sz);
 	rx_data.skb = skb;
-
 
 	/* unsolicited event */
 	ret = mcu_entry->ops->rx(dev, mcu_entry, &rx_data);
@@ -248,6 +256,10 @@ mtk_mcu_rx_event(struct mtk_hw_dev *dev, struct sk_buff *skb, u32 mcu_type)
 	if (ret)
 		_mcu_rx_event(dev, mcu_entry, skb);
 	return 0;
+
+drop:
+	dev_kfree_skb(skb);
+	return ret;
 }
 
 static int
