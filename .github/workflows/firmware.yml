@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   firmware:
+    if: github.ref != 'refs/heads/25.12'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:

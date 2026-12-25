@@ -1,5 +1,8 @@
 # ImmortalWrt for TP-Link TL-7DR7299 v1
 
+> **25.12 evaluation branch** — Read the [driver assessment and staging instructions](docs/25.12-compatibility.md). No 25.12 image has been built or tested here. The inherited source tree and commands below target 24.10. Both legacy Actions jobs skip this branch.
+
+## 24.10 reference
 This build targets the MediaTek Filogic A73 profile and Linux 6.6. It includes MTK Wi-Fi 7, nftables fullcone, ksmbd, MaoFan, Bootstrap, Nikki, OxiDNS and Tailscale.
 
 ## Build on GitHub
