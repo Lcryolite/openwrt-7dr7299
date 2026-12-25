@@ -1,0 +1,50 @@
+name: Review 25.12 upstream revisions
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        description: Live sources or a controlled comparison
+        default: live
+        options: [live, update, identical, unavailable]
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Read the published 25.12 pins
+        uses: actions/checkout@v4
+        id: baseline
+        continue-on-error: true
+        with:
+          ref: refs/heads/25.12
+          path: baseline
+          persist-credentials: false
+          sparse-checkout: |
+            configs
+            target/linux/generic
+      - name: Compare reviewed revisions
+        env:
+          SCENARIO: ${{ inputs.scenario || 'live' }}
+          BASELINE: ${{ steps.baseline.outputs.commit }}
+        run: python3 -I .github/scripts/monitor.py > upstream.md
+      - name: Write review summary
+        if: always()
+        run: cat upstream.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-25.12
+          path: upstream.md
+          if-no-files-found: error
