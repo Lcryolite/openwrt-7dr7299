@@ -1,0 +1,299 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1160,7 +1160,7 @@
+ 
+ 	/* WAN -> LAN/WLAN MapE. */
+ 	if (mape_toggle && (ip6h->nexthdr == NEXTHDR_IPIP)) {
+-		iph = skb_header_pointer(skb, IPV6_HDR_LEN, sizeof(_iphdr), &_iphdr);
++		iph = skb_header_pointer(skb, skb_network_offset(skb) + IPV6_HDR_LEN, sizeof(_iphdr), &_iphdr);
+ 		if (unlikely(!iph))
+ 			return -1;
+ 
+@@ -1347,15 +1347,15 @@
+ static int hnat_get_hdr_protocol(struct sk_buff *skb, u16 *h_offset,
+ 				 struct flow_offload_hw_path *hw_path)
+ {
+-	int offset, ret;
++	int offset, ret, start;
+ 	int pulled = 0;
++	int ppp_len = -1;
+ 	__be16 proto;
+ 
+ 	ret = hnat_get_vlan_tags(skb, hw_path, &proto, &offset);
+ 	if (ret == -ENOENT) {
+ 		/* No ethernet header: skb->protocol is already the L3 protocol */
+-		*h_offset = 0;
+-		return ntohs(proto);
++		goto check_l3;
+ 	}
+ 	if (ret)
+ 		return ret;
+@@ -1379,7 +1379,11 @@
+ 
+ 		ph = skb_header_pointer(skb, skb_mac_offset(skb) + ETH_HLEN + offset,
+ 					sizeof(_ph), &_ph);
+-		if (!ph)
++		if (!ph || ph->hdr.ver != 1 || ph->hdr.type != 1 || ph->hdr.code ||
++		    !ph->hdr.sid || ph->hdr.sid == htons(0xffff))
++			return -EPROTO;
++		ppp_len = ntohs(ph->hdr.length) - sizeof(ph->proto);
++		if (ppp_len <= 0)
+ 			return -EPROTO;
+ 
+ 		/* Record PPPoE session for binding */
+@@ -1399,7 +1403,33 @@
+ 			return -EPROTO;
+ 	}
+ 
++check_l3:
++	/* The bind and DSCP paths dereference the linear IP header. Leave
++	 * split headers in software without moving skb data under callers.
++	 */
++	if (offset < pulled)
++		return -EPROTO;
+ 	*h_offset = offset - pulled;
++	start = skb_network_offset(skb) + *h_offset;
++	if (start < 0 || start > skb_headlen(skb) ||
++	    (ppp_len >= 0 && ppp_len > skb->len - start))
++		return -EPROTO;
++
++	if (proto == htons(ETH_P_IP)) {
++		const struct iphdr *ip = (const void *)(skb->data + start);
++
++		if (skb_headlen(skb) - start < sizeof(*ip) || ip->version != 4 ||
++		    ip->ihl < 5 || ip->ihl * 4 > skb_headlen(skb) - start ||
++		    ntohs(ip->tot_len) < ip->ihl * 4 ||
++		    (ppp_len >= 0 && ntohs(ip->tot_len) > ppp_len))
++			return -EPROTO;
++	} else if (proto == htons(ETH_P_IPV6)) {
++		const struct ipv6hdr *ip6 = (const void *)(skb->data + start);
++
++		if (skb_headlen(skb) - start < sizeof(*ip6) || ip6->version != 6 ||
++		    (ppp_len >= 0 && sizeof(*ip6) + ntohs(ip6->payload_len) > ppp_len))
++			return -EPROTO;
++	}
+ 
+ 	return ntohs(proto);
+ }
+@@ -1492,7 +1522,7 @@
+ 		    (ip6h->nexthdr == NEXTHDR_UDP)) {
+ 			return 1;
+ 		} else if (ip6h->nexthdr == NEXTHDR_IPIP) {
+-			iph = skb_header_pointer(skb, IPV6_HDR_LEN + h_offset,
++			iph = skb_header_pointer(skb, skb_network_offset(skb) + h_offset + IPV6_HDR_LEN,
+ 						 sizeof(_iphdr), &_iphdr);
+ 			if (unlikely(!iph))
+ 				return 0;
+@@ -1658,7 +1688,7 @@
+ 	if (!IS_IPV4_HNAPT(&entry) || entry.bfib1.state != UNBIND)
+ 		return false;
+ 
+-	pptr = skb_header_pointer(skb, iph->ihl * 4, sizeof(_ports), &_ports);
++	pptr = skb_header_pointer(skb, skb_network_offset(skb) + iph->ihl * 4, sizeof(_ports), &_ports);
+ 	if (unlikely(!pptr))
+ 		return false;
+ 
+@@ -2500,7 +2530,7 @@
+ 
+ 				if (IS_IPV4_HNAPT(&entry)) {
+ 					pptr = skb_header_pointer(skb,
+-								iph->ihl * 4 + ETH_HLEN,
++								skb_network_offset(skb) + iph->ihl * 4,
+ 								sizeof(_ports),
+ 								&_ports);
+ 					if (unlikely(!pptr))
+@@ -2718,6 +2748,39 @@
+ 	return false;
+ }
+ 
++/* PPPQ prioritizes pure ACKs. The transport header may be in a frag. */
++static bool hnat_tcp_ack(const struct sk_buff *skb, u16 proto, u16 offset)
++{
++	int start = skb_network_offset(skb) + offset;
++	const struct tcphdr *tcp;
++	struct tcphdr buf;
++	unsigned int len;
++
++	if (proto == ETH_P_IP) {
++		const struct iphdr *ip = (const void *)(skb->data + start);
++
++		if (ip->protocol != IPPROTO_TCP || ip_is_fragment(ip))
++			return false;
++		start += ip->ihl * 4;
++		len = ntohs(ip->tot_len) - ip->ihl * 4;
++	} else if (proto == ETH_P_IPV6) {
++		const struct ipv6hdr *ip6 = (const void *)(skb->data + start);
++
++		if (ip6->nexthdr != IPPROTO_TCP)
++			return false;
++		start += sizeof(*ip6);
++		len = ntohs(ip6->payload_len);
++	} else {
++		return false;
++	}
++
++	if (len < sizeof(buf) || len > skb->len - start)
++		return false;
++	tcp = skb_header_pointer(skb, start, sizeof(buf), &buf);
++	return tcp && tcp->ack && !tcp->syn && !tcp->fin && !tcp->rst &&
++	       __tcp_hdrlen(tcp) == len;
++}
++
+ static int skb_to_hnat_info(struct sk_buff *skb,
+ 			    const struct net_device *dev,
+ 			    struct foe_entry *foe,
+@@ -2728,7 +2791,6 @@
+ 	struct foe_entry entry = { 0 }, key = *foe;
+ 	struct hnat_flow_entry *flow_entry;
+ 	struct mtk_mac *mac = NULL;
+-	struct tcphdr *tcph;
+ 	struct iphdr *iph;
+ 	struct ipv6hdr *ip6h;
+ 	struct tcpudphdr _ports;
+@@ -2740,7 +2802,6 @@
+ 	int port_id = -1;
+ 	int mape = 0;
+ 	int ret;
+-	u32 payload_len = 0;
+ 	u32 qid = 0;
+ 	u16 h_offset = 0;
+ 	u16 h_proto = 0;
+@@ -2772,24 +2833,20 @@
+ 		if (!l2br_toggle)
+ 			return -1;
+ 		h_proto = ntohs(eth_hdr(skb)->h_proto);
++		/* IP flows require an L3 key and checked network header. */
++		if (h_proto == ETH_P_IP || h_proto == ETH_P_IPV6)
++			return -1;
+ 	} else {
+ 		bool dev_pppoe = hw_path->flags & BIT(DEV_PATH_PPPOE);
+ 
+-		if (hnat_get_hdr_protocol(skb, &h_offset, hw_path) < 0)
++		ret = hnat_get_hdr_protocol(skb, &h_offset, hw_path);
++		if (ret != ETH_P_IP && ret != ETH_P_IPV6)
+ 			return -1;
++		h_proto = ret;
+ 
+ 		/* PPPoE session found in the skb itself, i.e. bridged PPPoE */
+ 		if (!dev_pppoe && (hw_path->flags & BIT(DEV_PATH_PPPOE)) &&
+ 		    !hnat_pppoe_bridge_allowed(skb, hw_path->pppoe_sid))
+-			return -1;
+-
+-		/* skb->protocol may be a VLAN/PPPoE ethertype here */
+-		iph = (struct iphdr *)(skb_network_header(skb) + h_offset);
+-		if (iph->version == IPVERSION_V4)
+-			h_proto = ETH_P_IP;
+-		else if (iph->version == IPVERSION_V6)
+-			h_proto = ETH_P_IPV6;
+-		else
+ 			return -1;
+ 	}
+ 
+@@ -2877,7 +2934,7 @@
+ 			fallthrough;
+ 		case IPPROTO_TCP:
+ 			pptr = skb_header_pointer(skb,
+-						  iph->ihl * 4 + h_offset,
++						  skb_network_offset(skb) + h_offset + iph->ihl * 4,
+ 						  sizeof(_ports),
+ 						  &_ports);
+ 			if (unlikely(!pptr))
+@@ -2918,7 +2975,9 @@
+ 				if (hnat_priv->data->per_flow_accounting)
+ 					entry.ipv6_6rd.iblk2.mibf = 1;
+ 
+-				ip6h = (struct ipv6hdr *)skb_inner_network_header(skb);
++				ip6h = (void *)((u8 *)iph + iph->ihl * 4);
++				if ((u8 *)(ip6h + 1) > skb_tail_pointer(skb) || ip6h->version != 6)
++					return -1;
+ 				if (ip6h->nexthdr == NEXTHDR_UDP)
+ 					entry.bfib1.udp = 1;
+ 
+@@ -3032,7 +3091,7 @@
+ 						ntohl(ip6h->daddr.s6_addr32[3]);
+ 				}
+ 
+-				pptr = skb_header_pointer(skb, IPV6_HDR_LEN + h_offset,
++				pptr = skb_header_pointer(skb, skb_network_offset(skb) + h_offset + IPV6_HDR_LEN,
+ 							  sizeof(_ports),
+ 							  &_ports);
+ 				if (unlikely(!pptr))
+@@ -3047,9 +3106,9 @@
+ 			break;
+ 
+ 		case NEXTHDR_IPIP:
+-			iph = (struct iphdr *)(skb_inner_network_header(skb) + h_offset);
+-			/* don't process inner fragment packets */
+-			if (ip_is_fragment(iph))
++			iph = (void *)(ip6h + 1);
++			if ((u8 *)(iph + 1) > skb_tail_pointer(skb) ||
++			    iph->version != 4 || iph->ihl < 5 || ip_is_fragment(iph))
+ 				return -1;
+ 
+ 			if ((!mape_toggle &&
+@@ -3280,30 +3339,10 @@
+ 		qid = 0;
+ 
+ 	if (IS_PPPQ_MODE && IS_PPPQ_PATH(dev, skb) &&
+-	    port_id >= 0 && qid < MAX_PPPQ_QUEUE_NUM) {
+-		if (h_proto == ETH_P_IP) {
+-			iph = (struct iphdr *)(skb_network_header(skb) + h_offset);
+-			if (iph->protocol == IPPROTO_TCP) {
+-				tcph = (struct tcphdr *)((u8 *)iph + iph->ihl * 4);
+-				payload_len = be16_to_cpu(iph->tot_len) -
+-					      iph->ihl * 4 - __tcp_hdrlen(tcph);
+-				/* Dispatch ACK packets to high priority queue */
+-				if (payload_len == 0 &&
+-				    qid + PPPQ_DSA_QUEUE_NUM < HNAT_QDMA_NUM_QUEUES)
+-					qid += PPPQ_DSA_QUEUE_NUM;
+-			}
+-		} else if (h_proto == ETH_P_IPV6) {
+-			ip6h = (struct ipv6hdr *)(skb_network_header(skb) + h_offset);
+-			if (ip6h->nexthdr == NEXTHDR_TCP) {
+-				tcph = (struct tcphdr *)((u8 *)ip6h + sizeof(struct ipv6hdr));
+-				payload_len = be16_to_cpu(ip6h->payload_len) - __tcp_hdrlen(tcph);
+-				/* Dispatch ACK packets to high priority queue */
+-				if (payload_len == 0 &&
+-				    qid + PPPQ_DSA_QUEUE_NUM < HNAT_QDMA_NUM_QUEUES)
+-					qid += PPPQ_DSA_QUEUE_NUM;
+-			}
+-		}
+-	}
++	    port_id >= 0 && qid < MAX_PPPQ_QUEUE_NUM &&
++	    qid + PPPQ_DSA_QUEUE_NUM < HNAT_QDMA_NUM_QUEUES &&
++	    hnat_tcp_ack(skb, h_proto, h_offset))
++		qid += PPPQ_DSA_QUEUE_NUM;
+ 
+ 	if (IS_IPV4_GRP(&entry)) {
+ 		entry.ipv4_hnapt.iblk2.dp = gmac & 0xf;
+@@ -4060,8 +4099,10 @@
+ 			if (IS_IPV4_MAPE(entry) &&
+ 			    ((struct ipv6hdr *)nh)->nexthdr == NEXTHDR_IPIP) {
+ 				old_inner_dsfield = iblk2->dscp;
+-				inner_iph = (struct iphdr *)(skb_inner_network_header(skb) +
+-							     h_offset);
++				inner_iph = nh + sizeof(struct ipv6hdr);
++				if ((u8 *)(inner_iph + 1) > skb_tail_pointer(skb) ||
++				    inner_iph->version != 4 || inner_iph->ihl < 5)
++					goto unlock;
+ 				new_inner_dsfield = ipv4_get_dsfield(inner_iph);
+ 			}
+ 		} else {
+@@ -4625,7 +4666,7 @@
+ 		if (ip6h->nexthdr == NEXTHDR_IPIP) {
+ 			/* Map-E LAN->WAN: need to record orig info before fn. */
+ 			if (mape_toggle) {
+-				iph = skb_header_pointer(skb, IPV6_HDR_LEN,
++				iph = skb_header_pointer(skb, skb_network_offset(skb) + IPV6_HDR_LEN,
+ 							 sizeof(_iphdr), &_iphdr);
+ 				if (unlikely(!iph))
+ 					return NF_ACCEPT;
+@@ -4640,7 +4681,7 @@
+ 					return NF_ACCEPT;
+ 				}
+ 
+-				pptr = skb_header_pointer(skb, IPV6_HDR_LEN + iph->ihl * 4,
++				pptr = skb_header_pointer(skb, skb_network_offset(skb) + IPV6_HDR_LEN + iph->ihl * 4,
+ 							  sizeof(_ports), &_ports);
+ 				if (unlikely(!pptr))
+ 					return NF_ACCEPT;

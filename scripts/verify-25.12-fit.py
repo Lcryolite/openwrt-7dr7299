@@ -2,10 +2,45 @@
 
 import hashlib
 from pathlib import Path
+import struct
+import subprocess
 import sys
 import zlib
 
 import libfdt
+
+
+def verify_wo(path, offset, dtb):
+    tree = libfdt.FdtRo(dtb)
+    symbols = tree.path_offset("/__symbols__")
+
+    def region(name, compatible):
+        node = tree.path_offset(tree.getprop(symbols, name).as_str())
+        if tree.getprop(node, "compatible").as_str() != "mediatek," + compatible:
+            sys.exit(f"Unexpected WARP memory node {name}")
+        if name.startswith(("wo_emi", "wo_data")):
+            tree.getprop(node, "no-map")
+        return struct.unpack(">QQ", tree.getprop(node, "reg"))
+
+    shared = region("wo_data", "wocpu_data")
+    for idx in range(3):
+        emi = region(f"wo_emi{idx}", f"wocpu{idx}_emi")
+        ilm = region(f"wo_ilm{idx}", f"wocpu{idx}_ilm")
+        areas = dict((emi, ilm, shared))
+        name = f"lib/firmware/7988_WOCPU{idx}_RAM_CODE_release.bin"
+        fw = subprocess.check_output(["unsquashfs", "-cat", "-o", str(offset), path, name])
+        # The v3 trailer contains 40 bytes per region and a 36-byte footer.
+        count = fw[-34] if len(fw) >= 36 else 0
+        remaining = len(fw) - 36 - 40 * count
+        if not 1 <= count <= 3 or remaining < 0:
+            sys.exit(f"Invalid WO trailer in {name}")
+        for i in range(count):
+            address, length = struct.unpack_from("<II", fw, -36 - 40 * (count - i) + 16)
+            if not 0 < length <= min(remaining, areas.pop(address, 0)):
+                sys.exit(f"Invalid WO region {address:#x} in {name}")
+            remaining -= length
+        if emi[0] in areas or ilm[0] in areas:
+            sys.exit(f"Missing MT7988 EMI or ILM payload in {name}")
 
 
 def verify(path, recovery):
@@ -42,6 +77,8 @@ def verify(path, recovery):
                 sys.exit(f"{path}: invalid {name} {algo} checksum")
         if role == "fdt":
             dtb = data
+        if role == "loadables":
+            verify_wo(path, start, dtb)
     return dtb
 
 

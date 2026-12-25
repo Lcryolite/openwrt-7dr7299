@@ -1,0 +1,199 @@
+--- a/wlan_hwifi/bus/mtk_pci_dma.h
++++ b/wlan_hwifi/bus/mtk_pci_dma.h
+@@ -527,7 +527,7 @@
+ 	u32 pause_trxq_reg_addr;
+ 	u32 pause_trxq_mask;
+ 	u32 dma_addr;
+-	u16 kick_txq_bitmap;
++	unsigned long kick_txq_bitmap;
+ 	u8 txq_num;
+ 	u8 rxq_num;
+ 	u8 coherent_dma_addr_size;
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -543,6 +543,8 @@
+ 	trans->int_ser_mask = p->int_ser_mask;
+ 	trans->pause_trxq_reg_addr = p->pause_trxq_reg_addr;
+ 	trans->pause_trxq_mask = p->pause_trxq_mask;
++	if (p->txq_num > BITS_PER_LONG)
++		return -EINVAL;
+ 	trans->txq_num = p->txq_num;
+ 	trans->rxq_num = p->rxq_num;
+ 	trans->int_enable_swi_mask = p->int_enable_swi_mask;
+@@ -1160,8 +1162,8 @@
+ 		cb = &q->cb[q->tail];
+ 		desc = cb->alloc_va;
+ 
+-		if (q->tail == q->head ||
+-		    !(desc->dw1 & cpu_to_le32(BIT(TXDMAD_DDONE_SHIFT))))
++		if (q->tail == smp_load_acquire(&q->head) ||
++		    !(READ_ONCE(desc->dw1) & cpu_to_le32(BIT(TXDMAD_DDONE_SHIFT))))
+ 			return done;
+ 
+ 		if (q->q_attr != Q_TX_DATA && cb->pkt) {
+@@ -1173,7 +1175,8 @@
+ 			cb->pkt = NULL;
+ 		}
+ 
+-		q->tail = (q->tail+1) % q->q_size;
++		/* Release the slot only after the old mapping is gone. */
++		smp_store_release(&q->tail, (q->tail + 1) % q->q_size);
+ 		done++;
+ 	}
+ 
+@@ -1643,7 +1646,8 @@
+ 		skb_add_rx_frag(skb, nr, page, offset, rx->len, size);
+ 		info->len += rx->len;
+ 	} else {
+-		skb = build_skb(rx->pkt, size);
++		/* Both PCI and RRO consume page fragments in NAPI poll. */
++		skb = napi_build_skb(rx->pkt, size);
+ 		if (unlikely(!skb))
+ 			goto drop;
+ 
+@@ -1688,8 +1692,8 @@
+ #ifdef CONFIG_HWIFI_RX_PROCESS_WORKQUEUE
+ 		if (rq->rx_offload.kfifo_enable && kfifo_is_full(&rq->bus_rx_process_fifo)) {
+ 			dbg_bus_kfifo_full_inc(to_bus_trans(trans));
+-			mdelay(5);
+-			continue;
++			/* Let the worker drain the FIFO, then repoll the ring. */
++			break;
+ 		}
+ #endif
+ 
+@@ -1765,6 +1769,8 @@
+ 
+ 	do {
+ 		cur = rq->q_ops->process(trans, q, budget - done);
++		if (WARN_ON_ONCE(cur < 0))
++			break;
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
+@@ -1898,7 +1904,7 @@
+ 	u8 tn = trans->txq_num;
+ 	int i;
+ 
+-	/*txq*/
++	WRITE_ONCE(trans->kick_txq_bitmap, 0UL);
+ 	for (i = 0 ; i < tn; i++) {
+ 		tq = &trans->txq[i];
+ 
+@@ -2421,11 +2427,10 @@
+ 		WRITE_ONCE(desc->dw0, cpu_to_le32(dw0));
+ 		WRITE_ONCE(desc->dw2, cpu_to_le32(dw2));
+ 		WRITE_ONCE(desc->dw3, cpu_to_le32(dw3));
++		/* Publish addresses before clearing DDONE for the device. */
++		dma_wmb();
+ 		WRITE_ONCE(desc->dw1, cpu_to_le32(dw1));
+-
+-		/* DMAD need update before q->head */
+-		smp_wmb();
+-		q->head = (q->head + 1) % q->q_size;
++		smp_store_release(&q->head, (idx + 1) % q->q_size);
+ 
+ 		mtk_dbg(MTK_BUS, "txd_dw0: 0x%x\n", desc->dw0);
+ 		mtk_dbg(MTK_BUS, "txd_dw1: 0x%x\n", desc->dw1);
+@@ -2484,8 +2489,8 @@
+ 	struct pci_queue_buf buf;
+ 	dma_addr_t addr;
+ 
+-	if (((q->head + 1) % q->q_size) == q->tail)
+-		goto err;
++	if (unlikely(q->disable || !q->q_size || skb_is_nonlinear(skb)))
++		return -EINVAL;
+ 
+ 	mtk_dbg_dump(MTK_BUS, "pci_dma_tx_queue_skb_raw",
+ 					skb->data, skb->len);
+@@ -2503,11 +2508,18 @@
+ 				(unsigned long long)virt_to_phys(skb->data));
+ 	mtk_dbg(MTK_BUS, "%s(): bus = %pad\n", __func__, &addr);
+ 
+-	spin_lock(&q->lock);
++	/* Two MCU senders can finish mapping concurrently. Check space
++	 * under the same lock as publication and undo a rejected mapping.
++	 */
++	spin_lock_bh(&q->lock);
++	if (unlikely((q->head + 1) % q->q_size == smp_load_acquire(&q->tail))) {
++		spin_unlock_bh(&q->lock);
++		dma_unmap_single(to_device(trans), addr, skb->len, DMA_TO_DEVICE);
++		return -ENOBUFS;
++	}
+ 	pci_dma_add_buf(q, &buf, 1, tx_info, skb);
+-	spin_unlock(&q->lock);
+-
+-	pci_dma_kick_queue(trans, q);
++	bus_write(to_bus_trans(trans), q->hw_cidx_addr, q->head);
++	spin_unlock_bh(&q->lock);
+ 	return 0;
+ err:
+ 	return -ENOMEM;
+@@ -2521,7 +2533,7 @@
+ 	s8 txq;
+ 
+ 	txq = pci_dma_get_txq_by_attr(trans, q, 0, 0);
+-	if (txq == -1)
++	if (txq < 0)
+ 		return -EINVAL;
+ 
+ 	return pci_dma_tx_queue_skb_raw(trans, txq, skb, 0);
+@@ -2531,13 +2543,15 @@
+ pci_dma_request_tx(void *hw, void *txq)
+ {
+ 	struct pci_queue *q = (struct pci_queue *) txq;
++	u32 head = READ_ONCE(q->head);
++	u32 tail = smp_load_acquire(&q->tail);
+ 	u32 res;
+ 	u8 min_res = q->band_num_sup ? q->band_num_sup : 1;
+ 
+-	if (q->head >= q->tail)
+-		res = q->q_size - q->head + q->tail;
++	if (head >= tail)
++		res = q->q_size - head + tail;
+ 	else
+-		res = q->tail - q->head;
++		res = tail - head;
+ 
+ 	return res > min_res;
+ }
+@@ -2592,7 +2606,7 @@
+ 
+ 	tk_entry->rdy = true;
+ 	dbg_bus_tx_inc(to_bus_trans(trans));
+-	trans->kick_txq_bitmap |= (1 << q->resource_idx);
++	set_bit(q->resource_idx, &trans->kick_txq_bitmap);
+ 	spin_unlock(&q->lock);
+ 
+ 	return 0;
+@@ -2602,21 +2616,15 @@
+ pci_dma_tx_kick(void *hw)
+ {
+ 	struct pci_trans *trans = to_pci_trans(hw);
+-	struct pci_tx_queue *tq;
+-	u8 i = 0;
+-	u16 txq_bitmap = trans->kick_txq_bitmap;
+-
+-	while (txq_bitmap) {
+-		if (txq_bitmap & 0x1) {
+-			tq = &trans->txq[i];
+-			pci_dma_kick_queue(trans, (struct pci_queue *)tq);
+-		}
+-
+-		txq_bitmap >>= 1;
+-		i++;
+-	}
+-
+-	trans->kick_txq_bitmap = 0;
++	unsigned long pending;
++	unsigned int i;
++
++	/* The bitmap is shared across rings with different queue locks.
++	 * A concurrent enqueue after the exchange belongs to the next kick.
++	 */
++	pending = xchg(&trans->kick_txq_bitmap, 0UL);
++	for_each_set_bit(i, &pending, trans->txq_num)
++		pci_dma_kick_queue(trans, &trans->txq[i].q);
+ 
+ 	return 0;
+ }

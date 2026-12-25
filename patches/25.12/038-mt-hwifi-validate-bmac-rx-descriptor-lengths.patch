@@ -1,0 +1,153 @@
+--- a/wlan_hwifi/chips/bmac.c
++++ b/wlan_hwifi/chips/bmac.c
+@@ -41,6 +41,11 @@
+ 	enum rx_pkt_type sw_type;
+ 	__le32 *rxd = (__le32 *)skb->data;
+ 
++	if (unlikely(skb_headlen(skb) < sizeof(*rxd))) {
++		dbg_bus_rx_err_inc(trans);
++		dev_kfree_skb(skb);
++		return;
++	}
+ 	type = GET_FIELD(WF_RX_DESCRIPTOR_PACKET_TYPE,
+ 					le32_to_cpu(rxd[0]));
+ 	sw_type = field_get(RXD_SW_PKT_TYPE_MASK, le32_to_cpu(rxd[0]));
+@@ -79,9 +84,15 @@
+ 	__le32 *rxd = (__le32 *)skb->data;
+ 
+ #ifdef CONFIG_HWIFI_DBG
+-	bmac_dump_rxd(rxd);
++	if (skb_headlen(skb) >= 96)
++		bmac_dump_rxd(rxd);
+ #endif
+ 
++	if (unlikely(skb_headlen(skb) < sizeof(*rxd))) {
++		dbg_bus_rx_err_inc(trans);
++		dev_kfree_skb(skb);
++		return;
++	}
+ 	type = GET_FIELD(WF_RX_DESCRIPTOR_PACKET_TYPE,
+ 					le32_to_cpu(rxd[0]));
+ 
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -1481,7 +1481,6 @@
+ 	u16 rxd_len = (RMAC_INFO_BASE_SIZE * 4);
+ 	u8 BandIdx = 0;
+ 	u32 u4AmpduRefNum = 0;
+-	u32 rxd0 = 0;
+ 	u32 rxd1 = 0;
+ 	u32 rxd2 = 0;
+ 	u32 rxd3 = 0;
+@@ -1503,11 +1502,9 @@
+ 
+ 	rmac_info =  (u8 *)skb->data;
+ 	rxd_grp0 = (struct bmac_rxd_g_0 *)rmac_info;
+-	rxd0 = le32_to_cpu(rxd_grp0->rxd_0);
+ 	rxd1 = le32_to_cpu(rxd_grp0->rxd_1);
+ 	rxd2 = le32_to_cpu(rxd_grp0->rxd_2);
+ 	rxd3 = le32_to_cpu(rxd_grp0->rxd_3);
+-	skb->len = GET_FIELD(WF_RX_DESCRIPTOR_RX_BYTE_COUNT, rxd0);
+ 
+ 	/* Group4 */
+ 	if (GET_FIELD(WF_RX_DESCRIPTOR_GROUP_VLD, rxd1) &
+@@ -1648,9 +1645,36 @@
+ 	u32 rxd3 = le32_to_cpu(rxd[3]);
+ 	u32 rxd4 = le32_to_cpu(rxd[4]);
+ 	struct mtk_bus_rx_info *rx_info = (struct mtk_bus_rx_info *)skb->cb;
++	u32 groups = GET_FIELD(WF_RX_DESCRIPTOR_GROUP_VLD, rxd1);
++	u32 count = rx_info->hw_rro ? rx_info->len :
++		    GET_FIELD(WF_RX_DESCRIPTOR_RX_BYTE_COUNT, rxd0);
++	u32 pad = GET_FIELD(WF_RX_DESCRIPTOR_HO, rxd2) << 1;
++	u32 words = RMAC_INFO_BASE_SIZE;
++	u32 offset;
+ #ifdef CONFIG_HWIFI_DBG
+ 	u16 sn;
+-
++#endif
++
++	/* The descriptor must be linear even for a multi-buffer MSDU. */
++	if (groups & BMAC_GROUP_VLD_4)
++		words += RMAC_INFO_GRP_4_SIZE;
++	if (groups & BMAC_GROUP_VLD_1)
++		words += RMAC_INFO_GRP_1_SIZE;
++	if (groups & BMAC_GROUP_VLD_2)
++		words += RMAC_INFO_GRP_2_SIZE;
++	if (groups & BMAC_GROUP_VLD_3)
++		words += RMAC_INFO_GRP_3_SIZE;
++	if (groups & BMAC_GROUP_VLD_5)
++		words += RMAC_INFO_GRP_5_SIZE;
++	offset = rx_info->hw_rro ? rx_info->eth_hdr_ofst << 1 :
++		 words * sizeof(*rxd) + pad;
++	if (unlikely(count > skb->len || count <= offset ||
++		     words * sizeof(*rxd) > skb_headlen(skb) ||
++		     offset >= skb_headlen(skb) ||
++		     count < words * sizeof(*rxd) + pad))
++		return -EINVAL;
++
++#ifdef CONFIG_HWIFI_DBG
+ 	sn = GET_FIELD(WF_RX_DESCRIPTOR_GROUP_VLD, le32_to_cpu(rxd[1]))
+ 			& BMAC_GROUP_VLD_4 ?
+ 			GET_FIELD(WF_RX_DESCRIPTOR_SEQUENCE_NUMBER,
+@@ -1678,11 +1702,7 @@
+ 		RX_BLK_SET_ERR_FLAG(rx_blk, fRX_ERR_PN_CHK_FAIL);
+ 
+ 	/* Group0 DW0 */
+-	if (rx_info->hw_rro)
+-		rx_blk->MPDUtotalByteCnt = rx_info->len;
+-	else
+-		rx_blk->MPDUtotalByteCnt =
+-				GET_FIELD(WF_RX_DESCRIPTOR_RX_BYTE_COUNT, rxd0);
++	rx_blk->MPDUtotalByteCnt = count;
+ 
+ 	/* Group0 DW1 */
+ 	rx_blk->wcid = GET_FIELD(WF_RX_DESCRIPTOR_MLD_ID, rxd1);
+@@ -1708,8 +1728,7 @@
+ 	if (GET_FIELD(WF_RX_DESCRIPTOR_H, rxd2))
+ 		RX_BLK_SET_FLAG(rx_blk, fRX_HDR_TRANS);
+ 
+-	rx_blk->MPDUtotalByteCnt -=
+-		(GET_FIELD(WF_RX_DESCRIPTOR_HO, rxd2) << 1);
++	rx_blk->MPDUtotalByteCnt -= pad;
+ 
+ 	rx_blk->sec_mode = GET_FIELD(WF_RX_DESCRIPTOR_SEC_MODE, rxd2);
+ 
+@@ -1831,15 +1850,8 @@
+ 	} else
+ 		rx_blk->sniffermode = 0;
+ 
+-	if (rx_info->hw_rro) {
+-		rx_blk->pData =
+-		(u8 *)(skb->data) + (rx_info->eth_hdr_ofst << 1);
+-		rx_blk->DataSize = rx_info->len - (rx_info->eth_hdr_ofst << 1);
+-	} else {
+-		rx_blk->pData =
+-		(u8 *)(rxd) + (GET_FIELD(WF_RX_DESCRIPTOR_HO, rxd2) << 1);
+-		rx_blk->DataSize = rx_blk->MPDUtotalByteCnt;
+-	}
++	rx_blk->pData = skb->data + offset;
++	rx_blk->DataSize = count - offset;
+ 	rx_blk->pRxPacket = skb;
+ 
+ 	return 0;
+@@ -1857,6 +1869,8 @@
+ 	u32 band_idx, mld_idx, mld_link_idx;
+ 	u8 mld_link = 0;
+ 
++	if (unlikely(skb_headlen(skb) < RMAC_INFO_BASE_SIZE * sizeof(__le32)))
++		goto err;
+ 	ret = bmac_mac_rxd_parser(dev, skb, &rx_blk);
+ 	if (ret)
+ 		goto err;
+@@ -1869,8 +1883,9 @@
+ 	if (ret)
+ 		goto err;
+ 
+-	skb->data = rx_blk.pData;
+-	skb->len = rx_blk.DataSize;
++	skb_pull(skb, rx_blk.pData - skb->data);
++	if (unlikely(pskb_trim(skb, rx_blk.DataSize)))
++		goto err;
+ 	band_idx = rx_blk.band;
+ 	rx_blk.link_band = rx_blk.band;
+ 

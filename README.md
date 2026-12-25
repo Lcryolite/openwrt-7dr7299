@@ -20,12 +20,12 @@ Do not restore a 24.10 network or extroot backup wholesale. Port names,
 bridge membership, VLANs and DNS dependencies changed. Review the
 [driver assessment](docs/25.12-compatibility.md) before hardware tests.
 
-## Clean v4 review
+## Clean build review
 
 See the [package decisions](docs/25.12-packages.md) and the
-[deferred kernel and upgrade fixes](docs/25.12-review.md). Keep the
+[kernel and upgrade backports](docs/25.12-review.md). Keep the
 [reviewed upstream revisions](configs/review-25.12.conf) in sync with
-the reviewed package trees. A changed tree requires explicit review.
+the reviewed package trees and base-files scripts. Review changes before updating the pins.
 
 The default branch hosts the read-only **Review 25.12 upstream revisions**
 workflow. It reads the published `25.12` branch every Monday at 03:17 UTC.
@@ -43,6 +43,16 @@ bash scripts/prepare-25.12.sh ../7299-clean
 make -C ../7299-clean -j8 download
 make -C ../7299-clean -j4
 bash scripts/verify-25.12.sh ../7299-clean ../7299-artifacts
+```
+
+For incremental driver work, update the patches in the prepared source
+tree first. The vendor build shares a directory between `mt_wifi7` and
+`mt_hwifi` and marks it `.no_autorebuild`. After changing the wireless
+patches or the WARP interface, rebuild both packages together.
+
+```sh
+make -C ../7299-clean -j1 package/mtk/drivers/mt_hwifi/clean package/mtk/drivers/mt_wifi7/clean
+make -C ../7299-clean -j4
 ```
 
 The artifact contains the sysupgrade FIT, initramfs recovery FIT, package

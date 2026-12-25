@@ -1,0 +1,565 @@
+--- a/regs/reg_v3/warp_mt7988.c
++++ b/regs/reg_v3/warp_mt7988.c
+@@ -178,28 +178,30 @@
+ 	rro_ctrl->miod_desc_base_mcu_view = WOCPU_MCU_VIEW_MIOD_BASE_ADDR;
+ 
+ 	/* get MID/MOD from device tree */
++	if (!node)
++		return -ENODEV;
+ 	rc = of_address_to_resource(node, warp->idx, &res);
++	of_node_put(node);
+ 	if (rc)
+-		goto err0;
+-
++		return rc;
++
++	len = rro_ctrl->miod_entry_size * rro_ctrl->miod_cnt;
++	if (len + rro_ctrl->fdbk_cnt * sizeof(u32) > resource_size(&res))
++		return -EINVAL;
+ 	rro_ctrl->miod_desc_base_pa = res.start;
+-	len = rro_ctrl->miod_entry_size * rro_ctrl->miod_cnt;
+ 	rro_ctrl->fdbk_desc_base_pa = rro_ctrl->miod_desc_base_pa + len;
+ 
+ 	/* allocate RRO queue */
+ 	len = hw->rxd_size * rro_ctrl->rro_que_cnt;
+ 	if (warp_dma_buf_alloc(wed->pdev, &rro_ctrl->rro_que, len) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate rro queue fail!\n", __func__);
+-		goto err0;
++		return -ENOMEM;
+ 	}
+ 
+ 	rro_ctrl->rro_que_base = rro_ctrl->rro_que.alloc_va;
+ 	rro_ctrl->rro_que_base_pa = rro_ctrl->rro_que.alloc_pa;
+ 
+ 	return 0;
+-
+-err0:
+-	return -1;
+ }
+ #endif /* WED_RX_D_SUPPORT */
+ 
+--- a/warp_ser.c
++++ b/warp_ser.c
+@@ -352,6 +352,7 @@
+ 
+ 	ser_ctrl->ser_task = kthread_create(wed_ser_task, wed, name);
+ 	if (IS_ERR(ser_ctrl->ser_task)) {
++		ret = PTR_ERR(ser_ctrl->ser_task);
+ 		ser_ctrl->ser_task = NULL;
+ 		goto err;
+ 	}
+--- a/wdma.c
++++ b/wdma.c
+@@ -59,13 +59,14 @@
+ static void
+ dump_rx_ring_raw(struct wdma_entry *wdma, u8 ring_id, u32 idx)
+ {
+-	struct warp_ring *ring = &wdma->res_ctrl.rx_ctrl.rx_ring_ctrl.ring[ring_id];
++	struct wdma_rx_ring_ctrl *ctrl = &wdma->res_ctrl.rx_ctrl.rx_ring_ctrl;
++	struct warp_ring *ring;
+ 	u8 *addr;
+ 	u32 size;
+-	if ((ring_id >= wdma->res_ctrl.rx_ctrl.rx_ring_ctrl.ring_num)
+-		|| (idx >= WED_TX_RING_SIZE)) {
++
++	if (ring_id >= ctrl->ring_num || idx >= ctrl->ring_len)
+ 		return;
+-	}
++	ring = &ctrl->ring[ring_id];
+ 
+ 	/*WDMA Tx Ring content*/
+ 	warp_dbg(WARP_DBG_OFF, "==========WDMA RX RING RAW (%d/0x%x)==========\n",
+@@ -146,8 +147,7 @@
+ 	for (i = 0; i < ring_ctrl->ring_num; i++)
+ 		rx_ring_exit(wdma, i, ring_ctrl);
+ 
+-	if (ring_ctrl->ring)
+-		warp_os_free_mem(ring_ctrl->ring);
++	kvfree(ring_ctrl->ring);
+ 
+ 	if (ring_ctrl->desc)
+ 		warp_os_free_mem(ring_ctrl->desc);
+@@ -162,7 +162,7 @@
+ wdma_rx_ring_init(struct wdma_entry *wdma, struct wdma_rx_ring_ctrl *ring_ctrl)
+ {
+ 	unsigned int len;
+-	int i;
++	int i = 0;
+ 
+ 	len = sizeof(struct warp_dma_buf) * ring_ctrl->ring_num;
+ 	warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc , len, GFP_ATOMIC);
+@@ -171,12 +171,10 @@
+ 
+ 	memset(ring_ctrl->desc, 0, len);
+ 
+-	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+-	warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring , len, GFP_ATOMIC);
++	/* Only the descriptors are DMA-visible. */
++	ring_ctrl->ring = kvcalloc(ring_ctrl->ring_num, sizeof(*ring_ctrl->ring), GFP_KERNEL);
+ 	if (!ring_ctrl->ring)
+ 		goto err;
+-
+-	memset(ring_ctrl->ring, 0, len);
+ 
+ 	for (i = 0; i < ring_ctrl->ring_num; i++) {
+ 		if (rx_ring_init(wdma, i, ring_ctrl) < 0)
+@@ -186,8 +184,9 @@
+ 	return 0;
+ err:
+ 	warp_dbg(WARP_DBG_ERR, "%s(): rx ring init faild\n", __func__);
++	ring_ctrl->ring_num = i;
+ 	wdma_rx_ring_exit(wdma, ring_ctrl);
+-	return -1;
++	return -ENOMEM;
+ }
+ 
+ #if 0	/* TBD, lack of caller */
+@@ -317,8 +316,7 @@
+ 	for (i = 0; i < ring_ctrl->ring_num; i++)
+ 		tx_ring_exit(wdma, i, ring_ctrl);
+ 
+-	if (ring_ctrl->ring)
+-		warp_os_free_mem(ring_ctrl->ring);
++	kvfree(ring_ctrl->ring);
+ 
+ 	if (ring_ctrl->desc)
+ 		warp_os_free_mem(ring_ctrl->desc);
+@@ -330,7 +328,7 @@
+ wdma_tx_ring_init(struct wdma_entry *wdma, struct wdma_tx_ring_ctrl *ring_ctrl)
+ {
+ 	unsigned int len;
+-	int i;
++	int i = 0;
+ 
+ 	len = sizeof(struct warp_dma_buf) * ring_ctrl->ring_num;
+ 	warp_os_alloc_mem((unsigned char **)&ring_ctrl->desc , len, GFP_ATOMIC);
+@@ -339,12 +337,10 @@
+ 
+ 	memset(ring_ctrl->desc, 0, len);
+ 
+-	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+-	warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring , len, GFP_ATOMIC);
++	/* Only the descriptors are DMA-visible. */
++	ring_ctrl->ring = kvcalloc(ring_ctrl->ring_num, sizeof(*ring_ctrl->ring), GFP_KERNEL);
+ 	if (!ring_ctrl->ring)
+ 		goto err;
+-
+-	memset(ring_ctrl->ring, 0, len);
+ 
+ 	for (i = 0; i < ring_ctrl->ring_num; i++) {
+ 		if (tx_ring_init(wdma, i, ring_ctrl) < 0)
+@@ -354,8 +350,9 @@
+ 	return 0;
+ err:
+ 	warp_dbg(WARP_DBG_ERR, "%s(): tx ring init faild\n", __func__);
++	ring_ctrl->ring_num = i;
+ 	wdma_tx_ring_exit(wdma, ring_ctrl);
+-	return -1;
++	return -ENOMEM;
+ 
+ }
+ #endif
+@@ -367,6 +364,7 @@
+ 	struct wdma_tx_ctrl *tx_ctrl = &res->tx_ctrl;
+ 	struct wdma_rx_ctrl *rx_ctrl = &res->rx_ctrl;
+ 	struct sw_conf_t *sw_conf = wdma->sw_conf;
++	int ret;
+ 
+ 	/* initial default value */
+ 	if (wdma->ver >= 2) {
+@@ -386,12 +384,24 @@
+ 	warp_dbg(WARP_DBG_INF, "%s(): tx_ctrl %p, rx_ctrl %p\n",
+ 	__func__, tx_ctrl, rx_ctrl);
+ 
++	if (!tx_ctrl->tx_ring_ctrl.ring_len || !rx_ctrl->rx_ring_ctrl.ring_len ||
++	    tx_ctrl->tx_ring_ctrl.ring_len > WED_TX_RING_SIZE ||
++	    rx_ctrl->rx_ring_ctrl.ring_len > WED_TX_RING_SIZE)
++		return -EINVAL;
++
+ #ifdef WED_HW_RX_SUPPORT
+-	wdma_tx_ring_init(wdma, &tx_ctrl->tx_ring_ctrl);
+-#endif
+-
++	ret = wdma_tx_ring_init(wdma, &tx_ctrl->tx_ring_ctrl);
++	if (ret)
++		return ret;
++#endif
+ #ifdef WED_HW_TX_SUPPORT
+-	wdma_rx_ring_init(wdma, &rx_ctrl->rx_ring_ctrl);
++	ret = wdma_rx_ring_init(wdma, &rx_ctrl->rx_ring_ctrl);
++	if (ret) {
++#ifdef WED_HW_RX_SUPPORT
++		wdma_tx_ring_exit(wdma, &tx_ctrl->tx_ring_ctrl);
++#endif
++		return ret;
++	}
+ #endif
+ 	return 0;
+ }
+@@ -448,9 +458,12 @@
+ 	wdma->ver = ver;
+ 
+ 	/* initial wdma ring resource */
+-	wdma_ring_init(wdma);
+-
+-	return 0;
++	ret = wdma_ring_init(wdma);
++	if (ret) {
++		iounmap((void *)wdma->base_addr);
++		memset(wdma, 0, sizeof(*wdma));
++	}
++	return ret;
+ }
+ 
+ /*
+--- a/wed.c
++++ b/wed.c
+@@ -155,7 +155,7 @@
+ {
+ 	u32 i;
+ 
+-	for (i = 0; i < WED_TX_RING_SIZE; i++)
++	for (i = 0; i < ring->ring_lens; i++)
+ 		tx_dma_cb_exit(entry, &ring->cell[i]);
+ 
+ 	warp_dma_buf_free(entry->pdev, desc);
+@@ -179,12 +179,14 @@
+ 	struct wifi_hw *hw = &wifi->hw;
+ 	struct ring_ctrl *hw_ring_ctrl = &hw->tx[idx];
+ 
++	if (!hw_ring_ctrl->lens || hw_ring_ctrl->lens > ARRAY_SIZE(ring->cell))
++		return -EINVAL;
+ 	ring->ring_lens = hw_ring_ctrl->lens;
+ 	len = ring_ctrl->txd_len * ring->ring_lens;
+ 
+ 	if (warp_dma_buf_alloc(entry->pdev, desc, len) < 0) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate desc fail, len=%d\n", __func__, len);
+-		return -1;
++		return -ENOMEM;
+ 	}
+ 
+ 	/*should find wifi cr & control it*/
+@@ -229,19 +231,18 @@
+ wed_tx_ring_exit(struct wed_entry *entry, struct wed_tx_ctrl *tx_ctrl)
+ {
+ 	struct wed_tx_ring_ctrl *ring_ctrl = &tx_ctrl->ring_ctrl;
+-	u32 len;
+ 	u8 i;
+-
+-	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+ 
+ 	/*free skb in ring*/
+ 	for (i = 0; i < ring_ctrl->ring_num; i++)
+ 		tx_ring_exit(entry, &ring_ctrl->ring[i], &ring_ctrl->desc[i]);
+ 
+ 	/*free wed tx ring*/
+-	warp_os_free_mem(ring_ctrl->ring);
++	kvfree(ring_ctrl->ring);
+ 	/*free desc*/
+-	warp_os_free_mem(ring_ctrl->desc);
++	if (ring_ctrl->desc)
++		warp_os_free_mem(ring_ctrl->desc);
++	memset(ring_ctrl, 0, sizeof(*ring_ctrl));
+ }
+ 
+ /*
+@@ -255,7 +256,8 @@
+ 	struct wifi_entry *wifi = &warp->wifi;
+ 	struct wifi_hw *hw = &wifi->hw;
+ 	u32 len;
+-	u8 i;
++	int ret = -ENOMEM;
++	u8 i = 0;
+ 
+ 	ring_ctrl->ring_num = hw->tx_ring_num;
+ 	ring_ctrl->txd_len = hw->txd_size;
+@@ -269,19 +271,18 @@
+ 	}
+ 	memset(ring_ctrl->desc, 0, len);
+ 
+-	/*allocate wed tx ring, assign initial value */
+-	len = sizeof(struct warp_ring) * ring_ctrl->ring_num;
+-	warp_os_alloc_mem((unsigned char **)&ring_ctrl->ring , len, GFP_ATOMIC);
++	/* Keep the large CPU-only array off the high-order atomic allocator. */
++	ring_ctrl->ring = kvcalloc(ring_ctrl->ring_num, sizeof(*ring_ctrl->ring), GFP_KERNEL);
+ 
+ 	if (!ring_ctrl->ring) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): allocate tx ring faild\n", __func__);
+ 		goto err;
+ 	}
+-	memset(ring_ctrl->ring, 0, len);
+ 
+ 	for (i = 0; i < ring_ctrl->ring_num; i++) {
+ 		/*initial for "PDMA" TX ring*/
+-		if (tx_ring_init(entry, i, ring_ctrl) < 0) {
++		ret = tx_ring_init(entry, i, ring_ctrl);
++		if (ret) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): init tx ring faild\n", __func__);
+ 			goto err;
+ 		}
+@@ -293,8 +294,9 @@
+ 	return 0;
+ err:
+ 	warp_dbg(WARP_DBG_ERR, "%s(): init fail, do ring exit\n", __func__);
++	ring_ctrl->ring_num = i;
+ 	wed_tx_ring_exit(entry, tx_ctrl);
+-	return -1;
++	return ret;
+ }
+ 
+ int wed_tx_ring_reset(struct wed_entry *entry)
+@@ -441,7 +443,7 @@
+ 	for (i = 0; i < ring_len; i++)
+ 		rx_dma_cb_exit(entry, &ring->cell[i]);
+ 
+-	warp_os_free_mem(ring->cell);
++	kvfree(ring->cell);
+ 	warp_dma_buf_free(entry->pdev, desc);
+ 
+ 	if (ring->spare)
+@@ -466,13 +468,12 @@
+ 	if (!entry || !ring_ctrl) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): %s null pointer\n", __func__,
+ 			entry ? "ring_ctrl" : "entry");
+-		goto err_null;
++		return -EINVAL;
+ 	}
+ 
+ 	warp = (struct warp_entry *)entry->warp;
+ 	wifi = &warp->wifi;
+-	hw =  &wifi->hw;
+-	hw_ring_ctrl = &hw->rx[idx];
++	hw = &wifi->hw;
+ 
+ 	ring = &ring_ctrl->ring[idx];
+ 	desc = &ring_ctrl->desc[idx];
+@@ -486,6 +487,9 @@
+ 			goto err_spare_init;
+ 		}
+ 	} else {
++		hw_ring_ctrl = &hw->rx[idx];
++		if (!hw_ring_ctrl->lens)
++			return -EINVAL;
+ 		ring->ring_lens = hw_ring_ctrl->lens;
+ 		/*should find wifi cr & control it*/
+ 		warp_rx_data_ring_get_hw(warp, ring, idx);
+@@ -497,8 +501,7 @@
+ 		goto err_dma_buf_alloc;
+ 	}
+ 
+-	len = sizeof(struct warp_dma_cb) * ring->ring_lens;
+-	warp_os_alloc_mem((unsigned char **)&ring->cell, len, GFP_KERNEL);
++	ring->cell = kvcalloc(ring->ring_lens, sizeof(*ring->cell), GFP_KERNEL);
+ 	if (!ring->cell) {
+ 		warp_dbg(WARP_DBG_ERR, "%s(): alloc mem for ring failed.\n", __func__);
+ 		goto err_ring_cell_alloc;
+@@ -514,8 +517,7 @@
+ 	if (ring->spare)
+ 		rx_ring_hw_desc_base_spare_exit(entry, ring);
+ err_spare_init:
+-err_null:
+-	return -1;
++	return -ENOMEM;
+ }
+ 
+ static int
+@@ -551,9 +553,12 @@
+ 			    ring_ctrl->ring[i].ring_lens, &ring_ctrl->desc[i]);
+ 
+ 	/*free wed rx ring*/
+-	warp_os_free_mem(ring_ctrl->ring);
++	if (ring_ctrl->ring)
++		warp_os_free_mem(ring_ctrl->ring);
+ 	/*free desc*/
+-	warp_os_free_mem(ring_ctrl->desc);
++	if (ring_ctrl->desc)
++		warp_os_free_mem(ring_ctrl->desc);
++	memset(ring_ctrl, 0, sizeof(*ring_ctrl));
+ }
+ 
+ static int
+@@ -565,7 +570,8 @@
+ 	struct wifi_hw *hw = &wifi->hw;
+ 	u8 min_ring_num = warp_get_min_rx_data_ring_num();
+ 	u32 len;
+-	u8 i;
++	int ret = -ENOMEM;
++	u8 i = 0;
+ 
+ 	ring_ctrl->ring_num = hw->rx_ring_num > min_ring_num ?
+ 		hw->rx_ring_num : min_ring_num;
+@@ -592,7 +598,8 @@
+ 	memset(ring_ctrl->ring, 0, len);
+ 
+ 	for (i = 0; i < ring_ctrl->ring_num; i++) {
+-		if (rx_ring_init(entry, i, ring_ctrl) < 0) {
++		ret = rx_ring_init(entry, i, ring_ctrl);
++		if (ret) {
+ 			warp_dbg(WARP_DBG_ERR, "%s(): init rx ring faild\n", __func__);
+ 			goto err;
+ 		}
+@@ -604,8 +611,9 @@
+ 	return 0;
+ err:
+ 	warp_dbg(WARP_DBG_ERR, "%s(): init fail, do ring exit\n", __func__);
++	ring_ctrl->ring_num = i;
+ 	wed_rx_ring_exit(entry, rx_ctrl);
+-	return -1;
++	return ret;
+ }
+ 
+ int wed_rx_ring_reset(struct wed_entry *entry)
+@@ -1089,28 +1097,63 @@
+ #endif /* WED_RX_D_SUPPORT */
+ 	int ret = 0;
+ 
+-	wed_tx_ring_init(entry, tx_ctrl);
++	ret = wed_tx_ring_init(entry, tx_ctrl);
++	if (ret)
++		return ret;
+ #ifdef WED_RX_D_SUPPORT
+ #ifdef WED_RX_HW_RRO_2_0
+-	wed_rx_ring_init(entry, rx_ctrl);
++	ret = wed_rx_ring_init(entry, rx_ctrl);
++	if (ret)
++		goto err_tx;
+ #endif
+ #if defined(WED_RX_HW_RRO_3_0) || defined(WED_RX_HW_RRO_3_1)
+-	if (wifi_cap_rro_3_0 || wifi_cap_rro_3_1)
+-		wed_rx_rro_data_ring_init(entry, rx_ctrl);
++	if (wifi_cap_rro_3_0 || wifi_cap_rro_3_1) {
++		ret = wed_rx_rro_data_ring_init(entry, rx_ctrl);
++		if (ret)
++			goto err_rx;
++	}
+ #endif
+ #ifdef WED_RX_HW_RRO_3_0
+ 	if (wifi_cap_rro_3_0) {
+-		wed_rx_rro_page_ring_init(entry, rx_ctrl);
+-		wed_rx_rro_ind_cmd_ring_init(entry, rx_ctrl);
++		ret = wed_rx_rro_page_ring_init(entry, rx_ctrl);
++		if (ret)
++			goto err_data;
++		ret = wed_rx_rro_ind_cmd_ring_init(entry, rx_ctrl);
++		if (ret)
++			goto err_page;
+ 	}
+ #endif
+ #ifdef WED_RX_HW_RRO_3_1
+-	if (wifi_cap_rro_3_1)
+-		wed_rx_rro_3_1_ring_init(entry, rx_ctrl);
+-#endif /* WED_RX_HW_RRO_3_1 */
+-#endif /* WED_RX_D_SUPPORT */
+-
++	if (wifi_cap_rro_3_1) {
++		ret = wed_rx_rro_3_1_ring_init(entry, rx_ctrl);
++		if (ret)
++			goto err_ind;
++	}
++#endif
++#endif
++	return 0;
++
++#ifdef WED_RX_D_SUPPORT
++#ifdef WED_RX_HW_RRO_3_1
++err_ind:
++	if (wifi_cap_rro_3_0)
++		wed_rx_rro_ind_cmd_ring_exit(entry, rx_ctrl);
++#endif
++#ifdef WED_RX_HW_RRO_3_0
++err_page:
++	if (wifi_cap_rro_3_0)
++		wed_rx_rro_page_ring_exit(entry, rx_ctrl);
++err_data:
++	wed_rx_rro_data_ring_exit(entry, rx_ctrl);
++err_rx:
++#endif
++#ifdef WED_RX_HW_RRO_2_0
++	wed_rx_ring_exit(entry, rx_ctrl);
++err_tx:
++#endif
++	wed_tx_ring_exit(entry, tx_ctrl);
+ 	return ret;
++#endif
+ }
+ 
+ /*
+@@ -1234,7 +1277,11 @@
+ 	struct resource *res;
+ 	int irq;
+ 	unsigned long base_addr;
+-	struct warp_entry *warp = NULL;
++	struct warp_entry *warp = wed->warp;
++
++	if (!warp || warp->wifi.hw.txd_size < sizeof(struct warp_txdmad) ||
++	    warp->wifi.hw.rxd_size < sizeof(struct warp_rxdmad))
++		return -EINVAL;
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, TO_RES_IDX(idx));
+ 	if (!res) {
+@@ -1259,28 +1306,34 @@
+ 	wed->cr_base_addr = res->start;
+ 	/*initial wed hw cap for related decision*/
+ 	warp_conf_hwcap(wed);
+-	/*allocate ring first*/
+-	wed_ring_init(wed);
+-	/*assign tx ring to ad*/
+-	if (wed->warp)
+-		warp = (struct warp_entry *)wed->warp;
+-	else
++	ret = wed_ring_init(wed);
++	if (ret)
+ 		goto err;
+ 
+-#ifdef WED_RX_D_SUPPORT
+ #ifdef WED_RX_HW_RRO_2_0
+-	warp_wed_rro_init(wed);
+-#endif
+-#endif
++	ret = warp_wed_rro_init(wed);
++	if (ret)
++		goto err_ring;
++#endif
++	ret = wed_ser_init(wed);
++	if (ret)
++		goto err_rro;
+ 
+ #ifdef WED_DYNAMIC_TXBM_SUPPORT
+ 	if(IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_TXBM))
+ 		regist_dl_dybm_task(wed);
+ #endif	/* WED_DYNAMIC_TXBM_SUPPORT */
+-	wed_ser_init(wed);
+-	ret = 0;
+-
++	return 0;
++
++err_rro:
++#ifdef WED_RX_HW_RRO_2_0
++	wed_rro_exit(wed);
++err_ring:
++#endif
++	wed_ring_exit(wed);
+ err:
++	devm_iounmap(&pdev->dev, (void *)wed->base_addr);
++	memset(wed, 0, sizeof(*wed));
+ 	return ret;
+ }
+ 
+@@ -1371,9 +1424,16 @@
+ {
+ 	struct warp_entry *warp = (struct warp_entry *)wed->warp;
+ 	struct wifi_entry *wifi = &warp->wifi;
+-	struct warp_ring *ring = &wed->res_ctrl.tx_ctrl.ring_ctrl.ring[ring_id];
++	struct wed_tx_ring_ctrl *ctrl = &wed->res_ctrl.tx_ctrl.ring_ctrl;
++	struct warp_ring *ring;
+ 	u8 *addr;
+ 	u32 size;
++
++	if (ring_id >= ctrl->ring_num)
++		return;
++	ring = &ctrl->ring[ring_id];
++	if (idx >= ring->ring_lens)
++		return;
+ 
+ 	warp_dbg(WARP_DBG_OFF, "==========WED TX RING RAW (%d/0x%x)==========\n",
+ 		 ring_id, idx);

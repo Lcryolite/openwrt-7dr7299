@@ -86,14 +86,50 @@ def main():
     patches = Path(__file__).resolve().parents[1] / "patches/25.12"
     bmc = patches.parent / "6.6/mt_hwifi/070-mt_hwifi-skip-wed-hnat-hook-on-bmc-tx.patch"
     files["package/mtk/drivers/mt_wifi7/patches/028-skip-wed-on-bmc-tx.patch"] = bmc.read_text()
-    warp = "010-warp-wed-instance-config.patch"
-    files[f"package/mtk/drivers/warp/patches/{warp}"] = (patches / warp).read_text()
+    for name in ("029-mt-hwifi-wed-fallback-and-rro.patch",
+                 "030-mt-wifi7-per-command-keys-and-mlo.patch",
+                 "031-mt-wifi7-fe-recovery-and-rx-hooks.patch",
+                 "032-mt-hwifi-wed-irq-errors.patch",
+                 "033-mt-hwifi-bound-rx-copy-and-napi.patch",
+                 "034-mt-hwifi-unwind-pci-rro-and-wed-start.patch",
+                 "035-mt-hwifi-serialize-tx-kicks-and-reuse-napi-skbs.patch",
+                 "036-mt-hwifi-unwind-wdma-start-failures.patch",
+                 "037-mt-hwifi-bound-mlo-aggregation-and-release-phys.patch",
+                 "038-mt-hwifi-validate-bmac-rx-descriptor-lengths.patch",
+                 "039-mt-wifi7-unwind-partial-radio-registration.patch"):
+        files[f"package/mtk/drivers/mt_wifi7/patches/{name}"] = (patches / name).read_text()
+    for name in ("010-warp-wed-instance-config.patch", "011-warp-bind-and-unwind-wed-client.patch",
+                 "012-warp-wo-dma-and-irq-lifetime.patch", "013-warp-validate-wo-firmware-regions.patch",
+                 "014-warp-unwind-wed-and-wdma-rings.patch", "015-warp-wo-command-lifetime.patch",
+                 "016-warp-bound-buffer-pools-and-unwind-dma.patch",
+                 "017-warp-propagate-wdma-start-errors.patch"):
+        files[f"package/mtk/drivers/warp/patches/{name}"] = (patches / name).read_text()
     for name in ("003-sfp-poll-and-vlan-state.patch", "004-bridge-join-rollback.patch",
-                 "005-mdio-and-vlan-errors.patch"):
+                 "005-mdio-and-vlan-errors.patch", "006-rollback-vlan-and-fix-switch-isolation.patch",
+                 "007-rtl8372n-serdes-link-and-mdio.patch",
+                 "008-rtl8372n-check-setup-and-nested-mdio.patch",
+                 "009-rtl8372n-switch-egress-mode-and-restore-conduit.patch",
+                 "010-rtl8372n-avoid-reporting-invalid-mib-samples.patch"):
         files[f"{DSA}/patches/{name}"] = (patches / name).read_text()
     for name in ("999-zzz-5400-7992-factory.patch", "999-zzz-5401-dsa-special-tag.patch",
-                 "999-zzz-5402-hnat-device-refs.patch"):
+                 "999-zzz-5402-hnat-device-refs.patch", "999-zzz-5403-hnat-table-lifetime.patch",
+                 "999-zzz-5404-hnat-dsa-and-wdma-paths.patch",
+                 "999-zzz-5405-hnat-464xlat-slot-and-tag.patch",
+                 "999-zzz-5406-serialize-fe-wlan-recovery.patch",
+                 "999-zzz-5407-hnat-invalidate-stale-bridge-and-wdma-flows.patch",
+                 "999-zzz-5408-bridge-check-port-on-queued-reinjection.patch",
+                 "999-zzz-5409-hnat-check-pppoe-and-transport-offsets.patch",
+                 "999-zzz-5410-hnat-fix-vlan-ownership-and-wdma-slot-reuse.patch",
+                 "999-zzz-5411-hnat-balance-radio-and-device-references.patch",
+                 "999-zzz-5412-hnat-validate-pdma-return-destinations.patch"):
         files[f"{SOC}/patches-6.12/{name}"] = (patches / name).read_text()
+
+    # extra-init takes a field mask. The source uses pad numbers for three LEDs.
+    for pad in (6, 10, 18):
+        old = f"<0x65D8 0x{pad:X} "
+        if files[dts].count(old) != 1:
+            raise SystemExit(f"Unexpected RTL8372N LED{pad} polarity setting")
+        files[dts] = files[dts].replace(old, f"<0x65D8 0x{1 << pad:X} ")
 
     # The profile spans 0x15c000 bytes. The EEPROM NVMEM cell covers only 0x1e00.
     files[dts] = (files[dts]

@@ -1,0 +1,335 @@
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -555,45 +555,42 @@
+ {
+ 	return 0;
+ }
++/* Program each lane once per major phylink configuration. Reprogramming
++ * a live lane from mac_link_up resets the receiver that just acquired link.
++ */
++static int rtl8372n_pcs_post_config(struct phylink_pcs *pcs,
++				     phy_interface_t interface)
++{
++	struct rtl8372n_pcs *lane = container_of(pcs, struct rtl8372n_pcs, pcs);
++
++	/* Both lanes share the indirect SerDes data and command registers. */
++	guard(mutex)(&lane->priv->sds_lock);
++	return rtl837x_serdes_set_mode(lane->priv, PORT_TO_SERDES_IDX(lane->index),
++				       phy_interface_to_rtk_sds_mode(interface));
++}
++
+ static void rtl8372n_sds_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
+-				 struct phylink_link_state *state)
++				       struct phylink_link_state *state)
+ {
+-	int ret;
+-	u32 tmp;
+-	struct rtl8372n_pcs *_pcs = container_of(pcs, struct rtl8372n_pcs, pcs);
+-	struct rtl837x_priv *priv = _pcs->priv;
+-	int port = _pcs->index;
+-
+-	ret = rtl837x_reg_bits_read(priv, RTL8373_MAC_LINK_STS_ADDR, BIT(port), &tmp);
+-	if (ret < 0)
+-		return;
+-	state->link = tmp&1;
+-	state->an_complete = tmp&1;
+-
+-	ret = rtl837x_reg_bits_read(priv, RTL8373_MAC_LINK_DUP_STS_ADDR, BIT(port), &tmp);
+-	if (ret < 0)
+-		return;
+-	state->duplex = tmp&1;
+-
++	struct rtl8372n_pcs *lane = container_of(pcs, struct rtl8372n_pcs, pcs);
++	struct rtl837x_priv *priv = lane->priv;
++	int port = lane->index;
++	u32 link, duplex, rx, tx, speed;
++
++	/* phylink presets link to one. Never publish a partial MDIO sample. */
++	state->link = false;
++	state->an_complete = false;
+ 	state->pause &= ~(MLO_PAUSE_RX | MLO_PAUSE_TX);
+-
+-	ret = rtl837x_reg_bits_read(priv, RTL8373_MAC_RX_PAUSE_STS_ADDR, BIT(port), &tmp);
+-	if (ret < 0)
+-		return;
+-	if (tmp&1)
+-		state->pause |= MLO_PAUSE_RX;
+-
+-	ret = rtl837x_reg_bits_read(priv, RTL8373_MAC_TX_PAUSE_STS_ADDR, BIT(port), &tmp);
+-	if (ret < 0)
++	if (rtl837x_reg_bits_read(priv, RTL8373_MAC_LINK_STS_ADDR, BIT(port), &link) ||
++	    !link ||
++	    rtl837x_reg_bits_read(priv, RTL8373_MAC_LINK_DUP_STS_ADDR, BIT(port), &duplex) ||
++	    rtl837x_reg_bits_read(priv, RTL8373_MAC_RX_PAUSE_STS_ADDR, BIT(port), &rx) ||
++	    rtl837x_reg_bits_read(priv, RTL8373_MAC_TX_PAUSE_STS_ADDR, BIT(port), &tx) ||
++	    rtl837x_reg_bits_read(priv, RTL8373_MAC_LINK_SPD_STS_ADDR(port),
++				   RTL8373_MAC_LINK_SPD_STS_SPD_STS_9_0_MASK(port), &speed))
+ 		return;
+-	if (tmp&1)
+-		state->pause |= MLO_PAUSE_TX;
+ 
+-	ret = rtl837x_reg_read(priv, RTL8373_MAC_LINK_SPD_STS_ADDR(port), &tmp);
+-	if (ret)
+-		return;
+-	tmp = (tmp & RTL8373_MAC_LINK_SPD_STS_SPD_STS_9_0_MASK(port)) >> __ffs(RTL8373_MAC_LINK_SPD_STS_SPD_STS_9_0_MASK(port));
+-	switch (tmp) {
++	switch (speed) {
+ 	case 0:
+ 		state->speed = SPEED_10;
+ 		break;
+@@ -613,12 +610,16 @@
+ 		state->speed = SPEED_5000;
+ 		break;
+ 	default:
+-		state->speed = SPEED_UNKNOWN;
+-		break;
++		return;
+ 	}
+ 
+-    // dev_dbg(priv->dev, "[%s] port(%d) speed: %d, link: %d, duplex: %d\n", __func__,
+-	// 				  port, state->speed, state->link, state->duplex);
++	state->duplex = duplex;
++	if (rx)
++		state->pause |= MLO_PAUSE_RX;
++	if (tx)
++		state->pause |= MLO_PAUSE_TX;
++	state->an_complete = true;
++	state->link = true;
+ }
+ 
+ static int rtl8372n_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+@@ -635,6 +636,7 @@
+ 
+ static const struct phylink_pcs_ops rtl8372n_sds_pcs_ops = {
+ 	.pcs_validate = rtl8372n_pcs_validate,
++	.pcs_post_config = rtl8372n_pcs_post_config,
+ 	.pcs_get_state = rtl8372n_sds_pcs_get_state,
+ 	.pcs_config = rtl8372n_pcs_config,
+ 	.pcs_an_restart = rtl8372n_pcs_an_restart,
+@@ -646,7 +648,6 @@
+ 	if ((port == 3) || (port == 8)) {
+ 		__set_bit(PHY_INTERFACE_MODE_10GKR, config->supported_interfaces);
+ 		__set_bit(PHY_INTERFACE_MODE_10GBASER, config->supported_interfaces);
+-        __set_bit(PHY_INTERFACE_MODE_5GBASER, config->supported_interfaces);
+         __set_bit(PHY_INTERFACE_MODE_USXGMII, config->supported_interfaces);
+         __set_bit(PHY_INTERFACE_MODE_1000BASEX, config->supported_interfaces);
+         __set_bit(PHY_INTERFACE_MODE_2500BASEX, config->supported_interfaces);
+@@ -675,45 +676,13 @@
+ static void rtl8372n_phylink_mac_config(struct phylink_config *config, unsigned int mode,
+ 			const struct phylink_link_state *state)
+ {
+-	struct dsa_port *dp = dsa_phylink_to_port(config);
+-	struct rtl837x_priv *priv = dp->ds->priv;
+-	int port = dp->index;
+-
+-	// dev_info(priv->dev, "\n\ncalled rtl8372n_phylink_mac_config: port: %d, mode: %s\n\n\n", port, phy_modes(interface));
+-
+-	if (!IS_SERDES_PORT(port))
+-		return;
+-	dev_info(priv->dev, "MAC config serdes port(%d) mode (%x)\n", 
+-			  PORT_TO_SERDES_IDX(port), 
+-			  phy_interface_to_rtk_sds_mode(state->interface));
+-
+-	if (rtl837x_serdes_set_mode(priv, PORT_TO_SERDES_IDX(port), phy_interface_to_rtk_sds_mode(state->interface)))
+-		dev_err(priv->dev, "[%s]: Failed to set serdes mode\n", __func__);
++	/* The PCS selects the SerDes mode in pcs_post_config. */
+ }
+ 
+ static void rtl8372n_phylink_mac_link_down(struct phylink_config *config, unsigned int mode,
+ 				phy_interface_t interface)
+ {
+-	struct dsa_port *dp = dsa_phylink_to_port(config);
+-	struct rtl837x_priv *priv = dp->ds->priv;
+-	int port = dp->index;
+-	int ret = 0;
+-
+-	switch (port)
+-	{
+-	case 4 ... 7:
+-		dev_info(priv->dev, "MAC link down on phy port (%d)\n", port);
+-		break;
+-	case 3:
+-	case 8:
+-		dev_info(priv->dev, "MAC link down on serdes port (%d)\n", PORT_TO_SERDES_IDX(port));
+-		break;
+-	}
+-
+-	if (ret) {
+-		dev_err(priv->dev, "failed to disable the port(%d)\n", port);
+-		return;
+-	}
++	/* The switch tracks the PHY and PCS link state in hardware. */
+ }
+ 
+ static void rtl8372n_phylink_mac_link_up(struct phylink_config *config,
+@@ -721,30 +690,7 @@
+ 			phy_interface_t interface, int speed, int duplex,
+ 			bool tx_pause, bool rx_pause)
+ {
+-	struct dsa_port *dp = dsa_phylink_to_port(config);
+-	struct rtl837x_priv *priv = dp->ds->priv;
+-	int port = dp->index;
+-	int ret = 0;
+-
+-	switch (port)
+-	{
+-	case 4 ... 7:
+-		dev_info(priv->dev, "MAC link up on phy port(%d)\n", port);
+-		break;
+-	case 3:
+-	case 8:
+-		dev_info(priv->dev, "MAC link up on serdes port(%d) mode (%x), speed (%d)\n", 
+-							PORT_TO_SERDES_IDX(port), 
+-							phy_interface_to_rtk_sds_mode(interface),
+-							speed);
+-		ret = rtl837x_serdes_set_mode(priv, PORT_TO_SERDES_IDX(port), phy_interface_to_rtk_sds_mode(interface));
+-		break;
+-	}
+-
+-	if (ret) {
+-		dev_err(priv->dev, "[%s]: failed to enable the port(%d)\n", __func__, port);
+-		return;
+-	}
++	/* The switch tracks the PHY and PCS link state in hardware. */
+ }
+ 
+ static const struct phylink_mac_ops rtl8372n_phylink_mac_ops = {
+--- a/src/rtl837x_common.c
++++ b/src/rtl837x_common.c
+@@ -248,7 +248,10 @@
+ int rtl837x_phy_read_c45(struct rtl837x_priv *priv, int phy, int devad, int regnum, u16 *pval)
+ {
+ 	int ret;
+-    u32 tmp;
++	u32 tmp;
++
++	/* Keep the address, data and trigger in the same SMI transaction. */
++	guard(mutex)(&priv->smi_lock);
+ 
+ 	ret = rtl837x_reg_bits_write(priv, RTL8373_SMI_ACCESS_PHY_CTRL_3_ADDR,
+ 			  RTL8373_SMI_ACCESS_PHY_CTRL_3_INDATA_15_0_MASK, phy);
+@@ -342,7 +345,10 @@
+ int rtl837x_phys_write_c45(struct rtl837x_priv *priv, u16 phy_mask, int devad, int regnum, u16 val)
+ {
+ 	int ret;
+-    u32 tmp;
++	u32 tmp;
++
++	/* Keep the address, data and trigger in the same SMI transaction. */
++	guard(mutex)(&priv->smi_lock);
+ 
+ 	ret = rtl837x_reg_write(priv, RTL8373_SMI_ACCESS_PHY_CTRL_0_ADDR, phy_mask);
+ 	if (ret)
+@@ -452,6 +458,8 @@
+ 		return ret;
+ 
+ 	ret = rtl837x_reg_write(priv, RTL8373_SDS_INDACS_WD_ADDR, data);
++	if (ret)
++		return ret;
+ 
+ 	tmp = FIELD_PREP(RTL8373_SDS_INDACS_CMD_SDS_INDEX_MASK, sds_idx) |
+ 				FIELD_PREP(RTL8373_SDS_INDACS_CMD_SDS_PAGE_MASK, sds_page) |
+@@ -1014,45 +1022,46 @@
+ 
+ static int _set_serdes_mode(struct rtl837x_priv *priv, bool is_8224, u8 sds_idx, rtk_sds_mode_t mode)
+ {
++	u32 sub_mode = mode == SERDES_10GQXG ? 2 : 0;
+ 	int ret;
+-	
+-	dev_dbg(priv->dev, "[%s] is_8224: %d\n", __func__, is_8224);
+-	u32 SDS_USX_SUB_MODE = mode==SERDES_10GQXG ? 2 : 0;
+ 
+-	if(sds_idx == 0)
+-	{
+-		ret = rtl837x_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR, 
+-			   RTL8373_SDS_MODE_SEL_SDS0_USX_SUB_MODE_MASK, SDS_USX_SUB_MODE);
+-		if (ret) return ret;
+-		rtl837x_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR,
+-			   RTL8373_SDS_MODE_SEL_SDS0_MODE_SEL_MASK, mode);
+-		if (ret) return ret;
+-	}
+-	else if(sds_idx == 1)
+-	{
+-		rtl837x_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR, 
+-			   RTL8373_SDS_MODE_SEL_SDS1_USX_SUB_MODE_MASK, SDS_USX_SUB_MODE);
+-		if (ret) return ret;
+-		rtl837x_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR,
+-			   RTL8373_SDS_MODE_SEL_SDS1_MODE_SEL_MASK, mode);
+-		if (ret) return ret;
++	if (sds_idx > 1)
++		return -EINVAL;
++
++	ret = rtl837x_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR,
++				     sds_idx ? RTL8373_SDS_MODE_SEL_SDS1_USX_SUB_MODE_MASK :
++					       RTL8373_SDS_MODE_SEL_SDS0_USX_SUB_MODE_MASK,
++				     sub_mode);
++	if (ret)
++		return ret;
++	ret = rtl837x_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR,
++				     sds_idx ? RTL8373_SDS_MODE_SEL_SDS1_MODE_SEL_MASK :
++					       RTL8373_SDS_MODE_SEL_SDS0_MODE_SEL_MASK, mode);
++	if (ret)
++		return ret;
++
++	if (is_8224) {
++		ret = rtl837x_rtl8224_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR,
++						     RTL8373_SDS_MODE_SEL_CFG_MAC3_8221B_MASK, 0);
++		if (ret)
++			return ret;
++		ret = rtl837x_rtl8224_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR,
++						     RTL8373_SDS_MODE_SEL_CFG_MAC8_8221B_MASK, 0);
++		if (ret)
++			return ret;
+ 	}
+ 
+-	if (is_8224)
+-	{
+-        ret = rtl837x_rtl8224_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR, RTL8373_SDS_MODE_SEL_CFG_MAC3_8221B_MASK, 0);
+-		if (ret) return ret;
+-        ret = rtl837x_rtl8224_reg_bits_write(priv, RTL8373_SDS_MODE_SEL_ADDR, RTL8373_SDS_MODE_SEL_CFG_MAC8_8221B_MASK, 0);
+-		if (ret) return ret;
+-		rtl837x_serdes_patch(priv, is_8224, sds_idx, mode);
+-	} else
+-	{
+-		rtl837x_serdes_patch(priv, is_8224, sds_idx, mode);
+-        ret = rtl837x_fiber_fc_en(priv, sds_idx, mode, true);
+-		if (ret) return ret;
+-        ret = rtl837x_sds_nway_set(priv, sds_idx, mode, true);
+-		if (ret) return ret;
+-		
++	ret = rtl837x_serdes_patch(priv, is_8224, sds_idx, mode);
++	if (ret)
++		return ret;
++
++	if (!is_8224) {
++		ret = rtl837x_fiber_fc_en(priv, sds_idx, mode, true);
++		if (ret)
++			return ret;
++		ret = rtl837x_sds_nway_set(priv, sds_idx, mode, true);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	msleep(500);
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -92,6 +92,8 @@
+  	struct mii_bus *bus;
+ 	struct regmap		*map;
+ 	struct mutex		map_lock;
++	struct mutex		smi_lock;
++	struct mutex		sds_lock;
+ 	struct regmap		*map_8224;
+ 	struct mutex		map_8224_lock;
+ 	int			mdio_addr;
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -188,6 +188,8 @@
+ 	}
+ 
+ 	mutex_init(&priv->map_lock);
++	mutex_init(&priv->smi_lock);
++	mutex_init(&priv->sds_lock);
+ 	
+ 	rc = rtl837x_mdio_regmap_config;
+ 	rc.lock_arg = priv;

@@ -1,0 +1,588 @@
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -4542,12 +4542,11 @@
+ {
+ 	int ret = NDIS_STATUS_FAILURE;
+ 	struct _MAC_TABLE_ENTRY *entry = NULL;
+-	struct _MAC_TABLE_ENTRY *setup_link_entry = NULL;
+-	void *link_entry = NULL;
++	struct _MAC_TABLE_ENTRY *link_entry;
+ 	struct mld_entry_t *mld_entry = NULL;
+ 	struct peer_mld peer_mld_hw_info = {0};
+-	struct CMD_STAREC_LINK_INFO_T *link_info = NULL;
+-	uint8_t i = 0;
++	struct CMD_STAREC_LINK_INFO_T links[MLD_LINK_MAX] = {0};
++	uint8_t i, count = 0, link_num;
+ 	struct CMD_STAREC_MLD_SETUP_T *pCmdStaRecMldSetup =
+ 		(struct CMD_STAREC_MLD_SETUP_T *)pHandle;
+ 
+@@ -4580,12 +4579,30 @@
+ 		return ret;
+ 	}
+ 
+-	if (mld_entry->link_num == 0 ||
+-		mld_entry->link_num > MLD_LINK_MAX) {
++	link_num = mld_entry->link_num;
++	if (!link_num || link_num > MLD_LINK_MAX) {
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATFW_MLD, DBG_LVL_ERROR,
+ 			"(ERROR):link_num=%d\n", mld_entry->link_num);
+ 		mt_os_lockless_exit(os_lockless_ctx_get());
+ 		return ret;
++	}
++
++	/* A failed handler leaves its output for the next TLV. Collect the
++	 * links first so a peer update cannot leave partial command bytes.
++	 */
++	for (i = 0; i < MLD_LINK_MAX; i++) {
++		link_entry = mld_entry->link_entry[i];
++		if (!link_entry)
++			continue;
++		if (!link_entry->wdev || count >= link_num)
++			break;
++		links[count].u2WlanIdx = link_entry->wcid;
++		links[count].ucBssIdx = link_entry->wdev->bss_info_argument.ucBssIndex;
++		count++;
++	}
++	if (i != MLD_LINK_MAX || count != link_num) {
++		mt_os_lockless_exit(os_lockless_ctx_get());
++		return NDIS_STATUS_FAILURE;
+ 	}
+ 
+ 	ret = hc_get_peer_mld(pAd, entry->wcid, &peer_mld_hw_info);
+@@ -4597,10 +4614,9 @@
+ 		return ret;
+ 	}
+ 
+-	setup_link_entry = (struct _MAC_TABLE_ENTRY *)mld_entry->link_entry[mld_entry->setup_link_id];
+ 	pCmdStaRecMldSetup->u2Tag = UNI_CMD_STAREC_MLD_SETUP;
+-	pCmdStaRecMldSetup->u2Length = sizeof(struct CMD_STAREC_MLD_SETUP_T) +
+-		sizeof(struct CMD_STAREC_LINK_INFO_T) * mld_entry->link_num;
++	pTagHandle->u4DyncBufSize = sizeof(links[0]) * count;
++	pCmdStaRecMldSetup->u2Length = sizeof(*pCmdStaRecMldSetup) + pTagHandle->u4DyncBufSize;
+ #ifdef CFG_BIG_ENDIAN
+ 	pCmdStaRecMldSetup->u2Tag = cpu2le16(pCmdStaRecMldSetup->u2Tag);
+ 	pCmdStaRecMldSetup->u2Length = cpu2le16(pCmdStaRecMldSetup->u2Length);
+@@ -4609,23 +4625,11 @@
+ 	pCmdStaRecMldSetup->u2PrimaryMldId = peer_mld_hw_info.mld_primary_idx;
+ 	pCmdStaRecMldSetup->u2SecondMldId = peer_mld_hw_info.mld_secondary_idx;
+ 	pCmdStaRecMldSetup->u2SetupWlanId = mld_entry->setup_link_wcid;
+-	pCmdStaRecMldSetup->ucLinkNumber = mld_entry->link_num;
++	pCmdStaRecMldSetup->ucLinkNumber = count;
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_INFO,
+ 		"=> UNI_CMD_STAREC_MLD_SETUP (STA_REC_MLD_SETUP_FEATURE)\n");
+ 
+-	link_info = (struct CMD_STAREC_LINK_INFO_T *)pCmdStaRecMldSetup->aucLinkInfo;
+-
+-	for (i = 0; i < MLD_LINK_MAX; i++) {
+-		link_entry = mld_entry->link_entry[i];
+-		if (link_entry) {
+-			link_info->u2WlanIdx =  ((struct _MAC_TABLE_ENTRY *)link_entry)->wcid;
+-			link_info->ucBssIdx = ((struct _MAC_TABLE_ENTRY *)link_entry)->wdev->bss_info_argument.ucBssIndex;
+-			MTWF_DBG(pAd, DBG_CAT_FW, CATFW_MLD, DBG_LVL_INFO,
+-				"i=%d,wcid=%d,bss_idx=%d\n",
+-				i, link_info->u2WlanIdx, link_info->ucBssIdx);
+-			link_info++;
+-		}
+-	}
++	os_move_mem(pCmdStaRecMldSetup->aucLinkInfo, links, pTagHandle->u4DyncBufSize);
+ 	mt_os_lockless_exit(os_lockless_ctx_get());
+ 
+ 	if (entry->vendor_ie.mtk_mlo_enable & MEDIATEK_TLV1_TYPE4_MLO_V1) {
+@@ -5011,7 +5015,7 @@
+ 	{
+ 		.u8CmdFeature = STA_REC_INSTALL_KEY_FEATURE,
+ 		.u4StructSize = sizeof(CMD_WTBL_SECURITY_KEY_V2_T),
+-		.u4DyncBufSize = 0, /* Size Calculated by UniCmdStaRecExtraAllocDynSizeCheck */
++		.u4DyncBufSize = 0,
+ 		.u2TLVNumber = 1,
+ 		.pfHandler = UniCmdStaRecInstallKeyFeature
+ 	},
+@@ -5115,7 +5119,7 @@
+ 	{
+ 		.u8CmdFeature = STA_REC_MLD_SETUP_FEATURE,
+ 		.u4StructSize = sizeof(struct CMD_STAREC_MLD_SETUP_T),
+-		.u4DyncBufSize = 0, /* Size Calculated by UniCmdStaRecExtraAllocDynSizeCheck */
++		.u4DyncBufSize = 0,
+ 		.u2TLVNumber = 1,
+ 		.pfHandler = UniCmdStaRecMldSetup
+ 	},
+@@ -5166,56 +5170,6 @@
+ 	},
+ };
+ 
+-UINT32 UniCmdStaRecExtraAllocDynSizeCheck(
+-	struct _RTMP_ADAPTER *pAd,
+-	STA_REC_CFG_T *pStaRecCfg)
+-{
+-	UINT32 cmd_len = 0;
+-	UINT32 dynsize = 0;
+-	UINT32 StaRecTabSize = ARRAY_SIZE(UniCmdStaRecTab);
+-	UINT32 i = 0;
+-
+-	for (i = 0; i < StaRecTabSize; i++) {
+-		if (pStaRecCfg->u8EnableFeature & UniCmdStaRecTab[i].u8CmdFeature) {
+-			cmd_len = 0;
+-			UniCmdStaRecTab[i].u4DyncBufSize = 0;
+-			if (UniCmdStaRecTab[i].u8CmdFeature == STA_REC_INSTALL_KEY_FEATURE) {
+-				chip_fill_key_install_uni_cmd_dynsize_check(
+-						pAd->hdev_ctrl, &pStaRecCfg->asic_sec_info, &cmd_len);
+-				/* For buffer offset process later. */
+-				UniCmdStaRecTab[i].u4DyncBufSize = cmd_len;
+-			}
+-#ifdef DOT11_EHT_BE
+-			else if (UniCmdStaRecTab[i].u8CmdFeature == STA_REC_MLD_SETUP_FEATURE) {
+-				struct _MAC_TABLE_ENTRY *entry = NULL;
+-				struct mld_entry_t *mld_entry = NULL;
+-
+-				entry = pStaRecCfg->pEntry;
+-				if (entry != NULL) {
+-					mt_os_lockless_enter(os_lockless_ctx_get());
+-					mld_entry = get_mld_entry_by_mac(entry->mlo.mld_addr);
+-					if (mld_entry) {
+-						if ((entry->mlo.mlo_en == 1) &&
+-							!MAC_ADDR_EQUAL(mld_entry->addr, ZERO_MAC_ADDR) &&
+-							((mld_entry->link_num > 0) &&
+-							(mld_entry->link_num <= MLD_LINK_MAX))) {
+-							cmd_len =
+-								(sizeof(struct CMD_STAREC_LINK_INFO_T) * mld_entry->link_num);
+-							/* For buffer offset process later. */
+-							UniCmdStaRecTab[i].u4DyncBufSize = cmd_len;
+-						}
+-					}
+-					mt_os_lockless_exit(os_lockless_ctx_get());
+-				}
+-			}
+-#endif /* DOT11_EHT_BE */
+-			dynsize += cmd_len;
+-		}
+-	}
+-
+-	return dynsize;
+-}
+-
+ #ifndef WLAN_STATUS_SUCCESS
+ #define WLAN_STATUS_SUCCESS ((UINT32)0x00000000L)
+ #endif
+@@ -5426,6 +5380,7 @@
+ 	struct UNI_CMD_STAREC_INFO_T *pCmdStaRecUpdate = NULL;
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	UINT32 StaRecTabSize = ARRAY_SIZE(UniCmdStaRecTab);
++	UINT32 key_size = 0;
+ 	BOOLEAN	bNeedReSyncDelete = FALSE;
+ 	UINT8 retry = STAREC_RETRY;
+ 
+@@ -5443,7 +5398,18 @@
+ 		if (pStaRecCfg->u8EnableFeature & UniCmdStaRecTab[i].u8CmdFeature)
+ 			u4CmdNeedMaxBufSize += UniCmdStaRecTab[i].u4StructSize;
+ 	}
+-	u4CmdNeedMaxBufSize += UniCmdStaRecExtraAllocDynSizeCheck(pAd, pStaRecCfg);
++	/* Per-request lengths must not be shared across radios. Reserve the
++	 * maximum link array, then advance by the actual serialized count.
++	 */
++	if (pStaRecCfg->u8EnableFeature & STA_REC_INSTALL_KEY_FEATURE) {
++		chip_fill_key_install_uni_cmd_dynsize_check(pAd->hdev_ctrl,
++			&pStaRecCfg->asic_sec_info, &key_size);
++		u4CmdNeedMaxBufSize += key_size;
++	}
++#ifdef DOT11_EHT_BE
++	if (pStaRecCfg->u8EnableFeature & STA_REC_MLD_SETUP_FEATURE)
++		u4CmdNeedMaxBufSize += sizeof(struct CMD_STAREC_LINK_INFO_T) * MLD_LINK_MAX;
++#endif
+ 
+ UniCmdStaRecUpdate_restart:
+ 	/* Clear command result first */
+@@ -5477,9 +5443,13 @@
+ 	for (i = 0; i < StaRecTabSize; i++) {
+ 		if (pStaRecCfg->u8EnableFeature & UniCmdStaRecTab[i].u8CmdFeature) {
+ 			if (UniCmdStaRecTab[i].pfHandler != NULL) {
+-				Ret = ((PFN_STAREC_HANDLE)(UniCmdStaRecTab[i].pfHandler))(pAd, pStaRecCfg, &UniCmdStaRecTab[i], pNextHeadBuf);
++				UNI_CMD_TAG_HANDLE_T tag = UniCmdStaRecTab[i];
++
++				if (tag.u8CmdFeature == STA_REC_INSTALL_KEY_FEATURE)
++					tag.u4DyncBufSize = key_size;
++				Ret = ((PFN_STAREC_HANDLE)tag.pfHandler)(pAd, pStaRecCfg, &tag, pNextHeadBuf);
+ 				if (Ret == NDIS_STATUS_SUCCESS) {
+-					pNextHeadBuf += (UniCmdStaRecTab[i].u4StructSize + UniCmdStaRecTab[i].u4DyncBufSize);
++					pNextHeadBuf += tag.u4StructSize + tag.u4DyncBufSize;
+ 					u2TLVNumber += UniCmdStaRecTab[i].u2TLVNumber;
+ 					MTWF_DBG(NULL, DBG_CAT_FW, CATFW_STAREC, DBG_LVL_DEBUG,
+ 						"The hanlder of tag (0x%llx) return success!\n", UniCmdStaRecTab[i].u8CmdFeature);
+--- a/mt_wifi/chip/mcu/fw_cmd.c
++++ b/mt_wifi/chip/mcu/fw_cmd.c
+@@ -2545,26 +2545,10 @@
+ 	struct _ASIC_SEC_INFO *asic_sec_info,
+ 	OUT UINT32 *cmd_len)
+ {
+-	UINT32 size = 0;
+-	if (IS_CIPHER_WEP(asic_sec_info->Cipher))
+-		size += sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-	else if (IS_CIPHER_TKIP(asic_sec_info->Cipher))
+-		size += sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-	else if (IS_CIPHER_CCMP128(asic_sec_info->Cipher) ||
+-		 IS_CIPHER_CCMP256(asic_sec_info->Cipher) ||
+-		 IS_CIPHER_GCMP128(asic_sec_info->Cipher) ||
+-		 IS_CIPHER_GCMP256(asic_sec_info->Cipher))
+-		size += sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-	if (IS_CIPHER_BIP_CMAC128(asic_sec_info->Cipher) ||
+-	    IS_CIPHER_BIP_CMAC256(asic_sec_info->Cipher))
+-		size += sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-	else if (IS_CIPHER_CCMP128(asic_sec_info->Cipher) && asic_sec_info->Key.KeyLen == 32)
+-		size += sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-
+-	if (asic_sec_info->bigtk_key_len)
+-		size += sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-
+-	*cmd_len = size;
++	struct wtbl_key_set keys = wtbl_select_keys(asic_sec_info);
++
++	*cmd_len = (keys.data + keys.igtk + keys.bigtk) *
++		   sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+--- a/mt_wifi/common/security/cmm_sec.c
++++ b/mt_wifi/common/security/cmm_sec.c
+@@ -1604,6 +1604,30 @@
+ 
+ 
+ #ifdef WIFI_UNIFIED_COMMAND
++/* Use exactly the same selection for command sizing and serialization. */
++struct wtbl_key_set wtbl_select_keys(const struct _ASIC_SEC_INFO *info)
++{
++	struct wtbl_key_set keys = {};
++	UINT32 cipher = info->Cipher;
++
++	if (!IS_ADDKEY_OPERATION(info))
++		return keys;
++
++	keys.data = info->Key.KeyLen && (IS_CIPHER_WEP(cipher) ||
++		IS_CIPHER_TKIP(cipher) || IS_CIPHER_CCMP_OR_GCMP(cipher));
++	if (!IS_GROUPKEY_OPERATION(info))
++		return keys;
++
++	keys.igtk = info->IGTKKeyLen &&
++		(IS_CIPHER_BIP_CMAC128(cipher) || IS_CIPHER_BIP_CMAC256(cipher)
++#ifndef SOFT_BIP_GMAC
++		 || IS_CIPHER_BIP_GMAC128(cipher) || IS_CIPHER_BIP_GMAC256(cipher)
++#endif
++		);
++	keys.bigtk = info->bigtk_key_len != 0;
++	return keys;
++}
++
+ INT32 fill_uni_cmd_wtbl_key_info_struc_v2(
+ 	IN void *hdev_ctrl,
+ 	IN struct _ASIC_SEC_INFO *pInfo,
+@@ -1612,140 +1636,156 @@
+ 	rWtblSecurityKey->ucEntryCount = 0;
+ 	if (IS_REMOVEKEY_OPERATION(pInfo)) {
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_REMOVE_KEY_OP;
+-	} else if (pInfo->bigtk_key_len) { /* Add BIGTK */
+-		struct _RTMP_CHIP_CAP *chip_cap = hc_get_chip_cap(hdev_ctrl);
++	} else {
++		struct wtbl_key_set keys = wtbl_select_keys(pInfo);
+ 		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+-		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+ 
+ 		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+-		wtbl_bip->ucKeyIdx = pInfo->bigtk_key_idx;
+-		wtbl_bip->ucKeyLength = pInfo->bigtk_key_len;
+-		wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-		os_move_mem(&wtbl_bip->aucBipn, &pInfo->tx_tsc, LEN_WPA_TSC);
+-		wtbl_bip->ucBcnProtMode = chip_cap->bcn_prot_sup;
++		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
++
++		if (keys.data) {
++			SEC_KEY_INFO *pSecKey = &pInfo->Key;
++			UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_cipher =
++				(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++
++			wtbl_cipher->ucKeyIdx = pInfo->KeyIdx;
++			if (pSecKey->KeyLen > sizeof(wtbl_cipher->aucKeyMaterial)) {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++					"KeyLen is larger than the aucKeyMaterial\n");
++				return NDIS_STATUS_FAILURE;
++			}
++			wtbl_cipher->ucKeyLength = pSecKey->KeyLen;
++			wtbl_cipher->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
++			os_move_mem(wtbl_cipher->aucKeyMaterial, pSecKey->Key,
++				    wtbl_cipher->ucKeyLength);
++			if (IS_CIPHER_WEP(pInfo->Cipher)) {
++				if (pSecKey->KeyLen == LEN_WEP40)
++					wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP40;
++				else if (pSecKey->KeyLen == LEN_WEP104)
++					wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP104;
++				else if (pSecKey->KeyLen == LEN_WEP128)
++					wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP128;
++			} else if (IS_CIPHER_TKIP(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_TKIP;
++				os_move_mem(&wtbl_cipher->aucKeyMaterial[16],
++					    pSecKey->RxMic, LEN_TKIP_MIC);
++				os_move_mem(&wtbl_cipher->aucKeyMaterial[24],
++					    pSecKey->TxMic, LEN_TKIP_MIC);
++			} else if (IS_CIPHER_CCMP128(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP128;
++			} else if (IS_CIPHER_CCMP256(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP256;
++			} else if (IS_CIPHER_GCMP128(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP128;
++			} else if (IS_CIPHER_GCMP256(pInfo->Cipher)) {
++				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP256;
++			} else {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++					"Not support Cipher[0x%x]\n", pInfo->Cipher);
++				return NDIS_STATUS_FAILURE;
++			}
++
++			wtbl_cipher->u2WlanIndex = cpu2le16(pInfo->Wcid);
++			wtbl_cipher->ucMgmtProtection = 0;
++			wtbl_cipher->fgNeedRsp = 0;
++
++			rWtblSecurityKey->ucEntryCount++;
++			buf += wtbl_cipher->ucSubLength;
++
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"Install PTK/GTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
++				wtbl_cipher->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2,
++				wtbl_cipher->ucCipherId, wtbl_cipher->ucKeyIdx);
++		}
++
++		if (keys.igtk) {
++			UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip =
++				(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++
++			if (pInfo->IGTKKeyLen > sizeof(wtbl_bip->aucKeyMaterial) ||
++			    pInfo->IGTKKeyLen > sizeof(pInfo->IGTK))
++				return NDIS_STATUS_FAILURE;
++			wtbl_bip->ucKeyIdx = pInfo->igtk_key_idx;
++			wtbl_bip->ucKeyLength = pInfo->IGTKKeyLen;
++			wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
++			if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_256;
++			else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_128;
++			else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_256;
++			else
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_128;
++			os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->IGTK,
++				    pInfo->IGTKKeyLen);
++
++			wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
++			wtbl_bip->ucMgmtProtection = 0;
++			wtbl_bip->fgNeedRsp = 0;
++
++			rWtblSecurityKey->ucEntryCount++;
++			buf += wtbl_bip->ucSubLength;
++
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"Install IGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
++				wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2,
++				wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
++		}
++
++		if (keys.bigtk) {
++			struct _RTMP_CHIP_CAP *chip_cap = hc_get_chip_cap(hdev_ctrl);
++			UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip =
++				(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
++
++			if (pInfo->bigtk_key_len > sizeof(wtbl_bip->aucKeyMaterial) ||
++			    pInfo->bigtk_key_len > sizeof(pInfo->bigtk))
++				return NDIS_STATUS_FAILURE;
++			wtbl_bip->ucKeyIdx = pInfo->bigtk_key_idx;
++			wtbl_bip->ucKeyLength = pInfo->bigtk_key_len;
++			wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
++			os_move_mem(&wtbl_bip->aucBipn, &pInfo->tx_tsc, LEN_WPA_TSC);
++			wtbl_bip->ucBcnProtMode = chip_cap->bcn_prot_sup;
+ #ifdef SOFT_BIP_GMAC
+-		if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) || IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
+-			wtbl_bip->ucBcnProtMode = BCN_PROT_EN_SW_MODE;
++			if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) ||
++			    IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
++				wtbl_bip->ucBcnProtMode = BCN_PROT_EN_SW_MODE;
+ #endif
+-		if (IS_CIPHER_BIP_CMAC128(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_128;
+-		else if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_256;
+-		else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_128;
+-		else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_256;
+-		else {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-				"Not support BIGTK[0x%x]\n", pInfo->Cipher);
++			if (IS_CIPHER_BIP_CMAC128(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_128;
++			else if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_CMAC_256;
++			else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_128;
++			else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
++				wtbl_bip->ucCipherId = SEC_CIPHER_ID_BCN_PROT_GMAC_256;
++			else {
++				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
++					"Not support BIGTK[0x%x]\n", pInfo->Cipher);
++				return NDIS_STATUS_FAILURE;
++			}
++			os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->bigtk,
++				    pInfo->bigtk_key_len);
++
++			wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
++			wtbl_bip->ucMgmtProtection = 0;
++			wtbl_bip->fgNeedRsp = 0;
++
++			rWtblSecurityKey->ucEntryCount++;
++			buf += wtbl_bip->ucSubLength;
++
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"Install BIGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
++				wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2,
++				wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"BcnProtMode = %d\n", wtbl_bip->ucBcnProtMode);
++		}
++
++		if (rWtblSecurityKey->ucEntryCount == 0) {
++			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
++				"No HW key entries installed (Cipher=0x%x)\n", pInfo->Cipher);
+ 			return NDIS_STATUS_FAILURE;
+ 		}
+-		os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->bigtk, pInfo->bigtk_key_len);
+-
+-		wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
+-		wtbl_bip->ucMgmtProtection = 0;
+-		wtbl_bip->fgNeedRsp = 0;
+-
+-		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+-		rWtblSecurityKey->ucEntryCount++;
+-		buf += wtbl_bip->ucSubLength;
+-
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"Install BIGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
+-			wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"BcnProtMode = %d\n", wtbl_bip->ucBcnProtMode);
+-	} else if (IS_CIPHER_BIP_CMAC128(pInfo->Cipher)
+-			|| IS_CIPHER_BIP_CMAC256(pInfo->Cipher)
+-			|| IS_CIPHER_BIP_GMAC128(pInfo->Cipher)
+-			|| IS_CIPHER_BIP_GMAC256(pInfo->Cipher)) { /* Add IGTK */
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+-		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_bip = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+-
+-#ifdef SOFT_BIP_GMAC
+-		if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher) || IS_CIPHER_BIP_GMAC256(pInfo->Cipher)) {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_NOTICE,
+-				"HW does not support BIP-GMAC for IGTK and return!\n");
+-			return NDIS_STATUS_FAILURE;
+-		}
+-#endif /* SOFT_BIP_GMAC */
+-
+-		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+-		wtbl_bip->ucKeyIdx = pInfo->igtk_key_idx;
+-		wtbl_bip->ucKeyLength = pInfo->IGTKKeyLen;
+-		wtbl_bip->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-		if (IS_CIPHER_BIP_CMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_256;
+-		else if (IS_CIPHER_BIP_GMAC128(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_128;
+-		else if (IS_CIPHER_BIP_GMAC256(pInfo->Cipher))
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_GMAC_256;
+-		else
+-			wtbl_bip->ucCipherId = SEC_CIPHER_ID_BIP_CMAC_128;
+-		os_move_mem(wtbl_bip->aucKeyMaterial, pInfo->IGTK, pInfo->IGTKKeyLen);
+-
+-		wtbl_bip->u2WlanIndex = cpu2le16(pInfo->Wcid);
+-		wtbl_bip->ucMgmtProtection = 0;
+-		wtbl_bip->fgNeedRsp = 0;
+-
+-		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+-		rWtblSecurityKey->ucEntryCount++;
+-		buf += wtbl_bip->ucSubLength;
+-
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"Install IGTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
+-			wtbl_bip->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_bip->ucCipherId, wtbl_bip->ucKeyIdx);
+-	} else { /* Add PTK or GTK */
+-		SEC_KEY_INFO *pSecKey = &pInfo->Key;
+-		UINT8 *buf = rWtblSecurityKey->aucBuffer;
+-		UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *wtbl_cipher = (UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T *)buf;
+-
+-		rWtblSecurityKey->ucAddRemove = CMD_SEC_KEY_ADD_KEY_OP;
+-		wtbl_cipher->ucKeyIdx = pInfo->KeyIdx;
+-		if (pSecKey->KeyLen > sizeof(wtbl_cipher->aucKeyMaterial)) {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-				"KeyLen is larger than the aucKeyMaterial\n");
+-			return NDIS_STATUS_FAILURE;
+-		} else
+-			wtbl_cipher->ucKeyLength = pSecKey->KeyLen;
+-		wtbl_cipher->ucSubLength = sizeof(UNI_CMD_WTBL_SEC_CIPHER_GENERAL_T);
+-		os_move_mem(wtbl_cipher->aucKeyMaterial, pSecKey->Key, wtbl_cipher->ucKeyLength);
+-		if (IS_CIPHER_WEP(pInfo->Cipher)) {
+-			if (pSecKey->KeyLen == LEN_WEP40)
+-				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP40;
+-			else if (pSecKey->KeyLen == LEN_WEP104)
+-				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP104;
+-			else if (pSecKey->KeyLen == LEN_WEP128)
+-				wtbl_cipher->ucCipherId = SEC_CIPHER_ID_WEP128;
+-		} else if (IS_CIPHER_TKIP(pInfo->Cipher)) {
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_TKIP;
+-			os_move_mem(&wtbl_cipher->aucKeyMaterial[16], pSecKey->RxMic, LEN_TKIP_MIC);
+-			os_move_mem(&wtbl_cipher->aucKeyMaterial[24], pSecKey->TxMic, LEN_TKIP_MIC);
+-		} else if (IS_CIPHER_CCMP128(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP128;
+-		else if (IS_CIPHER_CCMP256(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_CCMP256;
+-		else if (IS_CIPHER_GCMP128(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP128;
+-		else if (IS_CIPHER_GCMP256(pInfo->Cipher))
+-			wtbl_cipher->ucCipherId = SEC_CIPHER_ID_GCMP256;
+-		else {
+-			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+-				"Not support Cipher[0x%x]\n", pInfo->Cipher);
+-			return NDIS_STATUS_FAILURE;
+-		}
+-
+-		wtbl_cipher->u2WlanIndex = cpu2le16(pInfo->Wcid);
+-		wtbl_cipher->ucMgmtProtection = 0;
+-		wtbl_cipher->fgNeedRsp = 0;
+-
+-		rWtblSecurityKey->u2RekeyWlanIdx2 = cpu2le16(pInfo->Wcid2);
+-		rWtblSecurityKey->ucEntryCount++;
+-		buf += wtbl_cipher->ucSubLength;
+-
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_INFO,
+-			"Install PTK/GTK, u2WlanIndex = %d, u2RekeyWlanIdx2 = %d, ucCipherId = %d, ucKeyIdx = %d\n",
+-			wtbl_cipher->u2WlanIndex, rWtblSecurityKey->u2RekeyWlanIdx2, wtbl_cipher->ucCipherId, wtbl_cipher->ucKeyIdx);
+ 	}
+ 
+ 	return NDIS_STATUS_SUCCESS;
+--- a/mt_wifi/include/common/security/sec.h
++++ b/mt_wifi/include/common/security/sec.h
+@@ -192,6 +192,14 @@
+ 	OUT CMD_WTBL_SECURITY_KEY_T * rWtblSecurityKey);
+ 
+ #ifdef WIFI_UNIFIED_COMMAND
++struct wtbl_key_set {
++	bool data;
++	bool igtk;
++	bool bigtk;
++};
++
++struct wtbl_key_set wtbl_select_keys(const struct _ASIC_SEC_INFO *info);
++
+ INT32 fill_uni_cmd_wtbl_key_info_struc_v2(
+ 	IN void *hdev_ctrl,
+ 	IN struct _ASIC_SEC_INFO *pInfo,
+--- a/mt_wifi/os/linux/cfg80211/cfg80211_ap.c
++++ b/mt_wifi/os/linux/cfg80211/cfg80211_ap.c
+@@ -2448,7 +2448,8 @@
+ 						tx_tsc[0]++;
+ 						os_move_mem(&info->tx_tsc, &tx_tsc, LEN_WPA_TSC);
+ 						os_move_mem(&info->PeerAddr[0], BROADCAST_ADDR, MAC_ADDR_LEN);
+-						os_move_mem(info->Key.Key, pKeyInfo->KeyBuf, pKeyInfo->KeyLen);
++						/* This callback installs only the beacon protection key. */
++						info->Cipher = pWdev->SecConfig.PmfCfg.igtk_cipher;
+ 						os_move_mem(info->bigtk, pKeyInfo->KeyBuf, pKeyInfo->KeyLen);
+ 						/* Install Shared key */
+ 						NdisZeroMemory(&pWdev->bss_info_argument.bcn_prot_cfg, sizeof(pWdev->bss_info_argument.bcn_prot_cfg));

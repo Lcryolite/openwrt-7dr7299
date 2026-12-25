@@ -4,6 +4,13 @@ set -euo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd)
 source_dir=$(realpath "${1:?Expected a build tree}")
 out=$(realpath -m "${2:?Expected a new artifact directory}")
+official=$(sed -n 's/^official=//p' "$scripts/../configs/review-25.12.conf")
+[[ $official =~ ^[0-9a-f]{40}$ ]]
+cd "$source_dir"
+for path in target/linux/generic/{backport-6.12/625-*,pending-6.12/{150-,151-,736-06-}*}.patch \
+  package/base-files/files/{sbin/sysupgrade,etc/uci-defaults/11_network-migrate-bridges}; do
+  git show "$official:$path" | cmp - "$path"
+done
 cd "$source_dir/bin/targets/mediatek/filogic"
 shopt -s nullglob
 images=(*-tplink_tl-7dr7299-v1-squashfs-sysupgrade.itb)
@@ -24,7 +31,7 @@ for version in 'dnsmasq-full - 2.93-r6' 'dropbear - 2026.95-r2' 'libopenssl3 - 3
     exit 1
   }
 done
-for package in fitblk kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp \
+for package in fitblk kmod-pppoe ppp-mod-pppoe kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp \
   kmod-mt_wifi7 kmod-mt_hwifi kmod-mtk_pci kmod-mt7992 kmod-mediatek_hnat \
   kmod-mtk_wed kmod-warp mt7988-wo-firmware mtwifi-cfg-ucode wifi-profile \
   luci-app-mtwifi-cfg luci-theme-bootstrap firewall4 kmod-dummy kmod-nft-fullcone; do
@@ -38,7 +45,9 @@ if grep -Ei '^(swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7d
   exit 1
 fi
 /usr/bin/python3 "$scripts/verify-25.12-fit.py" "$image" "$recovery"
-bash "$scripts/verify-25.12-board.sh" "$image"
+bash "$scripts/verify-25.12-board.sh" "$image" "$source_dir"
+install -m 600 "$source_dir/.config" build.config
+cmp build.config "$source_dir/.config"
 mkdir "$out"
 "$source_dir/staging_dir/host/bin/fwtool" -i "$out/metadata.json" "$image"
 jq -e '.version.target == "mediatek/filogic" and

@@ -1,0 +1,174 @@
+--- a/warp_platform/warp_mtk.h
++++ b/warp_platform/warp_mtk.h
+@@ -21,9 +21,9 @@
+ #include <net/ra_nat.h>
+ 
+ extern int (*ra_sw_nat_hook_tx)(struct sk_buff *skb, int gmac_no);
+-extern int (*hnat_set_wdma_pse_port_state)(int wdma_idx, int up);
+-extern int (*hnat_get_wdma_rx_port)(int wdma_idx);
+-extern int (*hnat_get_wdma_tx_port)(int wdma_idx);
++extern int (*hnat_set_wdma_pse_port_state)(u32 wdma_idx, bool up);
++extern int (*hnat_get_wdma_rx_port)(u32 wdma_idx);
++extern int (*hnat_get_wdma_tx_port)(u32 wdma_idx);
+ 
+ /* global definition */
+ #define WED_DEV_NODE "mediatek,wed"
+--- a/warp_platform/warp_mtk.c
++++ b/warp_platform/warp_mtk.c
+@@ -82,7 +82,7 @@
+ 
+ 	skb = (struct sk_buff *)info->pkt;
+ 
+-	if (skb && IS_SPACE_AVAILABLE_HEAD(skb) && !skb_shared(skb) && !skb_cloned(skb)) {
++	if (idx <= 2 && skb && IS_SPACE_AVAILABLE_HEAD(skb) && !skb_shared(skb) && !skb_cloned(skb)) {
+ 		memset(skb->head, 0, FOE_INFO_LEN);
+ 		if (idx == 2)
+ 			FOE_MAGIC_TAG(skb) = FOE_MAGIC_WED2;
+@@ -109,12 +109,20 @@
+ 	/* This HNAT ABI consumes head metadata only. The TX buffer has
+ 	 * already been DMA mapped, so never unshare or relocate it here.
+ 	 */
+-	if (!skb || !IS_SPACE_AVAILABLE_HEAD(skb) ||
++	if (idx > 2 || !skb || !IS_SPACE_AVAILABLE_HEAD(skb) ||
+ 	    FOE_TAG_PROTECT(skb) != TAG_PROTECT || FOE_ALG(skb) ||
+ 	    (FOE_AI(skb) != HIT_UNBIND_RATE_REACH && FOE_AI(skb) != HIT_UNBIND) ||
+ 	    skb_cloned(skb) || skb_shared(skb))
+ 		return 0;
+ 
++#ifdef CONFIG_MEDIATEK_NETSYS_V3
++	/* NETSYS v3 names hnat_desc.filled as rsv0 in the WARP ABI.
++	 * Only HNAT packets with a staged tuple need WDMA metadata.
++	 */
++	BUILD_BUG_ON(sizeof(struct dmad_rx_descinfo4) != FOE_INFO_LEN);
++	if (((struct dmad_rx_descinfo4 *)skb->head)->rsv0 != 0x7)
++		return 0;
++#endif
+ 	rcu_read_lock();
+ 	hook = READ_ONCE(ra_sw_nat_hook_tx);
+ 	if (!hook)
+@@ -147,13 +155,17 @@
+ int
+ wdma_pse_port_config_state(u8 wdma_idx, bool up_state)
+ {
+-	if (hnat_set_wdma_pse_port_state) {
+-		warp_dbg(WARP_DBG_INF, "%s(): Set wdma idx = %u pse port state as %s\n",
+-			__func__, wdma_idx, up_state ? "on" : "off");
+-		return hnat_set_wdma_pse_port_state(wdma_idx, up_state);
+-	}
++	typeof(hnat_set_wdma_pse_port_state) hook;
++	int ret = -EOPNOTSUPP;
+ 
+-	warp_dbg(WARP_DBG_ERR, "%s(): hnat_set_wdma_pse_port_state() is null\n", __func__);
+-	return -EOPNOTSUPP;
++	rcu_read_lock();
++	hook = READ_ONCE(hnat_set_wdma_pse_port_state);
++	if (hook)
++		ret = hook(wdma_idx, up_state);
++	rcu_read_unlock();
++	if (ret)
++		warp_dbg(WARP_DBG_ERR, "%s(): WDMA %u PSE state %u failed (%d)\n",
++			 __func__, wdma_idx, up_state, ret);
++	return ret;
+ }
+ 
+--- a/warp_hw.h
++++ b/warp_hw.h
+@@ -135,7 +135,11 @@
+ void warp_wed_512_support_hw(struct wed_entry *wed, u8 *enable);
+ void warp_wdma_init_hw(struct wed_entry *wed, struct wdma_entry *wdma, int idx);
+ void warp_wdma_ring_init_hw(struct wed_entry *wed, struct wdma_entry *wdma);
++#ifdef CONFIG_WARP_V3
++int warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx);
++#else
+ void warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx);
++#endif
+ void warp_dma_ctrl_hw_after_fwdl(struct wed_entry *wed, u8 txrx);
+ void warp_trace_set_hw(struct warp_cputracer *tracer);
+ void warp_bfm_update_hw(struct wed_entry *wed, u8 reduce);
+--- a/regs/reg_v3/warp_hw.c
++++ b/regs/reg_v3/warp_hw.c
+@@ -2997,9 +2997,10 @@
+ /*
+ *
+ */
+-void
++int
+ warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx)
+ {
++	int ret = 0;
+ #ifdef WED_HW_RX_SUPPORT
+ 	struct warp_entry *warp = (struct warp_entry *)wed->warp;
+ 	struct wdma_entry *wdma = &warp->wdma;
+@@ -3012,16 +3013,22 @@
+ 			warp_dbg(WARP_DBG_OFF,
+ 				"%s(): WDMA rx ring rdy fail, pls check txbm\n",
+ 				__func__);
+-			return;
++			return -ETIMEDOUT;
+ 		}
+ 
+-		/* Enable wdma pse port */
+-		wdma_pse_port_config_state(warp->idx, true);
+-	}
+-	wdma_pref_ctrl(wdma, txrx);
+-	wdma_dma_ctrl(wdma, txrx);
+-	wdma_wrbk_ctrl(wdma, txrx);
+-#endif
++		ret = wdma_pse_port_config_state(warp->idx, true);
++		if (ret)
++			return ret;
++	}
++
++	/* Attempt every stop step, even when another unit stays busy. */
++	ret = wdma_pref_ctrl(wdma, txrx);
++	if (wdma_dma_ctrl(wdma, txrx) && !ret)
++		ret = -EBUSY;
++	if (wdma_wrbk_ctrl(wdma, txrx) && !ret)
++		ret = -EBUSY;
++#endif
++	return ret;
+ }
+ 
+ void
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -1365,20 +1365,23 @@
+ /*
+ *
+ */
+-void
++int
+ warp_dma_handler(void *priv_data, int dma_cfg)
+ {
+ #ifdef WED_INTER_AGENT_SUPPORT
+-	struct warp_entry *warp;
+-
+-	warp = warp_entry_get_by_privdata(priv_data);
++	struct warp_entry *warp = warp_entry_get_by_privdata(priv_data);
+ 
+ 	if (!warp)
+-		return;
++		return -ENODEV;
+ 
+ 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d\n", __func__, dma_cfg);
++#ifdef CONFIG_WARP_V3
++	return warp_dma_ctrl_hw(&warp->wed, dma_cfg);
++#else
+ 	warp_dma_ctrl_hw(&warp->wed, dma_cfg);
+ #endif
++#endif
++	return 0;
+ }
+ EXPORT_SYMBOL(warp_dma_handler);
+ 
+--- a/warp.h
++++ b/warp.h
+@@ -221,7 +221,7 @@
+ /*
+ *
+ */
+-void
++int
+ warp_dma_handler(void *priv_data, int dma_ctrl);
+ 
+ /*

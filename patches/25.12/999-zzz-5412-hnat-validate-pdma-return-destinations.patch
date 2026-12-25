@@ -1,0 +1,210 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -988,92 +988,74 @@
+ 	return 0;
+ }
+ 
+-static unsigned int do_hnat_ge_to_ext(struct sk_buff *skb, const char *func)
+-{
+-	/*set where we to go*/
++static u8 hnat_return_index(const struct foe_entry *entry)
++{
++	if (IS_L2_BRIDGE(entry))
++		return entry->l2_bridge.act_dp & UDF_PINGPONG_IFIDX;
++	if (IS_IPV4_GRP(entry))
++		return entry->ipv4_hnapt.act_dp & UDF_PINGPONG_IFIDX;
++	return entry->ipv6_5t_route.act_dp & UDF_PINGPONG_IFIDX;
++}
++
++static int do_hnat_ge_to_ext(struct sk_buff *skb, const char *func)
++{
++	struct net_device *dev;
++	struct foe_entry *entry;
++	u32 ppe = skb_hnat_ppe(skb);
++	bool mape = false;
+ 	u8 index;
+-	struct foe_entry *entry;
+-	struct net_device *dev;
+-
+-	if (skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
+-	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
+-		return -1;
+-
+-	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+-
+-	if (IS_IPV4_GRP(entry))
+-		index = entry->ipv4_hnapt.act_dp & UDF_PINGPONG_IFIDX;
+-	else
+-		index = entry->ipv6_5t_route.act_dp & UDF_PINGPONG_IFIDX;
+-
++
++	if (!skb_hnat_is_hashed(skb) || ppe >= CFG_PPE_NUM)
++		return -EINVAL;
++
++	entry = &hnat_priv->foe_table_cpu[ppe][skb_hnat_entry(skb)];
++	if (!entry_hnat_is_bound(entry) ||
++	    !hnat_matches_egress(entry, NR_PDMA_PORT, NULL, -1))
++		return -ENOENT;
++
++	index = hnat_return_index(entry);
+ 	dev = get_dev_from_index(index);
+-	if (!dev) {
+-		if (debug_level >= 7)
+-			trace_printk("%s: called from %s. Get wifi interface fail\n",
+-				     __func__, func);
++	if (!dev && mape_toggle && IS_IPV4_HNAPT(entry)) {
++		dev = get_wandev_from_index(index);
++		mape = !!dev;
++	}
++
++	if (unlikely(!dev || !netif_running(dev))) {
++		/* Recheck the destination under the bind lock. An old CPU
++		 * packet must not invalidate a slot reused by another port.
++		 */
++		spin_lock_bh(&hnat_priv->entry_lock);
++		if (entry_hnat_is_bound(entry) && hnat_return_index(entry) == index &&
++		    hnat_matches_egress(entry, NR_PDMA_PORT, NULL, -1)) {
++			__entry_delete(entry);
++			spin_unlock_bh(&hnat_priv->entry_lock);
++			hnat_cache_clr(ppe);
++		} else {
++			spin_unlock_bh(&hnat_priv->entry_lock);
++		}
+ 		return -ENODEV;
+ 	}
+ 
+ 	if (unlikely(skb_shared(skb) || skb_headroom(skb) < ETH_HLEN))
+ 		return -EINVAL;
+-	skb->dev = dev;
+-
+ 	if (IS_HQOS_MODE && eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
+-		/* Keep the original skb owned by netfilter on error. */
+ 		if (unlikely(!pskb_may_pull(skb, VLAN_HLEN) || skb_cow(skb, ETH_HLEN)))
+ 			return -ENOMEM;
+-
+ 		skb_pull_rcsum(skb, VLAN_HLEN);
+-
+ 		memmove(skb->data - ETH_HLEN, skb->data - ETH_HLEN - VLAN_HLEN,
+ 			2 * ETH_ALEN);
+ 	}
+ 
+-	if (skb->dev) {
+-		skb_set_network_header(skb, 0);
+-		skb_push(skb, ETH_HLEN);
+-		skb_reset_mac_header(skb);
+-		dev_queue_xmit(skb);
+-		if (debug_level >= 7)
+-			trace_printk("%s: called from %s successfully\n", __func__,
+-				     func);
+-		return 0;
+-	}
+-
+-	if (mape_toggle) {
+-		/* Add ipv6 header mape for lan/wlan -->wan */
+-		dev = get_wandev_from_index(index);
+-		if (dev) {
+-			if (!mape_add_ipv6_hdr(skb, mape_l2w_v6h)) {
+-				skb_set_network_header(skb, 0);
+-				skb_push(skb, ETH_HLEN);
+-				skb_set_mac_header(skb, 0);
+-				skb->dev = dev;
+-				dev_queue_xmit(skb);
+-				return 0;
+-			}
+-			if (debug_level >= 7)
+-				trace_printk("%s: called from %s fail[MapE]\n", __func__,
+-					     func);
+-			return -1;
+-		}
+-	}
+-
+-	/*if external devices is down, invalidate related ppe entry*/
+-	if (entry_hnat_is_bound(entry)) {
+-		entry->bfib1.state = INVALID;
+-		if (IS_IPV4_GRP(entry))
+-			entry->ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
+-		else
+-			entry->ipv6_5t_route.act_dp &= ~UDF_PINGPONG_IFIDX;
+-
+-		/* clear HWNAT cache */
+-		hnat_cache_clr(skb_hnat_ppe(skb));
+-	}
++	if (mape && mape_add_ipv6_hdr(skb, mape_l2w_v6h))
++		return -EINVAL;
++	skb->dev = dev;
++	skb_reset_network_header(skb);
++	skb_push(skb, ETH_HLEN);
++	skb_reset_mac_header(skb);
++	dev_queue_xmit(skb);
+ 	if (debug_level >= 7)
+-		trace_printk("%s: called from %s fail, index=%x\n", __func__,
+-			     func, index);
+-	return -1;
++		trace_printk("%s: called from %s successfully\n", __func__, func);
++	return 0;
+ }
+ 
+ static void pre_routing_print(struct sk_buff *skb, const struct net_device *in,
+@@ -1480,8 +1462,9 @@
+ 			return 0;
+ 	}
+ 
+-	if (skb_hnat_ppe(skb) < CFG_PPE_NUM)
+-		prot_3t = &hnat_priv->prot_3t[skb_hnat_ppe(skb)];
++	if (unlikely(skb_hnat_ppe(skb) >= CFG_PPE_NUM))
++		return 0;
++	prot_3t = &hnat_priv->prot_3t[skb_hnat_ppe(skb)];
+ 
+ 	/* malformed or too deeply tagged packets must not hit the l2br default */
+ 	ret = hnat_get_hdr_protocol(skb, &h_offset, NULL);
+@@ -3140,7 +3123,11 @@
+ #endif
+ 			} else if (mape_toggle &&
+ 				   entry.bfib1.pkt_type == IPV4_HNAPT) {
+-				/* MapE LAN -> WAN */
++				/* NETSYS v3 supports native MAP-E above. A legacy
++				 * HNAPT slot cannot retain the per-flow IPv6 header.
++				 */
++				if (IS_ENABLED(CONFIG_MEDIATEK_NETSYS_V3))
++					return -1;
+ 				mape = 1;
+ 				entry.ipv4_hnapt.iblk2.dscp =
+ 					foe->ipv4_hnapt.iblk2.dscp;
+@@ -3262,6 +3249,8 @@
+ 		gmac = HNAT_GMAC_FP(mac->id);
+ 
+ 		if (IS_WAN(dev) && mape_toggle && mape == 1) {
++			if (dev->ifindex > UDF_PINGPONG_IFIDX)
++				return -1;
+ 			gmac = NR_PDMA_PORT;
+ 			/* Set act_dp = wan_dev */
+ 			entry.ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
+@@ -3286,12 +3275,22 @@
+ 		 * Current setting is PDMA RX.
+ 		 */
+ 		gmac = NR_PDMA_PORT;
+-		if (IS_IPV4_GRP(foe) || IS_L2_BRIDGE(foe)) {
+-			entry.ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
+-			entry.ipv4_hnapt.act_dp |= dev->ifindex & UDF_PINGPONG_IFIDX;
+-		} else {
+-			entry.ipv6_5t_route.act_dp &= ~UDF_PINGPONG_IFIDX;
+-			entry.ipv6_5t_route.act_dp |= dev->ifindex & UDF_PINGPONG_IFIDX;
++		/* WDMA uses station metadata. Only the CPU return path needs
++		 * an ifindex, and its seven-bit field must never alias a port.
++		 */
++		if (!whnat) {
++			if (dev->ifindex > UDF_PINGPONG_IFIDX)
++				return -1;
++			if (IS_L2_BRIDGE(&entry)) {
++				entry.l2_bridge.act_dp &= ~UDF_PINGPONG_IFIDX;
++				entry.l2_bridge.act_dp |= dev->ifindex;
++			} else if (IS_IPV4_GRP(&entry)) {
++				entry.ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
++				entry.ipv4_hnapt.act_dp |= dev->ifindex;
++			} else {
++				entry.ipv6_5t_route.act_dp &= ~UDF_PINGPONG_IFIDX;
++				entry.ipv6_5t_route.act_dp |= dev->ifindex;
++			}
+ 		}
+ 	} else {
+ 		gmac = -EINVAL;
