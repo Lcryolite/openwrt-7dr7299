@@ -6,13 +6,12 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
+# Upstream archive from chasey-dev/objs, release v1 on GitHub.
+# mt7993_20250613-415824.tar.xz, SHA-256 e2900a672a5151aed85f6711240db1ddcf5eed317fd620485a0ee6aee060cfb4
+# Local patches 001 through 061 are folded into the MAC and HIF sources.
+# MT7992 BE7200 firmware only. See mt_wifi7/src/mt_wifi/license and individual headers.
 PKG_NAME:=mt_wifi7
-P4REV:=
-PKG_SOURCE_DATE:=2025-06-13
-PKG_SOURCE_VERSION:=415824
-PKG_SOURCE:=mt7993_20250613-415824.tar.xz
-PKG_SOURCE_URL:=https://github.com/chasey-dev/objs/releases/download/v1
-PKG_HASH:=e2900a672a5151aed85f6711240db1ddcf5eed317fd620485a0ee6aee060cfb4
+PKG_VERSION:=2025.06.13~415824
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 
 PKG_KCONFIG:= \
@@ -298,21 +297,20 @@ PKG_KCONFIG:= \
 	UNIFIED_COUNTRY_CONFIG_SUPPORT \
 	SINGLE_SKU_EXT
 
-PKG_CONFIG_DEPENDS:=$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_MTK_WIFI7_$c),CONFIG_$(c)))
+PKG_CONFIG_DEPENDS:=$(addprefix CONFIG_MTK_WIFI7_,$(PKG_KCONFIG))
+PKG_FILE_DEPENDS:=$(CURDIR)/../mt_wifi_osal/src/inc
+PKG_EXTMOD_SUBDIRS:=mt_wifi_ap
 
 PKG_BUILD_PARALLEL:=1
 
 include $(INCLUDE_DIR)/package.mk
-
-
-TAR_CMD=$(HOST_TAR) -C $(1)/ $(TAR_OPTIONS)
 
 BACKPORT_VERSION:=$(lastword $(subst /, , $(shell find $(KERNEL_BUILD_DIR) -type 'd' -name 'backports*')))
 
 define KernelPackage/mt_wifi7
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver
-  DEPENDS:=+wifi-profile +MTK_WIFI7_OSAL_SUPPORT:kmod-mt_wifi_osal +!MTK_WIFI7_OSAL_SUPPORT:kmod-mt_wifi_cmn +blkid +MTK_WIFI7_CFG80211_SUPPORT:kmod-cfg80211 +nand-utils
+  DEPENDS:=+wifi-profile +kmod-mt_wifi_osal +blkid +MTK_WIFI7_CFG80211_SUPPORT:kmod-cfg80211 +nand-utils
   DEPENDS+=+@DRIVER_11BE_SUPPORT +@DRIVER_11AX_SUPPORT +@DRIVER_11AC_SUPPORT
 ifeq ($(CONFIG_MTK_CONNINFRA_APSOC),y)
   DEPENDS+=+kmod-conninfra
@@ -344,7 +342,6 @@ define KernelPackage/mt_wifi7/config
 	source "$(SOURCE)/config.in"
 endef
 
-
 NOSTDINC_FLAGS :=
 ifeq ($(CONFIG_MTK_WIFI7_CFG80211_SUPPORT),y)
 NOSTDINC_FLAGS += \
@@ -359,11 +356,6 @@ NOSTDINC_FLAGS += \
         -include backport/backport.h
 endif
 
-ifeq ($(CONFIG_PACKAGE_kmod-mt_wifi_cmn),y)
-NOSTDINC_FLAGS += \
-	-DMT_WIFI_COMMON_SUPPORT
-endif
-
 ifneq ($(CONFIG_MTK_WIFI7_CCN34_SPLIT_MAC_SUPPORT),y)
 ifneq ($(CONFIG_MTK_WIFI7_CCN67_SPLIT_MAC_SUPPORT),y)
 ifeq ($(CONFIG_MTK_WIFI7_CFG80211_SUPPORT),y)
@@ -374,15 +366,7 @@ endif
 endif
 
 KCFLAGS += $(addprefix -Wno-error=,missing-prototypes missing-declarations)
-KCFLAGS += $(if $(CONFIG_MTK_WIFI7_OSAL_SUPPORT), -DMT_WIFI_COMMON_SUPPORT -DMT_WIFI_OSAL_SUPPORT -I$(STAGING_DIR)/usr/include/mt_wifi -I$(STAGING_DIR)/usr/include/mt_wifi/os)
-
-define collect_module_symvers
-	realdir=$$$$(readlink -f $(PKG_BUILD_DIR))/mt_wifi_ap; \
-	grep -F $$$$realdir $(PKG_BUILD_DIR)/mt_wifi_ap/Module.symvers >> $(PKG_BUILD_DIR)/mt_wifi_ap/Module.symvers.tmp; \
-	sort -u $(PKG_BUILD_DIR)/mt_wifi_ap/Module.symvers.tmp > $(PKG_BUILD_DIR)/mt_wifi_ap/Module.symvers; \
-	mkdir -p $(PKG_SYMVERS_DIR); \
-	mv $(PKG_BUILD_DIR)/mt_wifi_ap/Module.symvers $(PKG_SYMVERS_DIR)/$(PKG_NAME).symvers
-endef
+KCFLAGS += -DMT_WIFI_COMMON_SUPPORT -DMT_WIFI_OSAL_SUPPORT -I$(STAGING_DIR)/usr/include/mt_wifi -I$(STAGING_DIR)/usr/include/mt_wifi/os
 
 define Build/Compile
 	+$(MAKE) $(PKG_JOBS) -C "$(LINUX_DIR)" V=1 \
@@ -392,69 +376,16 @@ define Build/Compile
 		LINUX_DIR="$(KERNEL_BUILD_DIR)" \
 		$(foreach c, $(PKG_KCONFIG),$(if $(CONFIG_MTK_WIFI7_$c),CONFIG_$(c)=$(CONFIG_MTK_WIFI7_$(c)))) \
 		NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" \
-	 	KCFLAGS="$(KCFLAGS)" \
+		KCFLAGS="$(KCFLAGS)" \
 		CFG_CFG80211_VERSION:=$(word 2,$(subst -, ,$(BACKPORT_VERSION))) \
-		KBUILD_EXTRA_SYMBOLS="$(wildcard $(PKG_SYMVERS_DIR)/*.symvers)" \
+		KBUILD_EXTRA_SYMBOLS="$(filter-out $(PKG_SYMVERS_DIR)/$(PKG_NAME).symvers,$(wildcard $(PKG_SYMVERS_DIR)/*.symvers))" \
 		modules
-	touch $(PKG_BUILD_DIR)/.no_autorebuild
 endef
 
 define KernelPackage/mt_wifi7/install
 	rm -rf $(1)/lib/firmware/
 	$(INSTALL_DIR) $(1)/lib/firmware/
 	$(INSTALL_DIR) $(1)/etc/wireless/mediatek
-ifeq ($(CONFIG_MTK_WIFI7_WFA_SCRIPTS),y)
-	rm -rf $(1)/etc/wireless/mediatek/wfa_scripts
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/APSetting
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/FixedRate
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/handy_commands
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/Performance_BRCM
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/SnifferSetting
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/TX_pwr
-	$(INSTALL_DIR) $(1)/etc/wireless/mediatek/wfa_scripts/WiFi7_setting
-endif
-ifeq ($(CONFIG_MTK_WIFI7_CHIP_BELLWETHER),y)
-ifeq ($(CONFIG_MTK_WIFI7_ADIE_MT7977),y)
-ifeq ($(CONFIG_MTK_WIFI7_DUAL_ADIE_MT7977), y)
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/bellwether/rebb/BELLWETHER_EEPROM_MT7977D.bin $(1)/lib/firmware/BELLWETHER_EEPROM.bin
-else
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/bellwether/rebb/BELLWETHER_EEPROM_MT7977_5G.bin $(1)/lib/firmware/BELLWETHER_EEPROM.bin
-endif
-else
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/bellwether/rebb/BELLWETHER_EEPROM.bin $(1)/lib/firmware/.
-ifeq ($(CONFIG_MTK_WIFI7_WFA_SCRIPTS),y)
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/APSetting/* $(1)/etc/wireless/mediatek/wfa_scripts/APSetting
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/FixedRate/* $(1)/etc/wireless/mediatek/wfa_scripts/FixedRate
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/handy_commands/* $(1)/etc/wireless/mediatek/wfa_scripts/handy_commands
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/Performance_BRCM/* $(1)/etc/wireless/mediatek/wfa_scripts/Performance_BRCM
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/SnifferSetting/* $(1)/etc/wireless/mediatek/wfa_scripts/SnifferSetting
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/TX_pwr/* $(1)/etc/wireless/mediatek/wfa_scripts/TX_pwr
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/wfa_scripts/WiFi7_setting/* $(1)/etc/wireless/mediatek/wfa_scripts/WiFi7_setting
-endif
-endif
-endif
-ifeq ($(CONFIG_MTK_WIFI7_CHIP_MT7990),y)
-ifeq ($(CONFIG_MTK_WIFI7_SKU_TYPE),"BE13000_255")
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/MT7990_EEPROM_255_eFEM.bin $(1)/lib/firmware/.
-else
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/MT7990_EEPROM.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/MT7990_EEPROM2.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/MT7990_iPAiLNA_EEPROM.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/MT7990_EEPROM_iFEM233.bin $(1)/lib/firmware/.
-endif
-ifeq ($(CONFIG_MTK_WIFI7_ADIE_TYPE),"MT7977")
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/uni_e2p_7977/MT7990_7977_EEPROM.bin $(1)/lib/firmware/MT7990_EEPROM.bin
-else ifeq ($(CONFIG_MTK_WIFI7_ADIE_TYPE),"MT7979")
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/pre8_7979/MT7990_7979_EEPROM.bin $(1)/lib/firmware/MT7990_EEPROM.bin
-else ifeq ($(CONFIG_MTK_WIFI7_ADIE_TYPE),"MT7777")
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7990/rebb/uni_e2p_7777/MT7990_7777_EEPROM.bin $(1)/lib/firmware/MT7990_EEPROM.bin
-endif
-
-endif
-ifeq ($(CONFIG_MTK_WIFI7_CHIP_MT7992),y)
-ifeq ($(CONFIG_MTK_WIFI7_SEL_DUAL_BAND_SUPPORT),y)
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7992_SDB_EEPROM.bin $(1)/lib/firmware/.
-else
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7992_EEPROM.bin $(1)/lib/firmware/.
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7992_MT7975_MT7979_EEPROM_BE7200_iPAiLNA.bin $(1)/lib/firmware/.
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7992_MT7978_MT7979_EEPROM_BE6500_iPAiLNA.bin $(1)/lib/firmware/.
@@ -462,83 +393,15 @@ else
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7992_MT7975_MT7977_EEPROM_BE7200_2i5e_sky_nonlinear.bin $(1)/lib/firmware/.
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7991_MT7976_EEPROM_BE5040_iPAiLNA.bin $(1)/lib/firmware/.
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7992/rebb/MT7991_MT7976_EEPROM_BE5040_ePAeLNA.bin $(1)/lib/firmware/.
-	if [ -d "$(PKG_BUILD_DIR)/wifi_driver" ]; then \
-		$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/fw_parser/get_consys_log.sh $(1)/etc/wireless/mediatek/; \
-	else \
-		$(INSTALL_BIN) $(PKG_BUILD_DIR)/mt_wifi/tools/fw_parser/get_consys_log.sh $(1)/etc/wireless/mediatek/; \
-	fi
-endif
-endif
-ifeq ($(CONFIG_MTK_WIFI7_CHIP_MT7993),y)
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7993/rebb/MT7993_EEPROM.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7993/rebb/MT7993_MT7976_EEPROM_BE3600_iPAiLNA.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/mt7993/rebb/MT7993_MT7976_EEPROM_BE3600_ePAeLNA.bin $(1)/lib/firmware/.
-	if [ -d "$(PKG_BUILD_DIR)/wifi_driver" ]; then \
-		$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi_driver/tools/fw_parser/get_consys_log.sh $(1)/etc/wireless/mediatek/; \
-	else \
-		$(INSTALL_BIN) $(PKG_BUILD_DIR)/mt_wifi/tools/fw_parser/get_consys_log.sh $(1)/etc/wireless/mediatek/; \
-	fi
-endif
-ifeq ($(CONFIG_MTK_WIFI7_CHIP_BLACKHAWK),y)
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/blackhawk/rebb/BLACKHAWK_A0_EEPROM.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/blackhawk/rebb/BLACKHAWK_A0_MT7976_EEPROM_BN25000_iPAiLNA.bin $(1)/lib/firmware/.
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/blackhawk/rebb/BLACKHAWK_A0_MT7976_EEPROM_BN25000_ePAeLNA.bin $(1)/lib/firmware/.
-endif
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/mt_wifi/tools/fw_parser/get_consys_log.sh $(1)/etc/wireless/mediatek/
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/wifi_e2p.init $(1)/etc/init.d/wifi_e2p
-ifeq ($(CONFIG_MTK_WIFI7_SEL_DUAL_BAND_SUPPORT),y)
-	$(INSTALL_BIN) ./files/wifi_e2p_sdb.init $(1)/etc/init.d/wifi_e2p
-endif
 	$(INSTALL_BIN) ./files/wifi_testmode.init $(1)/etc/init.d/wifi_testmode
 	$(INSTALL_BIN) ./files/wifi_fw_path.init $(1)/etc/init.d/wifi_fw_path
 	$(INSTALL_BIN) ./files/wifi_msp.init $(1)/etc/init.d/wifi_msp
 	$(INSTALL_DIR) $(1)/sbin
 	$(INSTALL_BIN) ./files/wifi-testmode.sh $(1)/sbin/testmode.sh
 	$(INSTALL_BIN) ./files/wifi-launch_testmode.sh $(1)/sbin/launch_testmode.sh
-ifeq ($(CONFIG_MTK_WIFI7_SEL_DUAL_BAND_SUPPORT),y)
-	$(INSTALL_BIN) ./files/wifi-select_sku.sh $(1)/sbin/select_sku.sh
-endif
-ifeq ($(CONFIG_MTK_WIFI7_PROFILING_SUPPORT),y)
-	$(INSTALL_DIR) $(1)/etc/wireless/
-	python ./make-l1profile.py $(TOPDIR)/.config $(1)/etc/wireless/l1profile.dat > /dev/null
-	if [ "$$(CONFIG_first_card_name)" = "MT7990" -o "$$(CONFIG_second_card_name)" = "MT7990" ] ; then \
-		$(INSTALL_DATA) $(PKG_BUILD_DIR)/mt_wifi/profiles/mt7990/* $(1)/etc/wireless/mediatek/; \
-		if [ "$$(CONFIG_MTK_WIFI7_SKU_TYPE)" = "BE13000_255" ] ; then \
-			$(INSTALL_DATA) $(PKG_BUILD_DIR)/mt_wifi/profiles/mt7990/mt7990.b1.5g.dat $(1)/etc/wireless/mediatek/mt7990.b1.dat; \
-			$(INSTALL_DATA) $(PKG_BUILD_DIR)/mt_wifi/profiles/mt7990/mt7990.b2.5g.dat $(1)/etc/wireless/mediatek/mt7990.b2.dat; \
-		fi; \
-		if [ "$$(CONFIG_MTK_WIFI7_2ADIE_TRIBAND)" = "y" ] ; then \
-			sed -i 's/DfsZeroWait=0/DfsZeroWait=1/g' $(1)/etc/wireless/mediatek/mt7990.b1.dat ; \
-			sed -i 's/DfsDedicatedZeroWait=1/DfsDedicatedZeroWait=0/g' $(1)/etc/wireless/mediatek/mt7990.b1.dat ; \
-			sed -i 's/DfsZeroWaitDefault=1/DfsZeroWaitDefault=0/g' $(1)/etc/wireless/mediatek/mt7990.b1.dat ; \
-			sed -i '/DfsZeroWaitDefault/a DfsNopExpireSetChPolicy=0' $(1)/etc/wireless/mediatek/mt7990.b1.dat ; \
-		fi; \
-	fi
-
-	# Example combination mt7622 + Kite.
-	if [ "$$(CONFIG_first_card_name)" = "MT7992" -o "$$(CONFIG_second_card_name)" = "MT7992" ] ; then \
-		$(INSTALL_BIN) $(PKG_BUILD_DIR)/mt_wifi/profiles/mt7992/* $(1)/etc/wireless/mediatek/; \
-		if [ "$$(CONFIG_MTK_WIFI7_SKU_TYPE)" = "BE3600SDB" ] ; then \
-			cp $(1)/etc/wireless/l1profile.dat $(1)/etc/wireless/l1profile_3.dat ; \
-			sed -i "s/mt7992.1_1.dat/mt7992.1_3.dat/" $(1)/etc/wireless/l1profile_3.dat; \
-			sed -i "s/EEPROM_offset="0x0"/EEPROM_offset="0x4000"/" $(1)/etc/wireless/l1profile_3.dat; \
-			cp $(1)/etc/wireless/l1profile.dat $(1)/etc/wireless/l1profile_2.dat ; \
-			sed -i "s/mt7992.1_1.dat/mt7992.1_2.dat/" $(1)/etc/wireless/l1profile_2.dat; \
-			sed -i "s/EEPROM_offset="0x0"/EEPROM_offset="0x2000"/" $(1)/etc/wireless/l1profile_2.dat; \
-			cp $(1)/etc/wireless/l1profile.dat $(1)/etc/wireless/l1profile_1.dat ; \
-		fi; \
-	fi
-
-	# griffin
-	if [ "$$(CONFIG_first_card_name)" = "MT7993" -o "$$(CONFIG_second_card_name)" = "MT7993" ] ; then \
-		$(INSTALL_DATA) $(PKG_BUILD_DIR)/mt_wifi/profiles/griffin/* $(1)/etc/wireless/mediatek/; \
-	fi
-
-	# blackhawk
-	if [ "$$(CONFIG_first_card_name)" = "BLACKHAWK" -o "$$(CONFIG_second_card_name)" = "BLACKHAWK" ] ; then \
-		$(INSTALL_DATA) $(PKG_BUILD_DIR)/mt_wifi/profiles/blackhawk/* $(1)/etc/wireless/mediatek/; \
-	fi
-endif
 endef
 
 $(eval $(call KernelPackage,mt_wifi7))

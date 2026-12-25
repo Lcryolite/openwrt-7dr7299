@@ -1,13 +1,16 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
+# Upstream archive from chasey-dev/objs, release v1 on GitHub.
+# mt_wifi_osal-543726.tar.xz, SHA-256 102bf755e7d5b8a92767068ff03abe44ede05a2158936e76a793244acdb6d25a
+# Local patches 001 through 010 are folded into src. See src/LICENSES.
 PKG_NAME:=mt_wifi_osal
 PKG_RELEASE:=1
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)/wifi_osal
-PKG_SOURCE:=mt_wifi_osal-543726.tar.xz
-PKG_SOURCE_URL:=https://github.com/chasey-dev/objs/releases/download/v1
-PKG_HASH:=102bf755e7d5b8a92767068ff03abe44ede05a2158936e76a793244acdb6d25a
 
+PKG_CONFIG_DEPENDS:=CONFIG_MTK_WIFI_OSAL_CFG80211_SUPPORT CONFIG_MTK_WIFI_OSAL_DEBUG \
+	CONFIG_MTK_WIFI_OSAL_CUSTOM_VPRINTK CONFIG_MTK_WIFI_OSAL_CUSTOM_VPRINTK_FACILITY \
+	CONFIG_MTK_WIFI_OSAL_NETIF_RX_DISPATCH CONFIG_MTK_WIFI7_VLAN_GTK_SUPPORT
 PKG_BUILD_PARALLEL:=1
 
 include $(INCLUDE_DIR)/package.mk
@@ -55,7 +58,7 @@ define Build/Compile
 		NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" \
 		EXTRA_CFLAGS="$(PKG_EXTRA_CFLAGS) $(EXTRA_CFLAGS)" \
 		$(EXTRA_KCONFIG) \
-		KBUILD_EXTRA_SYMBOLS="$(wildcard $(PKG_SYMVERS_DIR)/*.symvers)" \
+		KBUILD_EXTRA_SYMBOLS="$(filter-out $(PKG_SYMVERS_DIR)/$(PKG_NAME).symvers,$(wildcard $(PKG_SYMVERS_DIR)/*.symvers))" \
 		modules
 endef
 
@@ -67,6 +70,5 @@ endef
 define KernelPackage/$(PKG_NAME)/description
   MediaTek WiFi OS Abstraction Layer
 endef
-
 
 $(eval $(call KernelPackage,mt_wifi_osal))
