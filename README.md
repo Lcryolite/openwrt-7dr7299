@@ -1,52 +1,57 @@
-# ImmortalWrt - MT798x
+# ImmortalWrt 25.12 for TP-Link TL-7DR7299 v1
 
-```
-This repository is worked on ImmortalWrt with MTK OpenWrt Feeds patches imported.
-```
+**Experimental · Linux 6.12.123 · MT7988 and MT7992**
 
-## Commit Cutoff Revisions
+This checkout is the build root. It includes the Wi-Fi 7 SDK, board support,
+five local feeds, driver sources and the firmware files for this profile.
+The [clean workflow](.github/workflows/clean.yml) builds the checked-out
+revision. Preparing the board requires no other repositories or Git history.
 
-### ImmortalWrt: [7e9c221](https://github.com/immortalwrt/immortalwrt/commit/7e9c221aed5a738a24d2665dc80184a84c9ec595)
+## Build
 
-```
-Merge Official Source
+Use a clean checkout on Linux with the host packages listed in the workflow.
+Run these commands at the repository root.
 
-Signed-off-by: Tianling Shen <cnsztl@immortalwrt.org>
-```
-
-### MTK OpenWrt Feeds: [fed7034](https://github.com/mediatek/mtk-openwrt-feeds/commit/fed7034f0330ac62f9777396f0dd14e4bbca7ce8)
-
-```
-[kernel-6.12][common][mmc][Add emmc support for mt7986]
-
-[Description]
-Add emmc support for mt7986 on OpenWrt25.12 kernel-6.12.
-1) Add mt7986 emmc dtso
-2) Add dtso compile option in filogic.mk
-
-[Info to Customer]
-N/A
-
-Change-Id: I91cb3d72b4c7f19e3e94f0daea5f5a9bce3f6796
+```sh
+bash scripts/prepare-25.12.sh
+make -j8 download
+make -j4
+bash scripts/verify-25.12.sh . artifacts
+(cd artifacts && sha256sum -c SHA256SUMS)
 ```
 
-### l1parser: [081bb31](https://github.com/chasey-dev/l1parser/commit/081bb31211efc74594d25bfd1bb5811f3408a205)
+The first command links the bundled feeds and generates `.config` for this
+board. It stops if a local configuration already exists. Use `make defconfig`
+to refresh an existing configuration. For a disconnected build, populate
+`dl/` with the results of `make download` for the same configuration first.
+Linux, the compiler and ordinary package archives still use the standard
+OpenWrt download and hash checks.
 
-```
-feat(ucode): add get all device map support
-```
-## About External Devices HNAT
-> [!WARNING]
-> Current HNAT support for external devices is basic and lack of complete test for various types. Please use with caution.
+The verification step checks the reviewed sources, both FITs, board layout,
+installed drivers, configuration and package versions. It writes a new
+`artifacts/` directory with the sysupgrade and recovery images, manifest,
+`config.buildinfo`, metadata and checksums. Keep the complete `.config`,
+signing keys and build outputs private.
 
-> [!IMPORTANT]
-> Please keep interface `rxppd` in your bridge device (e.g. `br-lan`) while using external device HNAT.
+## Source layout
 
-### Support Matrix:
-|               |  Ext as WAN   | Ext as LAN                |
-|   :----:      |   :----:      | :----:                    |
-|  **Ethernet** |      ✔️       |   ❌                     |
-| **AP/ApCli**  |      ✔️       |   ⚠️(**Untested**)       |
+| Component | Maintained files |
+| --- | --- |
+| Board | [DTS](target/linux/mediatek/dts/mt7988a-tplink-tl-7dr7299-v1.dts), [image recipe](target/linux/mediatek/image/filogic.mk), [platform files](target/linux/mediatek/filogic/base-files) |
+| Wireless | [MAC](package/mtk/drivers/mt_wifi7/src), [HIF](package/mtk/drivers/mt_hwifi/src), [OSAL](package/mtk/drivers/mt_wifi_osal/src), [WARP](package/mtk/drivers/warp/src) |
+| Ethernet | [HNAT](target/linux/mediatek/files-6.12/drivers/net/ethernet/mediatek/mtk_hnat), [RTL837x](package/kernel/rtl837x-dsa/src), [RTL8261D](package/kernel/rtl8261d/src) |
+| System | [MediaTek utilities](package/mtk/applications), [feeds](feeds-src), [board profile](configs/tl-7dr7299-v1.25.12.config) |
 
-## Acknowledgements
-HNAT support for external devices is adapted from [Padavanonly's repo](https://github.com/padavanonly/immortalwrt-mt798x-6.6). 
+Edit these sources directly. The kernel still uses OpenWrt's normal patch
+series for changes to upstream Linux files. See the [maintenance guide](docs/25.12-maintenance.md)
+for upstream history, attribution, licensing and updates.
+
+## Device status
+
+The profile uses LuCI Bootstrap, APK, DSA, nftables, HNAT and WED. Use Ethernet
+for initial setup. New radios start disabled. Configure the root password and
+wireless security first. Review network, VLAN and DNS settings before migrating
+from [24.10](https://github.com/Lcryolite/openwrt-7dr7299/tree/24.10).
+
+Hardware and upgrade testing remain outstanding. See the [hardware checks](docs/25.12-compatibility.md),
+[package review](docs/25.12-packages.md) and [kernel review](docs/25.12-review.md).
