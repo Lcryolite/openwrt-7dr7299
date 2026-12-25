@@ -1,6 +1,7 @@
 """Compare the published 25.12 pins without running code from the baseline."""
 
 from datetime import datetime, timezone
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -50,13 +51,17 @@ def pin(file, pattern):
 def fetch(url):
     result = subprocess.run(
         ["curl", "-q", "-fs", "--max-time", "10", "--retry", "1", "--retry-max-time", "12",
-         "--max-filesize", "1048576", url], stdout=subprocess.PIPE,
+         "--max-filesize", "1048576", "--write-out", "%{http_code}", url], stdout=subprocess.PIPE,
     )
+    body, status = result.stdout[:-3], result.stdout[-3:]
+    if result.returncode == 22 and re.fullmatch(rb"[45][0-9]{2}", status):
+        raise OSError(f"HTTP {int(status)}")
     if result.returncode:
         raise OSError(f"curl exit {result.returncode}")
-    return json.loads(result.stdout)
+    return json.loads(body)
 
 
+@cache
 def commit(repo, ref, path=None):
     url = f"https://api.github.com/repos/{repo}/commits?per_page=1"
     if ref != "HEAD":
@@ -69,26 +74,27 @@ def commit(repo, ref, path=None):
     return sha
 
 
-def observe(scenario, reviewed, repo, branch, path):
-    if scenario != "live":
-        if not repo and scenario == "unavailable":
-            raise OSError("simulated unavailable upstream")
-        if not repo and scenario == "update":
-            return "6.12." + str(int(reviewed.split(".")[-1]) + 1), True
-        return reviewed, False
-
-    if not repo:
+def linux_version(scenario, reviewed):
+    if scenario == "live":
         releases = fetch("https://www.kernel.org/releases.json")["releases"]
-        latest = max(int(m[1]) for release in releases
-                     if (m := re.fullmatch(r"6\.12\.(\d+)", release["version"])))
-        observed = f"6.12.{latest}"
-        return observed, observed != reviewed
+    elif scenario == "unavailable":
+        raise OSError("simulated unavailable upstream")
+    else:
+        releases = [{"version": reviewed}]
+        if scenario == "update":
+            releases.append({"version": f"6.12.{int(reviewed.split('.')[-1]) + 1}"})
+    latest = max(int(m[1]) for release in releases
+                 if (m := re.fullmatch(r"6\.12\.(\d+)", release["version"])))
+    return f"6.12.{latest}"
 
-    observed = commit(repo, branch)
-    changed = observed != reviewed
-    if path and changed:
-        changed = commit(repo, reviewed, path) != commit(repo, observed, path)
-    return observed, changed
+
+def revision(scenario, reviewed, repo, ref, path=None):
+    if scenario == "live":
+        return commit(repo, ref, path)
+    # Simulate one official commit touching packages but leaving target/linux intact.
+    if scenario == "update" and repo == OFFICIAL and ref != reviewed and path in (None, "package"):
+        return "a" * 40
+    return reviewed
 
 
 def main():
@@ -114,12 +120,23 @@ def main():
             name += f" ({repo} @ {branch})"
             if path:
                 name += f" `{path}`"
-        reviewed = "—"
+        reviewed = evidence = "—"
         try:
             reviewed = pin(file, pattern)
             if not repo:
                 reviewed = "6.12." + reviewed
-            observed, drift = observe(scenario, reviewed, repo, branch, path)
+                observed = linux_version(scenario, reviewed)
+                link = KERNEL + "ChangeLog-" + observed
+            else:
+                observed = revision(scenario, reviewed, repo, branch)
+                url = f"https://github.com/{repo}"
+                link = f"{url}/compare/{reviewed}...{observed}" if reviewed != observed else f"{url}/commit/{observed}"
+            evidence = f"[{observed}]({link})"
+            drift = observed != reviewed
+            if path and drift:
+                before = revision(scenario, reviewed, repo, reviewed, path)
+                after = revision(scenario, reviewed, repo, observed, path)
+                drift = before != after
         except (OSError, ValueError, IndexError, KeyError, TypeError, RecursionError) as exc:
             incomplete = True
             if reviewed == "—":
@@ -128,16 +145,11 @@ def main():
                 reason = str(exc)
             else:
                 reason = "invalid or empty upstream response"
-            print(f"{name} | {reviewed} | — | Incomplete: {reason}")
-            continue
-        if repo:
-            url = f"https://github.com/{repo}"
-            link = f"{url}/compare/{reviewed}...{observed}" if reviewed != observed else f"{url}/commit/{observed}"
+            status = f"Incomplete: {reason}"
         else:
-            link = KERNEL + "ChangeLog-" + observed
-        changed |= drift
-        status = "Needs review" if drift else "Unchanged"
-        print(f"{name} | {reviewed} | [{observed}]({link}) | {status}")
+            changed |= drift
+            status = "Needs review" if drift else "Unchanged"
+        print(f"{name} | {reviewed} | {evidence} | {status}")
     if incomplete:
         print("\nIncomplete: one or more required checks failed.")
         return 1
