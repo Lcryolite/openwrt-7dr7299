@@ -2410,6 +2410,7 @@ static int hnat_stats_read(struct seq_file *m, void *private)
 
 			seq_printf(m, "GDMA%d=%s\n", i + 1, hnat_gdma_target(cfg));
 		}
+		seq_printf(m, "fdb_notifier=%d\n", READ_ONCE(hnat_priv->fdb_notifier));
 	}
 
 	return 0;

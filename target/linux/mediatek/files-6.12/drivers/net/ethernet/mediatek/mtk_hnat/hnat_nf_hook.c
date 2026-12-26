@@ -533,7 +533,8 @@ static bool hnat_dsa_bridge_ok(struct net_device *conduit)
 	netdev_for_each_upper_dev_rcu(conduit, port, iter) {
 		struct list_head *pos;
 
-		if (!dsa_user_dev_check(port) || !net_eq(dev_net(port), &init_net))
+		if (!dsa_user_dev_check(port) || !netif_device_present(port) ||
+		    !net_eq(dev_net(port), &init_net))
 			return false;
 		if (!(port->flags & IFF_UP))
 			continue;
@@ -606,12 +607,23 @@ static bool hnat_board_dsa_user(struct net_device *dev)
 static int hnat_dsa_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct switchdev_notifier_port_attr_info *info = ptr;
+	const struct switchdev_attr *attr;
 
-	if (event == SWITCHDEV_PORT_ATTR_SET &&
-	    (info->attr->id == SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING ||
-	     info->attr->id == SWITCHDEV_ATTR_ID_PORT_STP_STATE ||
-	     info->attr->id == SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS))
+	if (event != SWITCHDEV_PORT_ATTR_SET)
+		return NOTIFY_DONE;
+	attr = info->attr;
+	if (attr->id == SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING ||
+	    attr->id == SWITCHDEV_ATTR_ID_PORT_STP_STATE ||
+	    attr->id == SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS)
 		hnat_refresh_dsa();
+
+	/* Disabling learning need not remove existing dynamic addresses
+	 * immediately. Retire both directions before the next keepalive.
+	 */
+	if (attr->id == SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS &&
+	    (attr->u.brport_flags.mask & ~attr->u.brport_flags.val & BR_LEARNING) &&
+	    hnat_board_dsa_user(attr->orig_dev))
+		foe_clear_ethdev_bind_entries(attr->orig_dev);
 	return NOTIFY_DONE;
 }
 
@@ -2252,17 +2264,17 @@ static struct foe_entry ppe_fill_L2_info(struct foe_entry entry,
 {
 	switch ((int)entry.bfib1.pkt_type) {
 	case L2_BRIDGE:
-		entry.l2_bridge.new_dmac_hi = swab32(*((u32 *)hw_path->eth_dest));
-		entry.l2_bridge.new_dmac_lo = swab16(*((u16 *)&hw_path->eth_dest[4]));
-		entry.l2_bridge.new_smac_hi = swab32(*((u32 *)hw_path->eth_src));
-		entry.l2_bridge.new_smac_lo = swab16(*((u16 *)&hw_path->eth_src[4]));
+		entry.l2_bridge.new_dmac_hi = get_unaligned_be32(hw_path->eth_dest);
+		entry.l2_bridge.new_dmac_lo = get_unaligned_be16(hw_path->eth_dest + 4);
+		entry.l2_bridge.new_smac_hi = get_unaligned_be32(hw_path->eth_src);
+		entry.l2_bridge.new_smac_lo = get_unaligned_be16(hw_path->eth_src + 4);
 		break;
 	case IPV4_HNAPT:
 	case IPV4_HNAT:
-		entry.ipv4_hnapt.dmac_hi = swab32(*((u32 *)hw_path->eth_dest));
-		entry.ipv4_hnapt.dmac_lo = swab16(*((u16 *)&hw_path->eth_dest[4]));
-		entry.ipv4_hnapt.smac_hi = swab32(*((u32 *)hw_path->eth_src));
-		entry.ipv4_hnapt.smac_lo = swab16(*((u16 *)&hw_path->eth_src[4]));
+		entry.ipv4_hnapt.dmac_hi = get_unaligned_be32(hw_path->eth_dest);
+		entry.ipv4_hnapt.dmac_lo = get_unaligned_be16(hw_path->eth_dest + 4);
+		entry.ipv4_hnapt.smac_hi = get_unaligned_be32(hw_path->eth_src);
+		entry.ipv4_hnapt.smac_lo = get_unaligned_be16(hw_path->eth_src + 4);
 		entry.ipv4_hnapt.pppoe_id = hw_path->pppoe_sid;
 		break;
 	case IPV4_DSLITE:
@@ -2272,10 +2284,10 @@ static struct foe_entry ppe_fill_L2_info(struct foe_entry entry,
 	case IPV6_3T_ROUTE:
 	case IPV6_HNAPT:
 	case IPV6_HNAT:
-		entry.ipv6_5t_route.dmac_hi = swab32(*((u32 *)hw_path->eth_dest));
-		entry.ipv6_5t_route.dmac_lo = swab16(*((u16 *)&hw_path->eth_dest[4]));
-		entry.ipv6_5t_route.smac_hi = swab32(*((u32 *)hw_path->eth_src));
-		entry.ipv6_5t_route.smac_lo = swab16(*((u16 *)&hw_path->eth_src[4]));
+		entry.ipv6_5t_route.dmac_hi = get_unaligned_be32(hw_path->eth_dest);
+		entry.ipv6_5t_route.dmac_lo = get_unaligned_be16(hw_path->eth_dest + 4);
+		entry.ipv6_5t_route.smac_hi = get_unaligned_be32(hw_path->eth_src);
+		entry.ipv6_5t_route.smac_lo = get_unaligned_be16(hw_path->eth_src + 4);
 		entry.ipv6_5t_route.pppoe_id = hw_path->pppoe_sid;
 		break;
 	}
@@ -2933,10 +2945,103 @@ static bool hnat_take_wdma(struct sk_buff *skb, const struct foe_entry *hw_entry
 	return true;
 }
 
+/* The two DSA trees use different tag formats. Only bind a learned
+ * bridge decision between their user ports. A GMAC alone identifies
+ * neither the ingress user nor the destination of a flooded copy.
+ * Called under the netfilter RCU read lock.
+ */
+static bool hnat_dsa_bridge_port(struct net_device *port, int id,
+				 const unsigned char *addr)
+{
+#if IS_ENABLED(CONFIG_NET_DSA)
+	const struct dsa_port *dp = dsa_port_from_netdev(port);
+	struct net_device *conduit = hnat_priv->eth->netdev[id];
+
+	if (IS_ERR(dp) || !READ_ONCE(dp->bridge) || !conduit ||
+	    dp->cpu_dp->conduit != conduit || !hnat_get_mac(conduit) ||
+	    !netif_device_present(port) || !netif_running(port) || !netif_carrier_ok(port) ||
+	    br_port_flag_is_set(port, BR_ISOLATED | BR_PORT_LOCKED) ||
+	    !br_port_flag_is_set(port, BR_LEARNING))
+		return false;
+	if ((id == MTK_GMAC1_ID && !IS_DSA_TAG_PROTO_MTK(dp)) ||
+	    (id == MTK_GMAC3_ID && dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MXL862_8021Q))
+		return false;
+
+	return is_valid_ether_addr(addr) && br_fdb_learned_on_rcu(port, addr, 0);
+#else
+	return false;
+#endif
+}
+
+static bool hnat_dsa_bridge_path(const struct sk_buff *skb,
+				 struct net_device *in, struct net_device *out)
+{
+	const struct net_device *br = netdev_master_upper_dev_get_rcu(in);
+	const struct ethhdr *eth = eth_hdr(skb);
+	bool from_mtk = skb_hnat_sport(skb) == NR_GMAC1_PORT;
+
+	if (!READ_ONCE(hnat_priv->fdb_notifier) || !br || !netif_is_bridge_master(br) ||
+	    br != netdev_master_upper_dev_get_rcu(out) || br_vlan_enabled(br) ||
+	    skb_vlan_tag_present(skb) || skb_mac_header_len(skb) != ETH_HLEN ||
+	    (eth->h_proto != htons(ETH_P_IP) && eth->h_proto != htons(ETH_P_IPV6)) ||
+	    eth->h_proto != skb->protocol || skb_hnat_tops(skb) || skb_hnat_cdrt(skb))
+		return false;
+
+	return hnat_dsa_bridge_port(in, from_mtk ? MTK_GMAC1_ID : MTK_GMAC3_ID,
+				    eth->h_source) &&
+	       hnat_dsa_bridge_port(out, from_mtk ? MTK_GMAC3_ID : MTK_GMAC1_ID,
+				    eth->h_dest);
+}
+
+static bool hnat_dsa_bridge_l4(const struct sk_buff *skb, u8 proto, int offset, u16 len)
+{
+	if (proto == IPPROTO_TCP) {
+		struct tcphdr buf;
+		const struct tcphdr *th;
+
+		th = skb_header_pointer(skb, offset, sizeof(buf), &buf);
+		return th && th->doff >= 5 && th->doff * 4 <= len;
+	}
+	if (proto == IPPROTO_UDP) {
+		struct udphdr buf;
+		const struct udphdr *uh;
+
+		uh = skb_header_pointer(skb, offset, sizeof(buf), &buf);
+		return uh && len >= sizeof(buf) && ntohs(uh->len) == len;
+	}
+	return false;
+}
+
+/* MT7988 can bridge IP subflows through its ordinary five-tuple PPE
+ * entries. It does not need the MT7987 L2_BRIDGE lookup format.
+ */
+static bool hnat_prepare_dsa_bridge(const struct foe_entry *key, struct foe_entry *entry)
+{
+	const struct hnat_ipv4_hnapt *ip = &entry->ipv4_hnapt;
+
+	if (entry->bfib1.vlan_layer || entry->bfib1.psn ||
+	    key->udib1.udp != entry->bfib1.udp ||
+	    key->udib1.pkt_type != entry->bfib1.pkt_type)
+		return false;
+	if (IS_IPV4_HNAPT(entry)) {
+		if (ip->sip != ip->new_sip || ip->dip != ip->new_dip ||
+		    ip->sport != ip->new_sport || ip->dport != ip->new_dport)
+			return false;
+	} else if (!IS_IPV6_5T_ROUTE(entry)) {
+		/* The IPv6 parser converts address or port rewrites to HNAPT. */
+		return false;
+	}
+
+	/* Preserve TTL / Hop Limit independently of the port MAC. */
+	entry->bfib1.ttl = 0;
+	return true;
+}
+
 static int skb_to_hnat_info(struct sk_buff *skb,
 			    const struct net_device *dev,
 			    struct foe_entry *foe,
-			    struct flow_offload_hw_path *hw_path, u32 generation)
+			    struct flow_offload_hw_path *hw_path, u32 generation,
+			    bool dsa_bridge)
 {
 	struct net_device *master_dev = (struct net_device *)dev;
 	struct foe_entry entry = { 0 }, key = *foe;
@@ -3008,6 +3113,11 @@ static int skb_to_hnat_info(struct sk_buff *skb,
 		iph = (struct iphdr *)(skb_network_header(skb) + h_offset);
 		/* Do not bind if pkt is fragmented */
 		if (ip_is_fragment(iph) && !IS_IPV4_HNAT(&entry))
+			return -1;
+		if (dsa_bridge && (!IS_IPV4_HNAPT(&entry) || iph->ihl != 5 ||
+				   !hnat_dsa_bridge_l4(skb, iph->protocol,
+						       skb_network_offset(skb) + sizeof(*iph),
+						       ntohs(iph->tot_len) - sizeof(*iph))))
 			return -1;
 
 		if (IS_IPV4_GRP(&entry) || IS_IPV4_DSLITE(&entry) || IS_IPV4_MAPE(&entry)) {
@@ -3154,6 +3264,12 @@ static int skb_to_hnat_info(struct sk_buff *skb,
 
 	case ETH_P_IPV6:
 		ip6h = (struct ipv6hdr *)(skb_network_header(skb) + h_offset);
+
+		if (dsa_bridge && (!IS_IPV6_5T_ROUTE(&entry) ||
+				   !hnat_dsa_bridge_l4(skb, ip6h->nexthdr,
+						       skb_network_offset(skb) + sizeof(*ip6h),
+						       ntohs(ip6h->payload_len))))
+			return -1;
 
 		if (IS_IPV6_3T_ROUTE(&entry) || IS_IPV6_5T_ROUTE(&entry) || IS_IPV6_6RD(&entry)) {
 			entry.ipv6_5t_route.sp_tag = htons(ETH_P_IPV6);
@@ -3427,6 +3543,9 @@ hnat_entry_bind:
 
 	/* Fill Info Blk*/
 	entry = ppe_fill_info_blk(entry, hw_path);
+
+	if (dsa_bridge && !hnat_prepare_dsa_bridge(&key, &entry))
+		return -1;
 
 	if (IS_LAN_GRP(dev) || IS_WAN(dev)) { /* Forward to GMAC Ports */
 		port_id = hnat_dsa_get_port(&master_dev);
@@ -4578,12 +4697,17 @@ static unsigned int mtk_hnat_nf_post_routing(
 		  struct flow_offload_hw_path *),
 	const char *func)
 {
-	u32 generation = READ_ONCE(hnat_priv->bind_generation);
+	u32 generation;
 	struct ethhdr eth = {0};
 	struct foe_entry *entry;
 	struct flow_offload_hw_path hw_path = { .virt_dev = (struct net_device *)out };
 	const struct net_device *arp_dev = out;
 	bool is_virt_dev = false;
+	bool dsa_bridge = false;
+
+	if (!smp_load_acquire(&hook_toggle))
+		return 0;
+	generation = READ_ONCE(hnat_priv->bind_generation);
 
 	if (xlat_toggle && skb_dst(skb) && (fn || !br_skb_is_unicast_flood(skb)) &&
 	    !mtk_464xlat_post_process(skb, out))
@@ -4679,6 +4803,25 @@ static unsigned int mtk_hnat_nf_post_routing(
 			 */
 			if (br_skb_is_unicast_flood(skb))
 				break;
+			if (hnat_priv->dual_dsa && dsa_user_dev_check(out) &&
+			    (skb_hnat_sport(skb) == NR_GMAC1_PORT ||
+			     skb_hnat_sport(skb) == NR_GMAC3_PORT)) {
+				struct net_device *in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
+
+				/* Routed LAN hairpins re-enter on the bridge master.
+				 * The bridge POST_ROUTING hook has no state->in.
+				 */
+				if (!in)
+					break;
+				if (netif_is_bridge_master(in)) {
+					if (!ether_addr_equal(eth_hdr(skb)->h_source, in->dev_addr))
+						break;
+				} else {
+					if (hw_path.dev != out || !hnat_dsa_bridge_path(skb, in, hw_path.dev))
+						break;
+					dsa_bridge = true;
+				}
+			}
 			memcpy(hw_path.eth_dest, eth_hdr(skb)->h_dest, ETH_ALEN);
 			memcpy(hw_path.eth_src, eth_hdr(skb)->h_source, ETH_ALEN);
 		} else {
@@ -4704,7 +4847,7 @@ static unsigned int mtk_hnat_nf_post_routing(
 				break;
 		}
 
-		skb_to_hnat_info(skb, out, entry, &hw_path, generation);
+		skb_to_hnat_info(skb, out, entry, &hw_path, generation, dsa_bridge);
 		break;
 	case UN_HIT:
 		/* All 4 ways of the bucket are occupied, PPE reports the last way */

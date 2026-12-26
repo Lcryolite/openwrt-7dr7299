@@ -1096,6 +1096,7 @@ struct mtk_hnat {
 	u8 gmac_num;
 	u8 wan_dsa_port;
 	bool dual_dsa;
+	bool fdb_notifier;
 	struct ppe_mcast_table *pmcast;
 
 	u32 foe_etry_num;

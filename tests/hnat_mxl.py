@@ -21,13 +21,18 @@ code = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include <linux/if_ether.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define CONFIG_NET_DSA 1
 #define CONFIG_MEDIATEK_NETSYS_V3 1
 #define CONFIG_NET_DSA_TAG_MXL862_8021Q 1
@@ -36,7 +41,8 @@ typedef uint32_t u32;
 #define guard(x) ignore_guard
 #define ignore_guard(...) ((void)0)
 #define scoped_guard(...) if (true)
-#define ASSERT_RTNL() ((void)0)
+static bool packet_path;
+#define ASSERT_RTNL() assert(!packet_path)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,y) ((x)=(y))
 #define netdev_info(...) ((void)0)
@@ -47,7 +53,7 @@ typedef uint32_t u32;
 #define netdev_has_any_upper_dev(d) ((d)->uppers[0].dev != NULL)
 #define br_vlan_enabled(d) ((d)->vlan)
 #define netif_carrier_ok(d) ((d)->carrier)
-#define br_port_get_stp_state(d) ((d)->stp)
+#define br_port_get_stp_state(d) (ASSERT_RTNL(),(d)->stp)
 #define BR_STATE_FORWARDING 3
 #define br_port_flag_is_set(d,bits) ((d)->br_flags & (bits))
 #define dsa_user_dev_check(d) ((d)->user)
@@ -75,19 +81,24 @@ enum { BITS_GDM_ALL_FRC_P_CPU_PDMA=0, BITS_GDM_ALL_FRC_P_PPE=0x3333,
        BITS_GDM_ALL_FRC_P_TDMA=0xaaaa, BITS_GDM_ALL_FRC_P_DISCARD=0x7777 };
 enum { MTK_GMAC1_ID, MTK_GMAC2_ID, MTK_GMAC3_ID };
 enum { NR_GMAC1_PORT=1, NR_GMAC2_PORT, NR_GMAC3_PORT=15 };
-enum { BR_ISOLATED=1, BR_PORT_LOCKED=2, IFF_UP=1 };
+enum { BR_ISOLATED=1, BR_PORT_LOCKED=2, BR_LEARNING=4, IFF_UP=1 };
 enum dsa_tag_protocol { DSA_TAG_PROTO_MXL862_8021Q=10,
        DSA_TAG_PROTO_MTK, DSA_TAG_PROTO_8021Q };
 struct mtk_mac { bool dsa_ppe_bypass; int ppe_idx,id; };
 struct list_head { struct net_device *dev; };
 struct ops { enum dsa_tag_protocol proto; };
 struct dsa_port {
+    struct dsa_switch { int index; } *ds;
+    bool bridge;
     struct ops *tag_ops;
     struct dsa_port *cpu_dp;
     struct net_device *conduit;
     int index;
 };
 struct net_device {
+    struct { u32 of_node; } dev;
+    struct net_bridge_port *brport;
+    bool detached;
     struct dsa_port *dsa_ptr,*dp;
     struct mtk_mac *mac;
     bool user,bridge,vlan,rtl,carrier;
@@ -101,7 +112,8 @@ struct mtk_eth { struct net_device *netdev[3]; struct mtk_mac *mac[3]; };
 enum { INVALID, UNBIND, BIND, SLOTS=11 };
 struct mtk_hnat {
     struct mtk_eth *eth;
-    bool dual_dsa;
+    bool dual_dsa, fdb_notifier;
+    struct hnat_data { int version; } *data;
     void *fe_base;
     struct foe_entry *foe_table_cpu[CFG_PPE_NUM];
     unsigned foe_etry_num;
@@ -109,7 +121,11 @@ struct mtk_hnat {
     char wan[16];
 };
 struct notifier_block { int unused; };
-struct switchdev_attr { int id; };
+struct switchdev_attr {
+    int id;
+    struct net_device *orig_dev;
+    struct { struct { unsigned long mask,val; } brport_flags; } u;
+};
 struct switchdev_notifier_port_attr_info { struct switchdev_attr *attr; };
 enum { NOTIFY_DONE, SWITCHDEV_PORT_ATTR_SET, SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING,
        SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS, SWITCHDEV_ATTR_ID_PORT_STP_STATE };
@@ -130,27 +146,69 @@ static void hnat_flush_end(void) { if (!--flushing) generation++; }
 static void foe_clear_all_bind_entries(void) {
     assert(0 && "DSA notifications must not reset all PPE tables");
 }
-#define ETH_P_8021Q 0x8100
+#define MTK_HNAT_V3 3
+#define unlikely(x) (x)
+#define of_get_property(n,k,l) (&(n))
+#define be32_to_cpup(p) ntohl(*(p))
+#define hnat_batch_has_mac(batch,key) (assert(0),false)
+static u32 get_unaligned_be32(const u8 *p) {
+    u32 word;
+    memcpy(&word,p,sizeof(word));
+    return ntohl(word);
+}
+static u16 get_unaligned_be16(const u8 *p) {
+    u16 word;
+    memcpy(&word,p,sizeof(word));
+    return ntohs(word);
+}
+struct flow_offload_hw_path { u8 eth_src[ETH_ALEN],eth_dest[ETH_ALEN]; u16 pppoe_sid; };
+#define netif_running(d) ((d)->flags & IFF_UP)
+#define netif_device_present(d) (!(d)->detached)
+#define is_valid_ether_addr(a) ((a)[0] && !((a)[0]&1))
+enum { BR_FDB_DYNAMIC_LEARNED, BR_FDB_ADDED_BY_EXT_LEARN, BR_FDB_LOCKED, BR_FDB_LOCAL };
+struct net_bridge_port { struct net_bridge *br; int state; };
+struct net_bridge_fdb_entry { struct net_bridge_port *dst; unsigned long flags; bool expired; };
+struct net_bridge { struct net_bridge_fdb_entry entries[2]; };
+#define br_port_get_check_rcu(dev) ((dev)->brport)
+#define test_bit(bit,flags) (*(flags)&BIT(bit))
+#define has_expired(br,fdb) ((fdb)->expired)
+static struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,const u8 *addr,u16 vid) {
+    return !vid && addr[5]>=1 && addr[5]<=2 ? &br->entries[addr[5]-1] : NULL;
+}
+struct sk_buff {
+    struct ethhdr eth;
+    int sport,mac_len,tops,cdrt;
+    u16 protocol;
+    bool vlan;
+    union { struct tcphdr tcp; struct udphdr udp; } l4;
+};
+static void *skb_header_pointer(const struct sk_buff *s, int offset, int len, void *buf)
+{
+    if (offset || len > sizeof(s->l4)) return NULL;
+    return memcpy(buf,&s->l4,len);
+}
+#define skb_hnat_sport(s) ((s)->sport)
+#define skb_hnat_tops(s) ((s)->tops)
+#define skb_hnat_cdrt(s) ((s)->cdrt)
+#define eth_hdr(s) (&(s)->eth)
+#define skb_mac_header_len(s) ((s)->mac_len)
+#define skb_vlan_tag_present(s) ((s)->vlan)
 #define VLAN_VID_MASK 4095
 #define HNAT_STAG_TPID_MASK 768
 #define HNAT_STAG_TPID_8021Q 256
+#define HNAT_STAG_TPID_8021AD 512
 #define vid_is_dsa_8021q(v) (((v)&3072)==3072)
 #define eth_type_vlan(t) ((t)==htons(ETH_P_8021Q))
-#define IS_IPV4_GRP(e) ((e)->type==4)
-#define IS_IPV6_GRP(e) ((e)->type==6)
-#define IS_L2_BRIDGE(e) ((e)->type==2)
-struct packet { struct { int dp; } iblk2; u16 vlan1,vlan2,sp_tag; };
-struct foe_entry {
-    int type;
-    struct { int vlan_layer,sp,state,time_stamp; } bfib1;
-    union { struct packet ipv4_hnapt,ipv6_5t_route,l2_bridge; };
-};
+/* The PPE table stores descriptors on word boundaries. */
+#define __packed __attribute__((packed, aligned(4)))
+#define PPE_ENTRY_SIZE 128
 enum { HNAT_FAIL=-1, HNAT_SUCCESS, HNAT_ALREADY_SET };
 struct vlan_data { u16 vlan1,vlan2; };
 static u8 xlat_pending[CFG_PPE_NUM][SLOTS];
 static int cache_clears[CFG_PPE_NUM];
 static void hnat_cache_clr(unsigned ppe) { assert(flushing); cache_clears[ppe]++; }
 #define dma_wmb() ((void)0)
+#define wmb() ((void)0)
 #define foe_timestamp(h,m) ((void)(h),42)
 enum { NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_UP, NETDEV_DOWN, NETDEV_CHANGE,
        NETDEV_CHANGEUPPER, NETDEV_GOING_DOWN, MTK_FE_RESET_NAT_DONE };
@@ -179,14 +237,33 @@ static struct net_device *g_rx_ppdev;
 #define hnat_warm_init() ((void)0)
 """
 header = (hnat / "hnat.h").read_text().replace("\\\n", "")
+# Use the actual added bridge predicate even before the kernel has been built.
+bridge = hnat.parents[5] / "patches-6.12/999-zzz-5435-bridge-validate-learned-ports-for-flow-offload.patch"
+fdb = bridge.read_text().split("+++ b/net/bridge/br_fdb.c\n", 1)[1]
+start = fdb.index("+bool br_fdb_learned_on_rcu(")
+code += "".join(line[1:] for line in fdb[start:fdb.index("+EXPORT_SYMBOL_GPL", start)].splitlines(True))
+# Compile the NETSYS_V3 descriptor unions. IPv4 and IPv6 have different
+# offsets for the egress action, and UNBIND and BIND share info_blk1.
+code += header[header.index("/* Descriptor Structure */"):header.index("struct mib_entry {")]
+for source, decl in [(header, "enum FoeIpAct"), (header, "enum entry_cmp_flags"),
+                     ((hnat / "hnat.c").read_text(), "struct hnat_mac_filter")]:
+    start = source.index(decl + " {")
+    code += source[start:source.index("\n};", start) + 3] + "\n"
+code += header[header.index("#define IS_L2_BRIDGE("):header.index("#define IS_GMAC1_MODE ")]
+code += '_Static_assert(sizeof(struct foe_entry) == PPE_ENTRY_SIZE, "NETSYS_V3 FOE size");\n'
 for macro in ("IS_DSA_TAG_PROTO_8021Q", "IS_DSA_TAG_PROTO_MTK", "HNAT_GMAC_FP", "entry_hnat_is_bound"):
     code += next(line for line in header.splitlines() if line.startswith("#define " + macro + "(")) + "\n"
 for file, names in [
-    ("hnat.c", ["set_gmac_ppe_fwd"]),
+    ("hnat.c", ["set_gmac_ppe_fwd", "hnat_match_mac", "hnat_entry_mac_match"]),
     ("hnat_stag.c", ["hnat_dsa_get_port"]),
     ("hnat_debugfs.c", ["__entry_delete", "hnat_print_count", "hnat_gdma_target", "hnat_stats_read"]),
     ("hnat.h", ["hnat_entry_output", "hnat_entry_vlan_fields"]),
-    ("hnat_nf_hook.c", ["hnat_get_mac", "hnat_matches_egress", "foe_clear_gmac_bind_entries",
+    ("hnat_stag.c", ["hnat_dsa_fill_stag"]),
+    ("hnat_nf_hook.c", ["hnat_get_mac", "hnat_ingress_matches", "hnat_flow_entry_match",
+                        "ppe_fill_L2_info", "hnat_foe_entry_commit",
+                        "hnat_dsa_bridge_port", "hnat_dsa_bridge_path",
+                        "hnat_prepare_dsa_bridge", "hnat_dsa_bridge_l4", "hnat_matches_egress",
+                        "foe_clear_gmac_bind_entries",
                         "foe_clear_ethdev_bind_entries",
                         "gmac_ppe_fwd_enable", "hnat_dsa_bridge_ok", "hnat_refresh_conduit",
                         "hnat_refresh_dsa", "hnat_board_dsa_user",
@@ -232,8 +309,19 @@ static void check_namespace(struct net_device *dev) {
     assert(!eth.mac[2]->dsa_ppe_bypass && regs[2]==BITS_GDM_ALL_FRC_P_PPE2);
 }
 static struct foe_entry flow(int type, int src, int dest, u16 tag, u16 vlan) {
-    return (struct foe_entry){.type=type,.bfib1={.vlan_layer=!!tag,.sp=src,.state=BIND},
-        .ipv4_hnapt={.iblk2.dp=dest,.sp_tag=tag,.vlan1=vlan}};
+    struct foe_entry e={.bfib1={.vlan_layer=!!tag,.sp=src,.state=BIND}};
+    e.bfib1.pkt_type=type==4 ? IPV4_HNAPT : type==6 ? IPV6_5T_ROUTE : L2_BRIDGE;
+    if (type==6) {
+        e.ipv6_5t_route.iblk2.dp=dest;
+        e.ipv6_5t_route.sp_tag=tag;
+        e.ipv6_5t_route.vlan1=vlan;
+    } else {
+        if (type==2) e.l2_bridge.iblk2.dp=dest;
+        else e.ipv4_hnapt.iblk2.dp=dest;
+        e.ipv4_hnapt.sp_tag=tag;
+        e.ipv4_hnapt.vlan1=vlan;
+    }
+    return e;
 }
 static void check_ingress(struct net_device *user, int src) {
     struct hnat_accounting acct={501,5,7};
@@ -318,6 +406,130 @@ static void check_link_loss(struct net_device *user) {
     eth.netdev[0]->dsa_ptr=NULL;
     eth.netdev[0]->uppers[0].dev=NULL;
 }
+static void check_bridge_pair(struct net_device *in, struct net_device *out, int src, int dst) {
+    struct sk_buff skb={.sport=src,.mac_len=ETH_HLEN,.protocol=htons(ETH_P_IP),
+        .eth={.h_source={2,17,34,51,68,1},.h_dest={6,85,102,119,136,2},.h_proto=htons(ETH_P_IP)}};
+    struct dsa_switch ds={0};
+    struct hnat_data data={MTK_HNAT_V3};
+    struct net_device *br=in->master, other={.bridge=true};
+    struct net_device *ends[]={in,out};
+    struct net_bridge bridge={0};
+    struct net_bridge_port ports[2]={0};
+    struct flow_offload_hw_path path={0};
+    struct hnat_mac_filter smac={.single=0x021122334401}, dmac={.single=0x065566778802};
+    memcpy(path.eth_src,skb.eth.h_source,ETH_ALEN);
+    memcpy(path.eth_dest,skb.eth.h_dest,ETH_ALEN);
+    hnat.data=&data;
+    hnat.fdb_notifier=true;
+    packet_path=true;
+    for (int i=0;i<2;i++) {
+        struct net_device *d=ends[i];
+        d->dev.of_node=htonl(d->dp->index);
+        d->dp->ds=&ds;
+        d->dp->bridge=d->carrier=true;
+        d->br_flags=BR_LEARNING;
+        d->stp=BR_STATE_FORWARDING;
+        d->brport=&ports[i];
+        ports[i]=(struct net_bridge_port){&bridge,BR_STATE_FORWARDING};
+        bridge.entries[i]=(struct net_bridge_fdb_entry){&ports[i],BIT(BR_FDB_DYNAMIC_LEARNED)};
+    }
+    for (int type=4;type<=6;type+=2) for (int udp=0;udp<2;udp++) {
+        struct foe_entry e=flow(type,src,dst,0,0);
+        e.bfib1.udp=udp;
+        e.bfib1.state=UNBIND;
+        struct hnat_ipv4_hnapt *p=&e.ipv4_hnapt;
+        if (type==4) {
+            p->sip=p->new_sip=1; p->dip=p->new_dip=2;
+            p->sport=p->new_sport=126; p->dport=p->new_dport=245;
+        } else {
+            e.ipv6_5t_route.ipv6_sip3=1; e.ipv6_5t_route.ipv6_dip3=2;
+            e.ipv6_5t_route.sport=126; e.ipv6_5t_route.dport=245;
+        }
+        struct foe_entry key=e;
+        e=ppe_fill_L2_info(e,&path);
+        assert(hnat_ingress_matches(&skb,&key));
+        key.udib1.sp=dst;
+        assert(!hnat_ingress_matches(&skb,&key));
+        key.udib1.sp=src;
+        skb.protocol=skb.eth.h_proto=htons(type==4 ? ETH_P_IP : ETH_P_IPV6);
+        e.bfib1.ttl=1;
+        assert(hnat_dsa_bridge_path(&skb,in,out) && hnat_prepare_dsa_bridge(&key,&e));
+        assert(!e.bfib1.ttl);
+        if (type==4) {
+            p->new_dip++;
+            assert(!hnat_prepare_dsa_bridge(&key,&e));
+            p->new_dip--;
+            p->new_sport++;
+            assert(!hnat_prepare_dsa_bridge(&key,&e));
+            p->new_sport--;
+        }
+        key.udib1.udp=!udp;
+        assert(!hnat_prepare_dsa_bridge(&key,&e));
+        key.udib1.udp=udp;
+        e.bfib1.pkt_type=IPV6_3T_ROUTE;
+        assert(!hnat_prepare_dsa_bridge(&key,&e));
+        e.bfib1.pkt_type=key.udib1.pkt_type;
+        e.bfib1.psn=1;
+        assert(!hnat_prepare_dsa_bridge(&key,&e));
+        e.bfib1.psn=0;
+        assert(hnat_dsa_fill_stag(out,&e,ntohs(skb.protocol),0)==out->dp->index);
+        assert(e.bfib1.vlan_layer==1 && e.bfib1.vpm==(dst==1));
+        u16 *vlan1,*vlan2,*tag;
+        assert(!hnat_entry_vlan_fields(&e,&vlan1,&vlan2,&tag));
+        assert(*tag==(dst==1 ? BIT(out->dp->index) : ETH_P_8021Q));
+        assert(!*vlan2 && *vlan1==(dst==1 ? 0 : 3072+out->dp->index));
+        assert(!hnat_prepare_dsa_bridge(&key,&e) && hnat_matches_egress(&e,dst,out->dp));
+        assert(hnat_flow_entry_match(&key,&e));
+        assert(!hnat_foe_entry_commit(&key,&e,BIND));
+        assert(key.bfib1.state==BIND && hnat_matches_egress(&key,dst,out->dp));
+        assert(hnat_entry_mac_match(&key,&smac,ENTRY_CMP_SRC));
+        assert(!hnat_entry_mac_match(&key,&smac,ENTRY_CMP_DST));
+        assert(hnat_entry_mac_match(&key,&dmac,ENTRY_CMP_DST));
+        assert(!hnat_entry_mac_match(&key,&dmac,ENTRY_CMP_SRC));
+        assert(key.bfib1.sp==src && !key.bfib1.ttl && key.bfib1.udp==udp);
+        assert(((key.info_blk1>>14)&7)==1 && !!(key.info_blk1&BIT(18))==(dst==1));
+        u32 action=type==4 ? key.ipv4_hnapt.info_blk2 : key.ipv6_5t_route.info_blk2;
+        assert(((action>>9)&15)==dst);
+    }
+#define REJECT(field,val) do { __typeof__(field) save=(field); (field)=(val); \
+    assert(!hnat_dsa_bridge_path(&skb,in,out)); (field)=save; } while (0)
+    REJECT(hnat.fdb_notifier,false);
+    REJECT(br->vlan,true);
+    REJECT(out->master,&other);
+    REJECT(skb.sport,dst);
+    REJECT(skb.eth.h_dest[0],1);
+    REJECT(skb.vlan,true);
+    REJECT(skb.eth.h_proto,htons(ETH_P_PPP_SES));
+    REJECT(skb.mac_len,ETH_HLEN+4);
+    REJECT(skb.tops,1);
+    REJECT(skb.cdrt,1);
+    for (int i=0;i<2;i++) {
+        struct net_device *d=ends[i];
+        REJECT(d->dp->bridge,false);
+        REJECT(d->dp->cpu_dp->tag_ops->proto,DSA_TAG_PROTO_8021Q);
+        REJECT(d->dp->cpu_dp->conduit->mac->dsa_ppe_bypass,true);
+        REJECT(d->detached,true);
+        REJECT(d->brport,NULL);
+        REJECT(bridge.entries[i].dst,&ports[1-i]);
+        REJECT(bridge.entries[i].expired,true);
+        REJECT(bridge.entries[i].flags,0);
+        for (int flag=BR_FDB_ADDED_BY_EXT_LEARN;flag<=BR_FDB_LOCAL;flag++)
+            REJECT(bridge.entries[i].flags,BIT(BR_FDB_DYNAMIC_LEARNED)|BIT(flag));
+        REJECT(d->carrier,false);
+        REJECT(d->flags,0);
+        REJECT(d->br_flags,0);
+        REJECT(d->br_flags,BR_LEARNING|BR_ISOLATED);
+        REJECT(d->br_flags,BR_LEARNING|BR_PORT_LOCKED);
+        for (int state=0;state<=4;state++)
+            if (state!=BR_STATE_FORWARDING) REJECT(ports[i].state,state);
+    }
+#undef REJECT
+    assert(hnat_dsa_bridge_path(&skb,in,out));
+    packet_path=false;
+    in->brport=out->brport=NULL;
+    in->dp->ds=out->dp->ds=NULL;
+    hnat.data=NULL;
+}
 static void check_switches(struct net_device *rtl, struct net_device *br, struct net_device *other) {
     struct ops ops={DSA_TAG_PROTO_MTK};
     struct dsa_port cpu={.tag_ops=&ops,.conduit=eth.netdev[0]}, ports[2]={0};
@@ -335,6 +547,36 @@ static void check_switches(struct net_device *rtl, struct net_device *br, struct
     }
     notify(users,NETDEV_UP);
     assert(regs[0]==BITS_GDM_ALL_FRC_P_PPE && regs[2]==BITS_GDM_ALL_FRC_P_PPE2);
+    for (int m=0;m<2;m++) for (int r=0;r<5;r++) {
+        check_bridge_pair(users+m,rtl+r,1,15);
+        check_bridge_pair(rtl+r,users+m,15,1);
+    }
+    struct sk_buff pkt={.l4.tcp.doff=5};
+    assert(hnat_dsa_bridge_l4(&pkt,IPPROTO_TCP,0,20));
+    assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_TCP,1,20));
+    assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_TCP,0,19));
+    pkt.l4.tcp.doff=4;
+    assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_TCP,0,20));
+    pkt.l4.udp.len=htons(8);
+    assert(hnat_dsa_bridge_l4(&pkt,IPPROTO_UDP,0,8));
+    assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_UDP,0,9));
+    pkt.l4.udp.len=htons(4);
+    assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_UDP,0,4));
+    assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_ICMP,0,8));
+    struct switchdev_attr disable={.id=SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS,
+        .orig_dev=users,.u.brport_flags.mask=BR_LEARNING};
+    struct switchdev_notifier_port_attr_info event={&disable};
+    struct foe_entry *bindings=hnat.foe_table_cpu[0];
+    bindings[0]=flow(4,1,15,ETH_P_8021Q,3076);
+    bindings[1]=flow(6,15,1,BIT(2),0);
+    bindings[2]=flow(6,15,1,BIT(3),0);
+    bindings[3]=flow(4,15,2,0,0);
+    users->br_flags=0;
+    hnat_dsa_event(NULL,SWITCHDEV_PORT_ATTR_SET,&event);
+    assert(bindings[0].bfib1.state==INVALID && bindings[1].bfib1.state==INVALID);
+    assert(bindings[2].bfib1.state==BIND && bindings[3].bfib1.state==BIND);
+    users->br_flags=BR_LEARNING;
+    puts("PASS: 20 directed cross-switch paths, IPv4/IPv6 TCP/UDP, FDB, STP and DSA tags");
     for (int p=0;p<CFG_PPE_NUM;p++) {
         struct foe_entry *e=hnat.foe_table_cpu[p];
         e[0]=flow(4,1,2,0,0);
@@ -354,7 +596,7 @@ static void check_switches(struct net_device *rtl, struct net_device *br, struct
     assert(!eth.mac[2]->dsa_ppe_bypass && regs[2]==BITS_GDM_ALL_FRC_P_PPE2);
     struct seq_file stats={0};
     assert(!hnat_stats_read(&stats,NULL));
-    assert(strstr(stats.buf,"hooks=1\nGDMA1=PDMA\nGDMA2=PPE1\nGDMA3=PPE2\n"));
+    assert(strstr(stats.buf,"hooks=1\nGDMA1=PDMA\nGDMA2=PPE1\nGDMA3=PPE2\nfdb_notifier=1\n"));
     assert(!strcmp(hnat_gdma_target(0x1003333),"PPE0"));
     assert(!strcmp(hnat_gdma_target(0xaaaa),"TDMA"));
     assert(!strcmp(hnat_gdma_target(0x7777),"DROP"));
@@ -479,6 +721,8 @@ int main(void) {
         expect_event(i!=BR_STATE_FORWARDING,SWITCHDEV_ATTR_ID_PORT_STP_STATE);
     }
     users[2].carrier=false; expect_path(false);
+    users[2].detached=true; expect_path(true);
+    users[2].detached=false; expect_path(false);
     dev[2].uppers[5].dev=&vlan; expect_path(true);
     dev[2].uppers[5].dev=NULL; expect_path(false);
     check_namespace(&dev[2]);
@@ -491,12 +735,13 @@ int main(void) {
     check_switches(&users[0],&br,&other);
     for (int type=2;type<=6;type+=2) {
         struct vlan_data req={100,0};
-        struct foe_entry e={.type=type,.bfib1.vlan_layer=1,
-             .ipv4_hnapt={.iblk2.dp=15,.vlan1=3078,.sp_tag=ETH_P_8021Q}};
+        struct foe_entry e=flow(type,1,15,ETH_P_8021Q,3078);
+        u16 *vlan1,*vlan2,*tag;
+        assert(!hnat_entry_vlan_fields(&e,&vlan1,&vlan2,&tag));
         assert(hnat_entry_set_vlan(&e,&req)==HNAT_FAIL);
-        assert(e.ipv4_hnapt.vlan1==3078 && e.bfib1.vlan_layer==1);
-        e.ipv4_hnapt.iblk2.dp=NR_GMAC2_PORT;
-        assert(hnat_entry_set_vlan(&e,&req)==HNAT_SUCCESS && e.ipv4_hnapt.vlan1==100);
+        assert(*vlan1==3078 && e.bfib1.vlan_layer==1);
+        e=flow(type,1,NR_GMAC2_PORT,ETH_P_8021Q,3078);
+        assert(hnat_entry_set_vlan(&e,&req)==HNAT_SUCCESS && *vlan1==100);
     }
     ops.proto=0; dev[2].rtl=true;
     set_gmac_ppe_fwd(NR_GMAC3_PORT,1);
@@ -506,7 +751,8 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "hnat_mxl"
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", exe],
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-O2", "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all", "-x", "c", "-", "-o", exe],
                    input=code, text=True, check=True)
     subprocess.run([exe], check=True)
 
@@ -575,8 +821,73 @@ for cmd in commands:
         assert rows[1:] == [f"{name} " + ("20 4000" if name == "lan3" else "10 2000") + " 10 2000"
                             for name in ("lan1", "lan2", "lan3", "lan4", "lan5", "lan6", "sfp")] + [
                                 "GDMA1 0 0 0 0", "GDMA3 10 2000 0 0"], rows
+        wan = rows
+        cross = [*cmd, "-v", "cross=1", "-f", decoder]
+        assert subprocess.run([*cross, start], capture_output=True).returncode == 2
+        assert subprocess.run([*cmd, "-v", "ports=1", "-v", "cross=1", "-f", decoder,
+                               start, end], capture_output=True).returncode == 2
+        # The IPv4 BIND dump includes the rewritten tuple even for bridging.
+        v4 = "192.0.2.1(sp=1)->DIP=192.0.2.2(dp=2)=>NSIP=192.0.2.1(sp=1)->NDIP=192.0.2.2(dp=2)"
+        v6 = "20010db8:00000000:00000000:00000001(sp=1)->DIP=20010db8:00000000:00000000:00000002(dp=2)"
+        bridges = []
+        for i, sample in enumerate(samples[:7]):
+            ppe, action = (2, 0x20144f00) if i < 2 else (0, 0x20104100)
+            for version, protocol, tuple_, flags in (("IPV4_HNAPT", 6, v4, 0),
+                                                      ("IPV6_5T_ROUTE", 17, v6, 0x42800000)):
+                bridges.append(sample.replace("ppe=1", f"ppe={ppe}")
+                               .replace(f"index={i+1}|", f"index={100+len(bridges)}|")
+                               .replace("IPV6_5T_ROUTE|SIP=omitted", f"{version}|prot={protocol}|SIP={tuple_}")
+                               .replace("0x52004200", f"0x{action | flags:x}"))
+        # Reject routed, translated, multicast, PPPoE and ambiguous egress actions.
+        invalid_cross = [
+            bridges[0].replace("ppe=2", "ppe=1"), bridges[4].replace("ppe=0", "ppe=2"),
+            bridges[0].replace("0x0400", "0x0c00"), bridges[0].replace("0x0400", "0x0401"),
+            bridges[0].replace("0x20144f00", "0x20104f00"), bridges[0].replace("NDIP=192.0.2.2", "NDIP=192.0.2.3"),
+            bridges[4].replace("3076", "3082"), bridges[4].replace("3076", "3076x"),
+            bridges[4].replace("0x0081", "0x8100"), bridges[4].replace("0x1e00", "0x3e00"),
+            bridges[4].replace("0x20104100", "0x20104f00"), bridges[5].replace("IPV6_5T_ROUTE", "IPV6_HNAPT"),
+        ] + [bridges[4].replace("0x20104100", hex(0x20104100 ^ flag))
+             for flag in (1 << 22, 1 << 18, 1 << 17, 1 << 14, 1 << 12)]
+        mixed = base + extra + bridges + [s.replace("index=10", f"index={i+30}")
+                                          for i, s in enumerate(invalid_cross)]
+        start.write_text("\n".join(mixed) + "\n")
+        end.write_text("\n".join(s.replace("501|packets=5", "2501|packets=15")
+                                 .replace("addr=0x0|ppe=2|index=100|", "ka_dsa_port=8|addr=0x0|ppe=2|index=100|")
+                                 for s in reversed(mixed)) + "\n")
+        assert subprocess.check_output([*totals, start, end], text=True).splitlines() == wan
+        rows = subprocess.check_output([*cross, start, end], text=True).splitlines()
+        assert rows == ["ingress egress port delta_packets delta_bytes",
+                        "GDMA3 GDMA1 lan1 20 4000", "GDMA3 GDMA1 lan2 20 4000",
+                        *[f"GDMA1 GDMA3 {name} 20 4000" for name in ("lan3", "lan4", "lan5", "lan6", "sfp")]], rows
+        pairs = [*cmd, "-v", "pairs=1", "-f", decoder]
+        assert subprocess.run([*pairs, start], capture_output=True).returncode == 2
+
+        def paired(*entries, change=None):
+            start.write_text("\n".join(entries) + "\n")
+            after = start.read_text().replace("501|packets=5", "2501|packets=15")
+            end.write_text(after.replace(*change) if change else after)
+            return subprocess.check_output([*pairs, start, end], text=True).splitlines()[1:]
+
+        left, right = "02:00:00:00:00:01", "02:00:00:00:00:02"
+        for i, family in enumerate(("IPV4_HNAPT 6", "IPV6_5T_ROUTE 17")):
+            forward = (bridges[12+i].replace("smac=omitted", f"smac={left}->dmac={right}")
+                       .replace("addr=0x0", "ka_dsa_port=2|addr=0x0"))
+            reverse = (bridges[i].replace("smac=omitted", f"smac={right}->dmac={left}")
+                       .replace("addr=0x0", "ka_dsa_port=8|addr=0x0")
+                       .replace("1(sp=1)", "2(sp=2)").replace("2(dp=2)", "1(dp=1)"))
+            match = f"lan1 sfp {family} consistent 10 2000 10 2000"
+            unknown = [match.replace("consistent", "inconclusive")]
+            assert paired(forward, reverse) == [match]
+            assert paired(forward.replace("ka_dsa_port=2|", ""), reverse) == unknown
+            assert paired(forward.replace("ka_dsa_port=2", "ka_dsa_port=3"), reverse) == unknown
+            assert paired(forward, reverse, change=("ka_dsa_port=8", "ka_dsa_port=7")) == unknown
+            assert not paired(forward, reverse.replace("ppe=2", "ppe=1"))
+            assert not paired(forward, reverse.replace("dp=1", "dp=3"))
+            assert not paired(forward, reverse.replace(left, right))
+            assert not paired(forward, reverse, change=("index=11", "index=21"))
+            assert not paired(forward, reverse, forward.replace("index=11", "index=21"))
         for invalid in ("0", "61", "2.5"):
             p = subprocess.run([*cmd, "-v", f"interval={invalid}", "-f", decoder, start],
                                capture_output=True, text=True)
             assert p.returncode == 2 and not p.stdout
-print("PASS: HNAT decoder, seven DSA inputs and outputs, PPPoE, WDMA, counter deltas and slot reuse")
+print("PASS: HNAT decoder, seven DSA inputs and outputs, WAN and cross-switch deltas, reversed flow pairs, PPPoE, WDMA and slot reuse")

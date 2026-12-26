@@ -1,0 +1,70 @@
+--- a/include/net/switchdev.h
++++ b/include/net/switchdev.h
+@@ -32,6 +32,7 @@
+ 	SWITCHDEV_ATTR_ID_BRIDGE_MST,
+ 	SWITCHDEV_ATTR_ID_MRP_PORT_ROLE,
+ 	SWITCHDEV_ATTR_ID_VLAN_MSTI,
++	SWITCHDEV_ATTR_ID_PORT_VLAN_STATE,
+ };
+ 
+ struct switchdev_mst_state {
+@@ -66,6 +67,7 @@
+ 		bool mst;				/* BRIDGE_MST */
+ 		bool mc_disabled;			/* MC_DISABLED */
+ 		u8 mrp_port_role;			/* MRP_PORT_ROLE */
++		struct { u16 vid; u8 state; } vlan_state; /* PORT_VLAN_STATE */
+ 		struct switchdev_vlan_msti vlan_msti;	/* VLAN_MSTI */
+ 	} u;
+ };
+@@ -105,6 +107,7 @@
+ 	 * Entries with BRIDGE_VLAN_INFO_BRENTRY unset are not notified at all.
+ 	 */
+ 	bool changed;
++	bool non_forwarding; /* Port VLAN replay */
+ };
+ 
+ #define SWITCHDEV_OBJ_PORT_VLAN(OBJ) \
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -446,6 +446,7 @@
+ 			.obj.orig_dev = dev,
+ 			.obj.id = SWITCHDEV_OBJ_ID_PORT_VLAN,
+ 			.flags = br_vlan_flags(v, pvid),
++			.non_forwarding = v->state != BR_STATE_FORWARDING,
+ 			.vid = v->vid,
+ 		};
+ 
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -5,6 +5,7 @@
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <net/ip_tunnels.h>
++#include <net/switchdev.h>
+ 
+ #include "br_private.h"
+ #include "br_private_tunnel.h"
+@@ -118,6 +119,23 @@
+ 
+ 	if (v->state == state)
+ 		return 0;
++
++	/* A per-VLAN state change does not trigger a port STP update.
++	 * Let offload drivers withdraw autonomous forwarding first.
++	 */
++	if (!br_vlan_is_brentry(v)) {
++		struct switchdev_attr attr = {
++			.orig_dev = v->port->dev,
++			.id = SWITCHDEV_ATTR_ID_PORT_VLAN_STATE,
++			.flags = SWITCHDEV_F_SKIP_EOPNOTSUPP,
++			.u.vlan_state = { .vid = v->vid, .state = state },
++		};
++		int err;
++
++		err = switchdev_port_attr_set(attr.orig_dev, &attr, extack);
++		if (err && err != -EOPNOTSUPP)
++			return err;
++	}
+ 
+ 	if (v->vid == br_get_pvid(vg))
+ 		br_vlan_set_pvid_state(vg, state);

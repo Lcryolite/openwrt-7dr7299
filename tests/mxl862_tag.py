@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the MXL862 VLAN tagger in a prepared Linux tree."""
+"""Exercise native MXL862 and RTL8372N service tags in a prepared Linux tree."""
 
 import re
 import subprocess
@@ -40,6 +40,8 @@ typedef uint16_t u16;
 typedef uint8_t u8;
 #define htons(x) (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? (x) : __builtin_bswap16(x))
 #define ntohs(x) htons(x)
+#define cpu_to_be16(x) htons(x)
+static const u8 eth_reserved_addr_base[ETH_ALEN] __attribute__((aligned(2)))={1,0x80,0xc2,0,0,0};
 #define fls64(x) ((x) ? 64 - __builtin_clzll(x) : 0)
 #define BIT(i) (1U << (i))
 #define GENMASK(h,l) ((BIT((h)+1) - 1) & ~(BIT(l) - 1))
@@ -58,14 +60,17 @@ enum { DSA_TAG_PROTO_RTL8_4, DSA_TAG_PROTO_MTK, DSA_TAG_PROTO_MXL862_8021Q };
 struct vlan_hdr { u16 h_vlan_TCI, h_vlan_encapsulated_proto; };
 struct vlan_ethhdr { u8 addrs[12]; u16 h_vlan_proto, h_vlan_TCI, h_vlan_encapsulated_proto; };
 struct dsa_device_ops { int proto; };
-struct dsa_switch { int index; struct dsa_port *start, *end; };
+struct device { const char *of_node; };
+#define of_device_is_compatible(node,compat) (!strcmp(node,compat))
+struct dsa_switch { int index; struct dsa_port *start, *end; struct device *dev; void *tagger_data; };
 #define dsa_switch_for_each_user_port(p,s) for ((p)=(s)->start;(p)<(s)->end;(p)++)
 #define WRITE_ONCE(k,v) ((k)=(v))
 struct dsa_port { int index; struct dsa_switch *ds; struct dsa_device_ops *tag_ops; void *bridge; };
 struct mtk_soc_data { int num_tx_queues; };
 struct mtk_eth { struct mtk_soc_data *soc; struct net_device *netdev[3]; int dsa_queue_count; };
 struct mtk_mac { int id, dsa_queue_base, dsa_port_rank[16]; struct mtk_eth *hw; };
-struct net_device { struct dsa_port *dsa_ptr; struct mtk_mac mac; unsigned int num_tx_queues; };
+struct net_device { struct dsa_port *dsa_ptr; struct mtk_mac mac; unsigned int num_tx_queues; bool detached; };
+#define netif_device_present(d) (!(d)->detached)
 struct sk_buff {
     u8 *data, *mac_header;
     struct net_device *dev;
@@ -76,7 +81,8 @@ struct sk_buff {
 };
 static struct net_device ports[16], conduit;
 #define dsa_user_to_port(d) ((d)->dsa_ptr)
-#define dsa_conduit_find_user(dev,sw,p) ((dev)==&conduit && !(sw) && (p)>=4 && (p)<=8 ? &ports[p] : NULL)
+#define dsa_conduit_find_user(dev,sw,p) ((dev)==&conduit && (sw)==(dev)->dsa_ptr->ds->index && \
+        (p)>=0 && (p)<16 && ports[p].dsa_ptr && ports[p].dsa_ptr->ds==(dev)->dsa_ptr->ds ? &ports[p] : NULL)
 #define dev_warn_ratelimited(...) ((void)0)
 #define netdev_priv(d) (&(d)->mac)
 #define netdev_uses_dsa(d) ((d)->dsa_ptr != NULL)
@@ -106,12 +112,14 @@ static u8 *skb_push(struct sk_buff *s, int n) { s->len+=n; return s->data-=n; }
 static u8 *__skb_pull(struct sk_buff *s, int n) { assert(s->len>=n); s->len-=n; return s->data+=n; }
 """ + re.sub(r"^#include .*", "", (linux / "include/linux/netdev_features.h").read_text(), flags=re.M)
 code += "\n".join([
+    defines(linux / "include/linux/dsa/mxl862_8021q.h", "RTL8372N_"),
     defines(generic, "DSA_8021Q_"),
     defines(mtk / "mtk_eth_soc.h", "MTK_HW_FEATURES"),
     defines(mtk / "mtk_eth_soc.h", "MTK_DSA_USER_PORT_MAX"),
     defines(mtk / "mtk_eth_soc.h", "MTK_QDMA_QUEUE_MASK"),
     defines(mtk / "mtk_eth_soc.h", "MTK_QDMA_NUM_QUEUES"),
     defines(mtk / "mtk_eth_soc.h", "MTK_MAX_DEVS"),
+    function(linux / "include/linux/etherdevice.h", "is_link_local_ether_addr"),
     function(vlan, "vlan_eth_hdr"),
     function(vlan, "skb_vlan_eth_hdr"),
     function(vlan, "__vlan_insert_inner_tag"),
@@ -133,16 +141,20 @@ code += "\n".join([
     function(dsa / "tag.h", "dsa_default_offload_fwd_mark"),
     function(tagger, "mxl862_8021q_tag_xmit"),
     function(tagger, "mxl862_8021q_tag_rcv"),
+    function(tagger, "mxl862_8021q_connect"),
+    function(tagger, "mxl862_8021q_disconnect"),
     function(mtk / "mtk_eth_soc.h", "mtk_rtl8_4_conduit"),
     function(mtk / "mtk_eth_soc.c", "mtk_uses_dsa"),
     function(mtk / "mtk_eth_soc.c", "mtk_update_dsa_queue_map"),
     function(mtk / "mtk_eth_soc.c", "mtk_select_queue"),
 ])
 code += r"""
-static void roundtrip(int port, u16 protocol, u16 customer, bool metadata, bool stripped)
+static void roundtrip(int port, u16 protocol, u16 customer, bool metadata, bool stripped,
+                      bool switched, bool expect_mark)
 {
     u8 mem[96]={0}, *data=mem+16;
-    const u16 inner=0xb123, outer=(5<<13) | (0xc00+port);
+    /* A customer VID can look exactly like a service tag. */
+    const u16 inner=switched ? 0xbc0a : 0xb123, outer=(5<<13) | (0xc00+port);
     struct sk_buff skb={.data=data, .mac_header=data, .len=60, .queue=5, .protocol=htons(protocol)};
     for (int i=0; i<60; i++) data[i]=i;
     eth_hdr(&skb)->h_proto=skb.protocol;
@@ -161,6 +173,11 @@ static void roundtrip(int port, u16 protocol, u16 customer, bool metadata, bool 
     assert(skb.queue==port && mtk_select_queue(&conduit, &skb, NULL)==5+port-4);
     netdev_features_t f=vlan_features_check(&skb,MTK_HW_FEATURES);
     assert(!!(f & (NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK))==!customer);
+    if (switched) {
+        u16 switched_tci=htons(outer+6);
+        memcpy(skb.data+ETH_HLEN,&switched_tci,sizeof(switched_tci));
+    }
+    skb.offload_fwd_mark=!expect_mark;
     if (stripped) {
         vlan_remove_tag(&skb,&skb.vlan_tci);
         skb.mac_header=skb.data;
@@ -169,7 +186,7 @@ static void roundtrip(int port, u16 protocol, u16 customer, bool metadata, bool 
     }
     __skb_pull(&skb,ETH_HLEN);
     assert(mxl862_8021q_tag_rcv(&skb,&conduit)==&skb && !skb.vlan);
-    assert(skb.dev==&ports[port] && !skb.offload_fwd_mark && skb.priority==5);
+    assert(skb.dev==&ports[port] && skb.offload_fwd_mark==expect_mark && skb.priority==5);
     skb_push(&skb,ETH_HLEN);
     if (customer) {
         assert(ntohs(eth_hdr(&skb)->h_proto)==customer);
@@ -180,11 +197,60 @@ static void roundtrip(int port, u16 protocol, u16 customer, bool metadata, bool 
         if (i<12 || i>=14) assert(skb.data[i]==i);
 }
 
+static void check_invalid_vids(bool rtl)
+{
+    for (int vid=0; vid<=VLAN_VID_MASK; vid++) {
+        if ((vid>=0xc04 && vid<=0xc08) || (rtl && vid>=0xc0a && vid<=0xc0e))
+            continue;
+        for (int stripped=0; stripped<=1; stripped++) {
+            u8 data[60]={0};
+            struct sk_buff skb={.data=data+ETH_HLEN, .mac_header=data, .len=46};
+            struct vlan_ethhdr *hdr=vlan_eth_hdr(&skb);
+            hdr->h_vlan_proto=htons(ETH_P_8021Q);
+            hdr->h_vlan_TCI=htons(vid);
+            hdr->h_vlan_encapsulated_proto=htons(ETH_P_IP);
+            if (stripped)
+                __vlan_hwaccel_put_tag(&skb,htons(ETH_P_8021Q),vid);
+            assert(!mxl862_8021q_tag_rcv(&skb,&conduit));
+        }
+    }
+}
+
+static void check_link_local(bool rtl)
+{
+    if (rtl) {
+        ports[4].detached=true;
+        for (int vid=0xc04;vid<=0xc0a;vid+=6) {
+            u8 data[60]={0};
+            struct sk_buff skb={.data=data+ETH_HLEN,.mac_header=data,.len=46};
+            __vlan_hwaccel_put_tag(&skb,htons(ETH_P_8021Q),vid);
+            assert(!mxl862_8021q_tag_rcv(&skb,&conduit));
+        }
+        ports[4].detached=false;
+    }
+    for (int suffix=0; suffix<=0x10; suffix++)
+        for (int stripped=0; stripped<=1; stripped++) {
+            u8 data[60]={1,0x80,0xc2,0,0,suffix};
+            struct sk_buff skb={.data=data+ETH_HLEN, .mac_header=data, .len=46,
+                                .offload_fwd_mark=true};
+            struct vlan_ethhdr *hdr=vlan_eth_hdr(&skb);
+            u16 vid=rtl ? 0xc0a : 0xc04;
+            hdr->h_vlan_proto=htons(ETH_P_8021Q);
+            hdr->h_vlan_TCI=htons(vid);
+            hdr->h_vlan_encapsulated_proto=htons(ETH_P_IP);
+            if (stripped)
+                __vlan_hwaccel_put_tag(&skb,htons(ETH_P_8021Q),vid);
+            assert(mxl862_8021q_tag_rcv(&skb,&conduit)==&skb && skb.dev==&ports[4]);
+            assert(skb.offload_fwd_mark==(!rtl || suffix==0x10));
+        }
+}
+
 int main(void)
 {
     struct dsa_device_ops ops={DSA_TAG_PROTO_MXL862_8021Q};
     struct dsa_port dp[16]={0};
-    struct dsa_switch ds={.start=dp+4,.end=dp+9}, mtk={.start=dp+2,.end=dp+4};
+    struct device chip={0};
+    struct dsa_switch ds={.start=dp+4,.end=dp+9,.dev=&chip}, mtk={.start=dp+2,.end=dp+4};
     struct dsa_port cpu={.tag_ops=&ops,.ds=&ds}, other={.ds=&mtk};
     struct net_device lan={.dsa_ptr=&other}, wan={0};
     struct mtk_soc_data soc={.num_tx_queues=64};
@@ -222,24 +288,33 @@ int main(void)
         eth_hdr(&bad)->h_proto=htons(ETH_P_8021Q);
         assert(!mxl862_8021q_tag_rcv(&bad,&conduit));
     }
-    const u16 invalid[]={0,1,100,0xc03,0xc09,0xc14,0xc44,0xfff};
-    for (int i=0; i<8; i++) {
-        __vlan_hwaccel_put_tag(&bad,htons(ETH_P_8021Q),invalid[i]);
-        assert(!mxl862_8021q_tag_rcv(&bad,&conduit));
-    }
     __vlan_hwaccel_put_tag(&bad,htons(ETH_P_8021AD),0xc04);
     assert(!mxl862_8021q_tag_rcv(&bad,&conduit));
     const u16 types[]={ETH_P_IP,ETH_P_IPV6,ETH_P_PPP_DISC,ETH_P_PPP_SES};
-    for (int p=4; p<=8; p++)
-        for (int i=0; i<4; i++)
-            for (int stripped=0; stripped<=1; stripped++) {
-                roundtrip(p,types[i],0,false,stripped);
-                for (int md=0; md<=1; md++) {
-                    roundtrip(p,types[i],ETH_P_8021Q,md,stripped);
-                    roundtrip(p,types[i],ETH_P_8021AD,md,stripped);
+    for (int rtl=0; rtl<=1; rtl++) {
+        chip.of_node=rtl ? "realtek,rtl8372n" : "mxl,mxl862xx";
+        assert(!mxl862_8021q_connect(&ds) && !!ds.tagger_data==rtl);
+        check_invalid_vids(rtl);
+        for (int p=4; p<=8; p++)
+            for (int bridged=0; bridged<=1; bridged++) {
+                dp[p].bridge=bridged ? &ds : NULL;
+                for (int sw=0; sw<=rtl; sw++) {
+                    bool mark=bridged && (!rtl || sw);
+                    for (int i=0; i<4; i++)
+                        for (int stripped=0; stripped<=1; stripped++) {
+                            roundtrip(p,types[i],0,false,stripped,sw,mark);
+                            for (int md=0; md<=1; md++) {
+                                roundtrip(p,types[i],ETH_P_8021Q,md,stripped,sw,mark);
+                                roundtrip(p,types[i],ETH_P_8021AD,md,stripped,sw,mark);
+                            }
+                        }
                 }
             }
-    puts("PASS: MXL862 200 VLAN round trips, GDMA queue selection and failure ownership");
+        check_link_local(rtl);
+        mxl862_8021q_disconnect(&ds);
+        assert(!ds.tagger_data);
+    }
+    puts("PASS: 1200 VLAN round trips, MXL862/RTL8372N forwarding marks, invalid VIDs, GDMA queues and ownership");
 }
 """
 

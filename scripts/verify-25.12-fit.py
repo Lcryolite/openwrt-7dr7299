@@ -3,16 +3,19 @@
 import gzip
 import hashlib
 import lzma
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import zlib
+from pathlib import Path
 
 import libfdt
 
+EM_AARCH64 = 183
 drivers = ("rtl8372n_dsa", "mtkhnat", "mtk_warp", "mtk_wed", "mtk_pci",
            "mtk_hwifi", "mt7992", "connac_if", "mt_wifi")
+payloads = ["bin/busybox", "usr/bin/apk", "usr/sbin/dnsmasq", "usr/sbin/bridge"]
+payloads += [f"lib/modules/6.12.123/{name}.ko" for name in drivers]
 
 
 def verify_wo(path, offset, dtb):
@@ -56,7 +59,7 @@ def check_build_path(name, data):
 def verify(path, recovery):
     raw = Path(path).read_bytes()
     fit = libfdt.FdtRo(raw)
-    modules = {}
+    digests = {}
     config = fit.getprop(fit.path_offset("/configurations"), "default").as_str()
     node = fit.path_offset("/configurations/" + config)
     images = {"kernel": "kernel-1", "fdt": "fdt-1"}
@@ -105,18 +108,19 @@ def verify(path, recovery):
                 sys.exit(f"Missing {pattern}")
             check_build_path(pattern, binary)
 
-    for driver in drivers:
-        module = f"lib/modules/6.12.123/{driver}.ko"
+    for payload in payloads:
         if recovery:
             binary = subprocess.check_output(
-                ["cpio", "-i", "--quiet", "--to-stdout", module, "./" + module], input=ramdisk)
+                ["cpio", "-i", "--quiet", "--to-stdout", payload, "./" + payload], input=ramdisk)
         else:
-            binary = subprocess.check_output(["unsquashfs", "-cat", "-o", root_offset, path, module])
+            binary = subprocess.check_output(["unsquashfs", "-cat", "-o", root_offset, path, payload])
         if not binary:
-            sys.exit(f"{path}: missing {module}")
-        check_build_path(module, binary)
-        modules[module] = hashlib.sha256(binary).digest()
-    return dtb, modules
+            sys.exit(f"{path}: missing {payload}")
+        if not binary.startswith(b"\x7fELF\x02\x01") or binary[18:20] != struct.pack("<H", EM_AARCH64):
+            sys.exit(f"{path}: expected an AArch64 ELF in {payload}")
+        check_build_path(payload, binary)
+        digests[payload] = hashlib.sha256(binary).digest()
+    return dtb, digests
 
 
 build_path = str(Path(sys.argv[3]).resolve()).encode() + b"/"
@@ -124,6 +128,6 @@ board, normal = verify(sys.argv[1], False)
 rescue_board, rescue = verify(sys.argv[2], True)
 if board != rescue_board:
     sys.exit("Sysupgrade and recovery device trees differ")
-for module, digest in normal.items():
-    if rescue[module] != digest:
-        sys.exit(f"Sysupgrade and recovery differ for {module}")
+for payload, digest in normal.items():
+    if rescue[payload] != digest:
+        sys.exit(f"Sysupgrade and recovery differ for {payload}")

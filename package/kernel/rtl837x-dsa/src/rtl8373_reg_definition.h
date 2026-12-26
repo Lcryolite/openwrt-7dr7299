@@ -10296,7 +10296,7 @@
 
 #define RTL8373_PORT_BASED_FID_ADDR(port)                                                                     (0x4E3C + (((port >> 3) << 2))) /* port: 0-9 */
   #define RTL8373_PORT_BASED_FID_FID_OFFSET(port)                                                             ((port & 0x7) << 2)
-  #define RTL8373_PORT_BASED_FID_FID_MASK(port)                                                               (0xF << RTL8373_PORT_BASED_FID_FID_OFFSET(port))
+  #define RTL8373_PORT_BASED_FID_FID_MASK(port)                                                               (0xFU << RTL8373_PORT_BASED_FID_FID_OFFSET(port))
 
 #define RTL8373_VLAN_TAG_PRI_CFG_ADDR                                                                         (0x673C)
   #define RTL8373_VLAN_TAG_PRI_CFG_RMK1P_BYPASS_REALKEEP_OFFSET                                               (0)

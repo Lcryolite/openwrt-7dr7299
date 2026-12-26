@@ -57,7 +57,7 @@ int hnat_dsa_fill_stag(const struct net_device *netdev,
 	dp = dsa_port_from_netdev(ndev);
 	if (IS_ERR(dp))
 		return -ENODEV;
-	if (!netif_running(ndev) || !netif_carrier_ok(ndev))
+	if (!netif_device_present(ndev) || !netif_running(ndev) || !netif_carrier_ok(ndev))
 		return -ENETDOWN;
 	if (port_index != dp->index)
 		return -EINVAL;

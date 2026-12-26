@@ -63,7 +63,7 @@ struct dsa_port {
 };
 struct dsa_user_priv { unsigned int xmit; };
 struct net_device {
-    bool stopped, no_carrier;
+    bool stopped, no_carrier, detached;
     struct { unsigned int *of_node; } dev;
     struct dsa_port *dsa_ptr;
     struct dsa_user_priv priv;
@@ -83,6 +83,7 @@ static struct net_device *ports[16];
 #define netdev_priv(d) (&(d)->priv)
 #define netdev_uses_dsa(d) ((d)->dsa_ptr != NULL)
 #define netif_running(d) (!(d)->stopped)
+#define netif_device_present(d) (!(d)->detached)
 #define netif_carrier_ok(d) (!(d)->no_carrier)
 #define skb_push(s,n) ((s)->data -= (n))
 #define skb_set_queue_mapping(s,q) ((s)->queue = (q))
@@ -224,6 +225,9 @@ int main(void)
         user.no_carrier = true;
         assert(hnat_dsa_fill_stag(&user, &down, ETH_P_IP, 0) == -ENETDOWN);
         user.no_carrier = false;
+        user.detached = true;
+        assert(hnat_dsa_fill_stag(&user, &down, ETH_P_IP, 0) == -ENETDOWN);
+        user.detached = false;
         assert(!down.bfib1.vlan_layer);
         if (dp.index < 4)
             continue;

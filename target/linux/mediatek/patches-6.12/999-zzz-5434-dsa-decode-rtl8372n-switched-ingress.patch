@@ -1,0 +1,84 @@
+--- a/net/dsa/tag_mxl862xx_8021q.c
++++ b/net/dsa/tag_mxl862xx_8021q.c
+@@ -21,6 +21,9 @@
+  */
+ 
+ #include <linux/dsa/8021q.h>
++#include <linux/dsa/mxl862_8021q.h>
++#include <linux/etherdevice.h>
++#include <linux/of.h>
+ #include "tag_8021q.h"
+ #include "tag.h"
+ 
+@@ -70,6 +73,9 @@
+ static struct sk_buff *mxl862_8021q_tag_rcv(struct sk_buff *skb,
+ 				      struct net_device *dev)
+ {
++	struct dsa_switch *ds = dev->dsa_ptr->ds;
++	const u8 *rx_port_offset = ds->tagger_data;
++	bool forwarded = true;
+ 	int src_port = -1;
+ 	int switch_id = -1;
+ 
+@@ -90,15 +96,51 @@
+ 		return NULL;
+ 	}
+ 
++	/* RTL8372N sends CPU-only frames with the standalone VID even
++	 * while the port belongs to a bridge. Only the second range of
++	 * source IDs reports autonomous forwarding by the switch.
++	 */
++	if (rx_port_offset) {
++		forwarded = src_port > 8;
++		if (forwarded)
++			src_port -= *rx_port_offset;
++		if (switch_id != ds->index || src_port < 4 || src_port > 8)
++			return NULL;
++
++		/* The switch traps reserved link-local frames to the CPU. */
++		if (is_link_local_ether_addr(eth_hdr(skb)->h_dest))
++			forwarded = false;
++	}
++
+ 	skb->dev = dsa_conduit_find_user(dev, switch_id, src_port);
+ 	if (!skb->dev) {
+ 		dev_warn_ratelimited(&dev->dev, "Dropping packet due to invalid source port: %d\n", src_port);
+ 		return NULL;
+ 	}
+ 
+-	dsa_default_offload_fwd_mark(skb);
++	if (rx_port_offset && !netif_device_present(skb->dev))
++		return NULL;
++	if (forwarded)
++		dsa_default_offload_fwd_mark(skb);
++	else
++		skb->offload_fwd_mark = false;
+ 
+ 	return skb;
++}
++
++static int mxl862_8021q_connect(struct dsa_switch *ds)
++{
++	static u8 rtl8372n_rx_port_offset = RTL8372N_RX_PORT_OFFSET;
++
++	if (of_device_is_compatible(ds->dev->of_node, "realtek,rtl8372n"))
++		ds->tagger_data = &rtl8372n_rx_port_offset;
++
++	return 0;
++}
++
++static void mxl862_8021q_disconnect(struct dsa_switch *ds)
++{
++	ds->tagger_data = NULL;
+ }
+ 
+ static const struct dsa_device_ops mxl862_8021q_netdev_ops = {
+@@ -106,6 +148,8 @@
+ 	.proto = DSA_TAG_PROTO_MXL862_8021Q,
+ 	.xmit = mxl862_8021q_tag_xmit,
+ 	.rcv = mxl862_8021q_tag_rcv,
++	.connect = mxl862_8021q_connect,
++	.disconnect = mxl862_8021q_disconnect,
+ 	.needed_headroom	= VLAN_HLEN,
+ 	.promisc_on_conduit = true,
+ };

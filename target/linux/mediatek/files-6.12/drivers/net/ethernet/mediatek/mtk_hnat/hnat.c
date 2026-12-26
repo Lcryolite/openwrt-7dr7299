@@ -862,6 +862,7 @@ static int hnat_roaming_enable(void)
 		return ret;
 	}
 
+	WRITE_ONCE(hnat_priv->fdb_notifier, true);
 	pr_info("hnat roaming work enable\n");
 
 	return 0;
@@ -872,6 +873,7 @@ static void hnat_roaming_disable(void)
 	if (!_hnat_roam_wq)
 		return;
 
+	WRITE_ONCE(hnat_priv->fdb_notifier, false);
 	unregister_switchdev_notifier(&hnat_roam_switchdev_nb);
 	/* flushes any work still queued */
 	destroy_workqueue(_hnat_roam_wq);
@@ -1736,12 +1738,17 @@ int hnat_enable_hook(void)
 {
 	int ret;
 
-	if (hook_toggle)
+	if (READ_ONCE(hook_toggle))
 		return 0;
 
 	ret = hnat_register_nf_hooks();
 	if (ret)
 		return ret;
+
+	/* Hooks are registered individually. Drain readers that could have
+	 * missed PRE_ROUTING before allowing POST_ROUTING to bind flows.
+	 */
+	synchronize_net();
 
 	/* Register hook functions used by WHNAT. */
 	if (hnat_priv->data->whnat) {
@@ -1761,7 +1768,7 @@ int hnat_enable_hook(void)
 	ppe_del_entry_by_mac = entry_delete_by_mac;
 	ppe_del_entry_by_ip = entry_delete_by_ip;
 	ppe_del_entry_by_bssid_wcid = entry_delete_by_bssid_wcid;
-	WRITE_ONCE(hook_toggle, 1);
+	smp_store_release(&hook_toggle, 1);
 	hnat_sma_build_entry(&hnat_priv->hnat_sma_build_entry_timer);
 
 	return 0;

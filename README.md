@@ -37,13 +37,21 @@ outputs private.
 ### Seven-port routing
 
 The default image uses MTK tags on LAN1–2 and `mxl862_8021q` on LAN3–6
-and SFP. All seven ports can participate in HNAT for eligible unicast
-flows to and from the eth1 WAN. Keep the active ports of each switch on
-one unfiltered bridge. Linux bridges traffic between Realtek ports.
-Splitting a switch across bridges or enabling VLAN filtering returns
-that switch to software routing. Filtering a shared bridge affects both
-switches. Check `/sys/kernel/debug/hnat/hnat_stats` for the live GDMA
-targets and verify flow counters under load. Hardware validation is pending. See the
+and SFP. Put all seven LAN ports on one unfiltered bridge with untagged
+clients. The RTL8372N switches learned local traffic among its five ports.
+All seven can use HNAT to and from the eth1 WAN. Between the two switches,
+the MT7988 PPE can bind learned IPv4 and IPv6 TCP/UDP unicast flows in
+either direction. Linux handles misses and other cross-chip traffic.
+
+For separate customer networks, put LAN3–6 and SFP on one VLAN-aware
+802.1Q bridge. MXL can keep access and trunk traffic on the RTL8372N
+with up to 128 port and VID pairs. Avoid customer VIDs 3076–3080 and
+3082–3086. See the [hardware VLAN checks](docs/Pending-Hardware-Tests.md#p2--mxl-hardware-vlan-filtering)
+for the layout and fallback conditions. Filtering a shared bridge keeps
+routing and cross-chip forwarding on the CPU. Splitting a switch across
+bridges disables HNAT on that switch.
+Check `/sys/kernel/debug/hnat/hnat_stats` and compare WAN and cross-chip
+counter deltas under load. Hardware validation is pending. See the
 [port checks and fallback build](docs/25.12-compatibility.md#mxl-acceptance-checks).
 
 For RTL8_4 local switching and software routing on LAN3–6 and SFP, build

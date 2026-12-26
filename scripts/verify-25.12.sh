@@ -32,7 +32,7 @@ for version in 'dnsmasq-full - 2.93-r6' 'dropbear - 2026.95-r2' 'libopenssl3 - 3
   'libuclient20201210 - 2026.06.07~daad21fa-r2' 'zlib - 1.3.2-r2' \
   'odhcp6c - 2026.06.27~10a52220-r4' 'odhcpd-ipv6only - 2026.12.14~f2d9ebda-r1' \
   'uhttpd - 2026.11.05~93b05e0b-r3' 'wpad-openssl - 2025.08.26~ca266cc2-r11' \
-  'kmod-dsa-rtl837x - 6.12.123.2026.07.30~e306c165-r3' \
+  'kmod-dsa-rtl837x - 6.12.123.2026.07.30~e306c165-r6' 'ip-bridge - 6.18.0-r2' \
   'hnat-detect - 1-r6' 'mtwifi-cfg-ucode - 4-r2'; do
   grep -Fx "$version" "$manifest" || {
     echo "Missing reviewed package $version" >&2

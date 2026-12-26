@@ -1,0 +1,61 @@
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -10,6 +10,7 @@
+ #include <linux/phy.h>
+ #include <linux/phy_fixed.h>
+ #include <linux/phylink.h>
++#include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_mdio.h>
+ #include <linux/mdio.h>
+@@ -3762,6 +3763,28 @@
+ 	return NOTIFY_OK;
+ }
+ 
++/* A bridge-wide toggle can fail after another switch has already
++ * changed its ports. Restore those ports without reentering switchdev
++ * notifiers. Keep visiting the other ports if one restore fails.
++ */
++static int dsa_user_vlan_filtering_rollback(struct net_device *dev, const void *ctx,
++					    const struct switchdev_attr *attr,
++					    struct netlink_ext_ack *extack)
++{
++	struct dsa_port *dp = dsa_user_to_port(dev);
++	int err;
++
++	if (!dsa_port_offloads_bridge_dev(dp, attr->orig_dev) ||
++	    dsa_port_is_vlan_filtering(dp) != attr->u.vlan_filtering)
++		return 0;
++
++	err = dsa_port_vlan_filtering(dp, !attr->u.vlan_filtering, NULL);
++	if (err)
++		netdev_err(dev, "failed to restore VLAN filtering (%d)\n", err);
++
++	return 0;
++}
++
+ static int dsa_user_switchdev_blocking_event(struct notifier_block *unused,
+ 					     unsigned long event, void *ptr)
+ {
+@@ -3781,12 +3804,20 @@
+ 							    dsa_foreign_dev_check,
+ 							    dsa_user_port_obj_del);
+ 		return notifier_from_errno(err);
+-	case SWITCHDEV_PORT_ATTR_SET:
++	case SWITCHDEV_PORT_ATTR_SET: {
++		struct switchdev_notifier_port_attr_info *info = ptr;
++
+ 		err = switchdev_handle_port_attr_set(dev, ptr,
+ 						     dsa_user_dev_check,
+ 						     dsa_user_port_attr_set);
++		if (err && info->attr->id == SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING &&
++		    info->attr->orig_dev == dev && netif_is_bridge_master(dev) &&
++		    !info->info.ctx && of_machine_is_compatible("tplink,tl-7dr7299-v1"))
++			switchdev_handle_port_attr_set(dev, info, dsa_user_dev_check,
++						       dsa_user_vlan_filtering_rollback);
+ 		return notifier_from_errno(err);
+ 	}
++	}
+ 
+ 	return NOTIFY_DONE;
+ }
