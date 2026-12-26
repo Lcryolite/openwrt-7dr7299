@@ -669,6 +669,15 @@ void hnat_mxl_stop(void)
 	cancel_work_sync(&hnat_mxl_work);
 }
 
+static bool hnat_board_dsa_user(struct net_device *dev)
+{
+	if (!hnat_priv->dual_dsa || hnat_dsa_get_port(&dev) < 0)
+		return false;
+
+	return dev == hnat_priv->eth->netdev[MTK_GMAC1_ID] ||
+	       dev == hnat_priv->eth->netdev[MTK_GMAC3_ID];
+}
+
 static int hnat_vlan_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	const struct switchdev_notifier_port_attr_info *info = ptr;
@@ -702,6 +711,12 @@ static int hnat_vlan_event(struct notifier_block *nb, unsigned long event, void 
 		case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
 			if (!(attr->u.brport_flags.mask & (BR_LEARNING | BR_ISOLATED | BR_PORT_LOCKED)))
 				return NOTIFY_DONE;
+			/* Bridge flags are already committed. A switch error can
+			 * stop the notifier chain before hnat_dsa_event runs.
+			 */
+			if ((attr->u.brport_flags.mask & ~attr->u.brport_flags.val & BR_LEARNING) &&
+			    orig && hnat_board_dsa_user(orig))
+				foe_clear_ethdev_bind_entries(orig);
 			break;
 		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
 		case SWITCHDEV_ATTR_ID_PORT_VLAN_STATE:
@@ -726,15 +741,6 @@ struct notifier_block hnat_vlan_nb = {
 	.priority = INT_MAX,
 };
 
-static bool hnat_board_dsa_user(struct net_device *dev)
-{
-	if (!hnat_priv->dual_dsa || hnat_dsa_get_port(&dev) < 0)
-		return false;
-
-	return dev == hnat_priv->eth->netdev[MTK_GMAC1_ID] ||
-	       dev == hnat_priv->eth->netdev[MTK_GMAC3_ID];
-}
-
 static int hnat_dsa_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct switchdev_notifier_port_attr_info *info = ptr;
@@ -748,13 +754,6 @@ static int hnat_dsa_event(struct notifier_block *nb, unsigned long event, void *
 	    attr->id == SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS)
 		hnat_refresh_dsa();
 
-	/* Disabling learning need not remove existing dynamic addresses
-	 * immediately. Retire both directions before the next keepalive.
-	 */
-	if (attr->id == SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS &&
-	    (attr->u.brport_flags.mask & ~attr->u.brport_flags.val & BR_LEARNING) &&
-	    hnat_board_dsa_user(attr->orig_dev))
-		foe_clear_ethdev_bind_entries(attr->orig_dev);
 	return NOTIFY_DONE;
 }
 

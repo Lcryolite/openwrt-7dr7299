@@ -40,7 +40,7 @@ for version in 'apk-openssl - 3.0.15-r1' 'busybox - 1.38.0-r9' 'dnsmasq-full - 2
   'ppp - 2.5.5-r2' 'ppp-mod-pppoe - 2.5.5-r2' \
   'mt7988-wo-firmware - 20261224-r1' 'eip197-mini-firmware - 20261224-r1' \
   'uhttpd - 2026.11.05~93b05e0b-r3' 'wpad-openssl - 2025.08.26~ca266cc2-r11' \
-  'kmod-dsa-rtl837x - 6.12.123.2026.07.30~e306c165-r8' 'ip-bridge - 6.18.0-r2' \
+  'kmod-dsa-rtl837x - 6.12.123.2026.07.30~e306c165-r10' 'ip-bridge - 6.18.0-r2' \
   'kmod-mt_wifi7 - 6.12.123.2025.06.13~415824-r2' \
   'block-mount - 2026.05.23~16718b6e-r3' \
   'hnat-detect - 1-r7' 'mtwifi-cfg-ucode - 4-r2'; do

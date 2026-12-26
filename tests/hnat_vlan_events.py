@@ -126,6 +126,12 @@ static void schedule_work(struct work_struct *work)
 code += section(header, "static inline void hnat_flush_begin(", "extern int mape_toggle;")
 code += section(hooks, "static void foe_clear_gmac_bind_entries(", "static void foe_clear_ethdev_bind_entries(")
 code += section(hooks, "bool hnat_mxl_device(", "static bool hnat_board_dsa_user(")
+code += r"""
+static struct net_device *retired;
+static bool hnat_board_dsa_user(struct net_device *dev) { return dev->user; }
+static void foe_clear_ethdev_bind_entries(struct net_device *dev) { retired=dev; }
+"""
+code += section(hooks, "static int hnat_vlan_event(", "static int hnat_dsa_event(")
 code += section(driver, "static int hnat_netdevice_event(", "static struct notifier_block nf_hnat_netdevice_nb")
 code += r"""
 struct file;
@@ -218,6 +224,15 @@ int main(void)
     attr.id=SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS;
     attr.u.brport_flags.mask=BR_FLOOD;
     vlan(SWITCHDEV_PORT_ATTR_SET,&info);
+    attr.orig_dev=&mtk_user;
+    info.info.dev=&mtk_user;
+    attr.u.brport_flags.val=attr.u.brport_flags.mask=BR_LEARNING;
+    vlan(SWITCHDEV_PORT_ATTR_SET,&info);
+    assert(!retired);
+    attr.u.brport_flags.val=0;
+    vlan(SWITCHDEV_PORT_ATTR_SET,&info);
+    assert(retired==&mtk_user);
+    retired=NULL;
     obj.id=SWITCHDEV_OBJ_ID_PORT_VLAN;
     port.info.dev=info.info.dev=&mtk_user;
     obj.orig_dev=attr.orig_dev=&mtk_bridge;
@@ -287,9 +302,12 @@ int main(void)
         finish();
     }
     attr.id=SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS;
+    attr.orig_dev=&user;
     for (unsigned mask=BR_LEARNING; mask<=BR_PORT_LOCKED; mask<<=1) {
         attr.u.brport_flags.mask=mask;
         vlan(SWITCHDEV_PORT_ATTR_SET,&info);
+        assert(retired==(mask==BR_LEARNING ? &user : NULL));
+        retired=NULL;
         finish();
     }
 

@@ -1,4 +1,4 @@
-"""Exercise the RTL8372N indirect FDB reader and Linux DSA dump callbacks."""
+"""Exercise both DSA switches' FDB flushes, register reads and dump callbacks."""
 
 import re
 import subprocess
@@ -14,6 +14,9 @@ common = (driver / "rtl837x_common.c").read_text()
 dsa = (kernel / "include/net/dsa.h").read_text()
 port = (kernel / "net/dsa/port.c").read_text()
 user = (kernel / "net/dsa/user.c").read_text()
+mt = (kernel / "drivers/net/dsa/mt7530.c").read_text()
+mt_header = (kernel / "drivers/net/dsa/mt7530.h").read_text()
+bridge = (kernel / "net/bridge/br_fdb.c").read_text()
 
 if not re.search(
     r"^\s*\.port_fdb_dump\s*=\s*rtl8372n_port_fdb_dump,", chip, re.MULTILINE
@@ -44,6 +47,7 @@ typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
 #define BIT(n) (1u << (n))
+#define __ffs(n) __builtin_ctz(n)
 #define GENMASK(h,l) ((UINT32_MAX >> (31-(h))) & (UINT32_MAX << (l)))
 #define FIELD_PREP(m,v) (((u32)(v) << __builtin_ctz(m)) & (m))
 #define FIELD_GET(m,v) (((v) & (u32)(m)) >> __builtin_ctz(m))
@@ -88,12 +92,18 @@ struct rtl8372n {
 enum dsa_tag_protocol { DSA_TAG_PROTO_RTL8_4, DSA_TAG_PROTO_MXL862_8021Q };
 struct rtl837x_priv { struct rtl8372n *chip_data; int tag_proto; u32 *map; };
 struct dsa_switch {
-    struct rtl837x_priv *priv;
+    void *priv;
     struct dsa_switch_ops {
         int (*port_fdb_dump)(struct dsa_switch *, int, dsa_fdb_dump_cb_t *, void *);
+        void (*port_fast_age)(struct dsa_switch *, int);
     } *ops;
+    void *dst;
 };
-struct dsa_port { struct dsa_switch *ds; int index; };
+struct dsa_port {
+    struct dsa_switch *ds;
+    int index;
+    struct net_device *user, *bridge;
+};
 static struct rtl8372n chip;
 static u32 regs[0x6000];
 static struct rtl837x_priv priv = {&chip, DSA_TAG_PROTO_MXL862_8021Q, regs};
@@ -114,6 +124,15 @@ static void release(struct mutex **m) { assert((*m)->held); (*m)->held = false; 
 struct row { u32 addr, lo, mid, hi; };
 static struct row rows[4096];
 static int used, target, requests, steps, fault, busy;
+static u32 last_flush, last_mode;
+static int trigger_step, drops;
+static u32 drop_reg, drop_value;
+static bool dropped(u32 reg, u32 value)
+{
+    if (!drops || reg != drop_reg || value != drop_value) return false;
+    drops--;
+    return true;
+}
 static bool keyed, hit, writing;
 static bool resched_due;
 static int key_word;
@@ -131,6 +150,14 @@ static void cond_resched(void)
 }
 static int regmap_update_bits(u32 *map, u32 reg, u32 mask, u32 value)
 {
+    if (reg == RTL8373_L2_CTRL_ADDR || reg == RTL8373_L2_TBL_FLUSH_MODE_ADDR) {
+        if (dropped(reg, value)) return 0;
+        map[reg] = (map[reg] & ~mask) | (value & mask);
+        /* Active-low link ageing must never see the static selector. */
+        assert(!(map[RTL8373_L2_TBL_FLUSH_MODE_ADDR] & 4) ||
+               (map[RTL8373_L2_CTRL_ADDR] & 16));
+        return io(); /* model a write reaching the chip before MDIO fails */
+    }
     if (io()) return -EIO;
     assert(reg == RTL8373_ITA_L2_CTRL_ADDR);
     map[reg] = (map[reg] & ~mask) | (value & mask);
@@ -138,6 +165,17 @@ static int regmap_update_bits(u32 *map, u32 reg, u32 mask, u32 value)
 }
 static int rtl837x_reg_write(struct rtl837x_priv *p, u32 reg, u32 cmd)
 {
+    if (reg == RTL8373_L2_TBL_FLUSH_CMD_ADDR) {
+        if (dropped(reg, cmd)) return 0;
+        if (cmd) {
+            assert((cmd & ~0x3ffu) == 0x10000 && !last_flush);
+            last_flush = cmd;
+            last_mode = p->map[RTL8373_L2_TBL_FLUSH_MODE_ADDR];
+            trigger_step = steps + 1;
+        }
+        p->map[reg] = cmd & 0x3ff;
+        return io();
+    }
     if (io()) return -EIO;
     u32 *ctrl = &p->map[RTL8373_ITA_L2_CTRL_ADDR];
     if (keyed) {
@@ -170,7 +208,8 @@ static int rtl837x_reg_write(struct rtl837x_priv *p, u32 reg, u32 cmd)
 static int rtl837x_reg_read(struct rtl837x_priv *p, u32 reg, u32 *value)
 {
     if (io()) return -EIO;
-    assert(reg == RTL8373_ITA_L2_CTRL_ADDR ||
+    assert(reg == RTL8373_L2_CTRL_ADDR || reg == RTL8373_L2_TBL_FLUSH_MODE_ADDR ||
+           reg == RTL8373_L2_TBL_FLUSH_CMD_ADDR || reg == RTL8373_ITA_L2_CTRL_ADDR ||
            (reg >= RTL8373_ITA_READ_DATA0_ADDR(0) && reg <= RTL8373_ITA_READ_DATA0_ADDR(2)));
     *value = p->map[reg];
     /* Each completed three-word read allows a reschedule outside the lock. */
@@ -180,13 +219,18 @@ static int rtl837x_reg_read(struct rtl837x_priv *p, u32 reg, u32 *value)
 #define regmap_read_poll_timeout(map,reg,val,done,delay,timeout) ({                     \
     bool flush = (reg) == RTL8373_L2_TBL_FLUSH_CMD_ADDR;                                \
     assert((flush || (reg) == RTL8373_ITA_CTRL0_ADDR) && (timeout) > 0);               \
-    (val) = (busy == (flush ? 1 : 2 + requests)) ? UINT32_MAX : 0;                     \
+    (val) = (busy == (flush ? (last_flush ? 4 : 1) : 2 + requests)) ? UINT32_MAX : 0; \
     io() ? -EIO : (done) ? 0 : -ETIMEDOUT;                                            \
 })
 """
 code += function(common, "rtl837x_ita_wait")
+code += function(common, "rtl837x_reg_bits_write")
+code += function(common, "rtl837x_reg_bits_read")
 for name in (
+    "write_checked",
     "wait_flush",
+    "flush_restore",
+    "flush_ports",
     "lut_start",
     "lut_execute",
     "lut_access",
@@ -200,7 +244,7 @@ code += r"""
  * to exercise cancellation as well as the header-out-of-space path.
  */
 static int records_per_page = 1;
-struct net_device { int ifindex; struct dsa_port *dp; };
+struct net_device { int ifindex; struct dsa_port *dp; struct net_bridge_port *port; };
 struct sk_buff {
     struct nlmsghdr nlh;
     struct ndmsg ndm;
@@ -487,6 +531,263 @@ static void pagination(void)
     puts("PASS: MXL failure between pages, CPU-only peer and fresh dump after reprobe");
 }
 
+static void flushes(void)
+{
+    u32 *mode = &regs[RTL8373_L2_TBL_FLUSH_MODE_ADDR];
+    u32 *ctrl = &regs[RTL8373_L2_CTRL_ADDR];
+    u32 *mask = &regs[RTL8373_L2_TBL_FLUSH_CMD_ADDR];
+    const u32 ports = GENMASK(9, 4);
+    *ctrl = 0x80;
+    *mode = 0x82;
+    steps = 0;
+    assert(!rtl8372n_flush_ports(&priv, ports, true));
+    assert(last_flush == (0x10000 | ports) && last_mode == 0x84);
+    assert(*mode == 0x80 && !*mask && *ctrl == 0x80);
+    int length = steps, command = trigger_step;
+    for (int i = 1; i <= length + 2; ++i) {
+        *mask = 0;
+        steps = last_flush = 0;
+        fault = i <= length ? i : 0;
+        busy = fault ? 0 : i == length + 1 ? 1 : 4;
+        int ret = rtl8372n_flush_ports(&priv, BIT(8), true);
+        /* A transient cleanup error is retried without replaying ACT. */
+        assert(ret == (!fault ? -ETIMEDOUT : i <= command ? -EIO : 0));
+        if (fault) assert(*ctrl == 0x80 && *mode == 0x80 && !*mask);
+        assert(!chip.table_lock.held && (!last_flush || last_flush == 0x10100));
+        if (busy == 1) assert(!last_flush && *ctrl == 0x80);
+        if (busy == 4) assert(*mode == 0x84 && *mask == BIT(8) && *ctrl == 0x90);
+
+        /* A subsequent fast age may target LAN5 only, leaving SFP static. */
+        busy = fault = last_flush = 0;
+        assert(!rtl8372n_flush_ports(&priv, BIT(6), false));
+        assert(last_flush == 0x10040 && last_mode == 0x80 && *ctrl == 0x80);
+    }
+    /* A silently lost disable or mode selection must not arm ACT. */
+    for (int i = 0; i < 2; i++) {
+        last_flush = 0;
+        drop_reg = i ? RTL8373_L2_TBL_FLUSH_MODE_ADDR : RTL8373_L2_CTRL_ADDR;
+        drop_value = i ? 4 : 16;
+        drops = 1;
+        assert(rtl8372n_flush_ports(&priv, BIT(8), true) == -EIO);
+        assert(!drops && !last_flush && *ctrl == 0x80 && *mode == 0x80 && !*mask);
+    }
+    drop_value = 0;
+    const u32 cleanup[] = { RTL8373_L2_TBL_FLUSH_MODE_ADDR,
+                            RTL8373_L2_TBL_FLUSH_CMD_ADDR, RTL8373_L2_CTRL_ADDR };
+    for (int i = 0; i < 3; i++) {
+        drop_reg = cleanup[i];
+        for (int n = 1; n <= 2; n++) {
+            last_flush = 0;
+            drops = n;
+            assert(rtl8372n_flush_ports(&priv, BIT(8), true) == (n == 1 ? 0 : -EIO));
+            assert(!drops && last_flush == 0x10100 && !chip.table_lock.held);
+            if (n == 1) assert(*ctrl == 0x80 && *mode == 0x80 && !*mask);
+            else assert(*ctrl == 0x90);
+            last_flush = 0;
+            assert(!rtl8372n_flush_ports(&priv, BIT(6), false));
+            assert(last_mode == 0x80 && last_flush == 0x10040 && *ctrl == 0x80);
+        }
+    }
+    puts("PASS: RTL8372N static flush isolation, MDIO errors, timeouts and dynamic recovery");
+}
+"""
+
+# Route the same netlink page boundaries through the native switch driver.
+code += mt_header[
+    mt_header.index("/* Registers for address table access */") :
+    mt_header.index("/* Register for vlan table control */")
+]
+code += mt_header[
+    mt_header.index("struct mt7530_fdb {") : mt_header.index("/* struct mt7530_port -")
+]
+code += re.search(r"^#define MT7530_NUM_FDB_RECORDS.*$", mt_header, re.MULTILINE)[0]
+code += r"""
+struct mt7530_priv { bool reg_mutex, bus; };
+static struct mt7530_priv native;
+static int position, bad_reg, commands, stalls;
+static u32 command;
+static bool rcu, rtnl;
+static void mutex_lock(bool *m) { assert(!*m && !rcu); *m = true; }
+static void mutex_unlock(bool *m) { assert(*m && !native.bus); *m = false; }
+static void mt7530_mutex_lock(struct mt7530_priv *p)
+{
+    assert(p->reg_mutex && !p->bus);
+    p->bus = true;
+}
+static void mt7530_mutex_unlock(struct mt7530_priv *p)
+{
+    assert(p->reg_mutex && p->bus);
+    p->bus = false;
+}
+static int mt7530_write(struct mt7530_priv *p, u32 reg, u32 val)
+{
+    assert(p->reg_mutex && !p->bus && reg == MT7530_ATC);
+    commands++;
+    command = val;
+    if (val == 0x8004) position = 0;
+    else if (val == 0x8005) position++;
+    else assert(val == 0x8402); /* dynamic match, never flush static entries */
+    return 0;
+}
+#undef regmap_read_poll_timeout
+#define regmap_read_poll_timeout(map,reg,val,done,delay,timeout) ({ \
+    assert(native.bus && (reg) == MT7530_ATC);                      \
+    (val) = stalls ? ATC_BUSY : 0;                                  \
+    if (stalls) stalls--;                                           \
+    (done) ? 0 : -ETIMEDOUT;                                        \
+})
+#define regmap_read(map,reg,out) read_native(reg,out)
+static int read_native(int reg, u32 *out)
+{
+    assert(native.bus);
+    if (position == 1 && reg == bad_reg) return -EIO;
+    switch (reg) {
+    case MT7530_ATC: *out = ATC_SRCH_HIT | (position == 2 ? ATC_SRCH_END : 0); break;
+    case MT7530_TSRA1: *out = 0x02000000; break;
+    case MT7530_TSRA2: *out = (position << 16) | 100; break;
+    case MT7530_ATRD: *out = BIT(3) << PORT_MAP; break;
+    default: assert(0);
+    }
+    return 0;
+}
+"""
+for name in ("fdb_wait", "fdb_cmd", "fdb_read", "port_fast_age", "port_fdb_dump"):
+    code += function(mt, "mt7530_" + name)
+code += r"""
+static void native_fdb(void)
+{
+    struct dsa_switch_ops mt_ops = { .port_fdb_dump = mt7530_port_fdb_dump };
+    struct dsa_switch mt_ds = { &native, &mt_ops };
+    struct dsa_port mt_dp = { &mt_ds, 3 };
+    struct net_device lan2 = { 18, &mt_dp };
+    struct nlmsghdr nlh = {0};
+    struct sk_buff skb = {0};
+    struct netlink_callback cb = { .nlh = &nlh, .skb = &skb };
+    int index = 0;
+
+    for (int n = 0; n <= 2; n++) {
+        stalls = n;
+        commands = 0;
+        mt7530_port_fast_age(&mt_ds, 3);
+        /* A second timeout means the first command may still be active. */
+        assert(command == 0x8402 && commands == (n == 1 ? 2 : 1));
+        assert(!native.reg_mutex && !native.bus && !stalls);
+    }
+    records_per_page = 2;
+    assert(dsa_user_fdb_dump(&skb, &cb, &lan2, NULL, &index) == -EMSGSIZE);
+    assert(index == 2 && skb.count == 2 && skb.mac[5] == 1 && skb.vid == 100);
+    cb.args[2] = index;
+    index = 0;
+    skb = (struct sk_buff){0};
+    assert(!dsa_user_fdb_dump(&skb, &cb, &lan2, NULL, &index));
+    assert(index == 3 && skb.count == 1 && skb.mac[5] == 2);
+    cb.args[2] = 0;
+    for (bad_reg = MT7530_ATC; bad_reg <= MT7530_ATRD; bad_reg += 4) {
+        index = 0;
+        skb = (struct sk_buff){0};
+        assert(dsa_user_fdb_dump(&skb, &cb, &lan2, NULL, &index) == -EIO);
+        assert(index == 1 && skb.count == 1 && !native.bus && !native.reg_mutex);
+    }
+    puts("PASS: MT7530 dynamic ageing, busy retry, DSA pagination and failed FDB reads");
+}
+"""
+
+# A client behind another switch can move without either link going down.
+code += r"""
+enum { BR_FDB_DYNAMIC_LEARNED, BR_FDB_ADDED_BY_EXT_LEARN, BR_FDB_LOCKED,
+       BR_FDB_STATIC, BR_FDB_LOCAL };
+struct net_bridge { struct net_device *dev; };
+struct net_bridge_port { struct net_device *dev; struct net_bridge *br; int hwdom, state; };
+struct net_bridge_fdb_entry {
+    struct net_bridge_port *dst;
+    unsigned long flags;
+    struct { u16 vlan_id; struct { u8 addr[ETH_ALEN]; } addr; } key;
+};
+enum { SWITCHDEV_ATTR_ID_PORT_FDB_MOVE, SWITCHDEV_F_DEFER, SWITCHDEV_F_NO_RECURSE };
+struct switchdev_attr {
+    int id, flags;
+    struct net_device *orig_dev;
+    union { struct { int br_ifindex; u16 vid; u8 addr[ETH_ALEN]; } fdb_move; } u;
+};
+static struct switchdev_attr pending;
+static struct net_bridge_fdb_entry learned;
+#define CONFIG_NET_SWITCHDEV 1
+#define BR_STATE_FORWARDING 3
+#define ASSERT_RTNL() assert(rtnl)
+#define rcu_read_lock() (rcu = true)
+#define rcu_read_unlock() (rcu = false)
+#define br_port_get_check_rcu(d) (assert(rcu), (d)->port)
+#define has_expired(b,f) false
+#define test_bit(n,p) (*(p) & BIT(n))
+#define dsa_user_dev_check(d) ((d)->dp != NULL)
+#define dsa_port_bridge_dev_get(p) ((p)->bridge)
+#define of_machine_is_compatible(s) (!strcmp(s, "tplink,tl-7dr7299-v1"))
+#define ether_addr_copy(d,s) memcpy(d,s,ETH_ALEN)
+#define net_ratelimit() true
+#define netdev_warn(...) assert(0)
+static int switchdev_port_attr_set(struct net_device *dev, struct switchdev_attr *a, void *ack)
+{
+    assert(!rtnl && !pending.orig_dev && a->orig_dev == dev);
+    assert(a->flags == (SWITCHDEV_F_DEFER | SWITCHDEV_F_NO_RECURSE));
+    pending = *a;
+    return 0;
+}
+static struct net_device *br_fdb_find_port(struct net_device *br, const u8 *mac, u16 vid)
+{
+    if (!learned.dst || learned.dst->br->dev != br || learned.key.vlan_id != vid ||
+        memcmp(mac, learned.key.addr.addr, ETH_ALEN)) return NULL;
+    return learned.dst->dev;
+}
+#define br_fdb_find_rcu(b,a,v) (br_fdb_find_port((b)->dev,a,v) ? &learned : NULL)
+"""
+code += function(bridge, "br_fdb_learned_on_rcu")
+code += function(bridge, "br_fdb_notify_move")
+code += function(user, "dsa_user_fdb_move")
+code += r"""
+static void cross_switch_move(void)
+{
+    struct net_device master = { .ifindex = 20 };
+    struct net_bridge br = { &master };
+    struct dsa_switch_ops mt_ops = { .port_fast_age = mt7530_port_fast_age };
+    struct dsa_switch mt_ds = { &native, &mt_ops, &native };
+    struct net_device lan2 = { .ifindex = 18 }, lan5 = { .ifindex = 19 };
+    struct dsa_port mt_dp = { &mt_ds, 3, &lan2, &master };
+    struct dsa_port rtl_dp = { &ds, 6, &lan5, &master };
+    struct net_bridge_port old = { &lan2, &br, 1, BR_STATE_FORWARDING };
+    struct net_bridge_port next = { &lan5, &br, 1, BR_STATE_FORWARDING };
+    lan2.dp = &mt_dp;
+    lan2.port = &old;
+    lan5.dp = &rtl_dp;
+    lan5.port = &next;
+    learned.dst = &next;
+    learned.key.vlan_id = 100;
+    learned.key.addr.addr[0] = 2;
+    learned.flags = BIT(BR_FDB_DYNAMIC_LEARNED);
+    br_fdb_notify_move(&old, &next, &learned);
+    assert(!pending.orig_dev);
+    next.hwdom = 2;
+    br_fdb_notify_move(&old, &next, &learned);
+    assert(pending.orig_dev == &lan2);
+
+    /* The deferred callback must recheck the location and the original key. */
+    commands = 0;
+    rtnl = true;
+    learned.dst = &old;
+    dsa_user_fdb_move(&mt_dp, &pending);
+    learned.dst = &next;
+    learned.key.vlan_id = 200;
+    dsa_user_fdb_move(&mt_dp, &pending);
+    learned.key.vlan_id = 100;
+    learned.flags = BIT(BR_FDB_STATIC);
+    dsa_user_fdb_move(&mt_dp, &pending);
+    assert(!commands && !rcu);
+    learned.flags = BIT(BR_FDB_DYNAMIC_LEARNED);
+    dsa_user_fdb_move(&mt_dp, &pending);
+    assert(commands == 1 && command == 0x8402 && !rcu && learned.dst == &next);
+    rtnl = false;
+    puts("PASS: cross-switch move with both links up, stale location, VID and static replacement");
+}
+
 int main(void)
 {
     chip.switched = GENMASK(8,4);
@@ -494,6 +795,9 @@ int main(void)
     boundaries();
     errors();
     pagination();
+    flushes();
+    native_fdb();
+    cross_switch_move();
     puts("PASS: RTL8372N FDB port and domain filters, 4096 return addresses, wrap and DSA pagination");
 }
 """

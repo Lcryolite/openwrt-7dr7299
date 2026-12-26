@@ -1,0 +1,200 @@
+net: dsa: mt7530: age learned entries and propagate FDB dump errors
+
+Adapt the dynamic address match from upstream e1d532b6b056 to the
+6.12 ATC helper. A stale destination can otherwise blackhole traffic
+after a client moves between switches. Retry only after the controller
+is idle. Return the callback's page boundary and fail incomplete reads.
+
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -162,6 +162,7 @@
+ 	MT7530_FDB_FLUSH = 2,
+ 	MT7530_FDB_START = 4,
+ 	MT7530_FDB_NEXT = 5,
++	MT7530_FDB_FLUSH_DYNAMIC = ATC_MAT(4) | MT7530_FDB_FLUSH,
+ };
+ 
+ /* Registers for table search read address */
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -274,29 +274,37 @@
+ 	mt7530_rmw(priv, reg, val, 0);
+ }
+ 
+-static int
+-mt7530_fdb_cmd(struct mt7530_priv *priv, enum mt7530_fdb_cmd cmd, u32 *rsp)
++static int mt7530_fdb_wait(struct mt7530_priv *priv, u32 *status)
+ {
+ 	u32 val;
+ 	int ret;
+ 
++	mt7530_mutex_lock(priv);
++	ret = regmap_read_poll_timeout(priv->regmap, MT7530_ATC, val,
++				       !(val & ATC_BUSY), 20, 20000);
++	if (!ret && status)
++		ret = regmap_read(priv->regmap, MT7530_ATC, status);
++	mt7530_mutex_unlock(priv);
++
++	return ret;
++}
++
++static int
++mt7530_fdb_cmd(struct mt7530_priv *priv, enum mt7530_fdb_cmd cmd, u32 *rsp)
++{
++	u32 val;
++	int ret;
++
+ 	/* Set the command operating upon the MAC address entries */
+-	val = ATC_BUSY | ATC_MAT(0) | cmd;
++	val = ATC_BUSY | cmd;
+ 	ret = mt7530_write(priv, MT7530_ATC, val);
+ 	if (ret)
+ 		return ret;
+ 
+-	mt7530_mutex_lock(priv);
+-
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7530_ATC, val,
+-				       !(val & ATC_BUSY), 20, 20000);
+-	if (!ret)
+-		ret = regmap_read(priv->regmap, MT7530_ATC, &val);
+-
+-	mt7530_mutex_unlock(priv);
+-
+-	if (ret < 0) {
+-		dev_err(priv->dev, "reset timeout\n");
++	ret = mt7530_fdb_wait(priv, &val);
++	if (ret) {
++		dev_err_ratelimited(priv->dev, "FDB command %#x failed (%d)\n",
++				    cmd, ret);
+ 		return ret;
+ 	}
+ 
+@@ -312,19 +320,22 @@
+ 	return 0;
+ }
+ 
+-static void
++static int
+ mt7530_fdb_read(struct mt7530_priv *priv, struct mt7530_fdb *fdb)
+ {
+ 	u32 reg[3];
+-	int i;
+-
+-	/* Read from ARL table into an array */
++	int i, ret;
++
++	/* Do not turn a failed register read into a zero-filled FDB row. */
++	mt7530_mutex_lock(priv);
+ 	for (i = 0; i < 3; i++) {
+-		reg[i] = mt7530_read(priv, MT7530_TSRA1 + (i * 4));
+-
+-		dev_dbg(priv->dev, "%s(%d) reg[%d]=0x%x\n",
+-			__func__, __LINE__, i, reg[i]);
+-	}
++		ret = regmap_read(priv->regmap, MT7530_TSRA1 + i * 4, &reg[i]);
++		if (ret)
++			break;
++	}
++	mt7530_mutex_unlock(priv);
++	if (ret)
++		return ret;
+ 
+ 	fdb->vid = (reg[1] >> CVID) & CVID_MASK;
+ 	fdb->aging = (reg[2] >> AGE_TIMER) & AGE_TIMER_MASK;
+@@ -336,6 +347,7 @@
+ 	fdb->mac[4] = (reg[1] >> MAC_BYTE_4) & MAC_BYTE_MASK;
+ 	fdb->mac[5] = (reg[1] >> MAC_BYTE_5) & MAC_BYTE_MASK;
+ 	fdb->noarp = ((reg[2] >> ENT_STATUS) & ENT_STATUS_MASK) == STATIC_ENT;
++	return 0;
+ }
+ 
+ static void
+@@ -1693,6 +1705,30 @@
+ 	mutex_unlock(&priv->reg_mutex);
+ }
+ 
++static void mt7530_port_fast_age(struct dsa_switch *ds, int port)
++{
++	struct mt7530_priv *priv = ds->priv;
++	int ret;
++
++	/* The dynamic-only match is switch-wide. A port mask would also
++	 * evict static entries, including multicast memberships.
++	 */
++	mutex_lock(&priv->reg_mutex);
++	ret = mt7530_fdb_cmd(priv, MT7530_FDB_FLUSH_DYNAMIC, NULL);
++	if (ret) {
++		/* A failed write may have reached the switch. Never issue
++		 * another command while the first one could still be busy.
++		 */
++		ret = mt7530_fdb_wait(priv, NULL);
++		if (!ret)
++			ret = mt7530_fdb_cmd(priv, MT7530_FDB_FLUSH_DYNAMIC, NULL);
++	}
++	mutex_unlock(&priv->reg_mutex);
++	if (ret)
++		dev_err_ratelimited(priv->dev, "port %d: fast age failed (%d)\n",
++				    port, ret);
++}
++
+ static int
+ mt7530_port_fdb_add(struct dsa_switch *ds, int port,
+ 		    const unsigned char *addr, u16 vid,
+@@ -1734,32 +1770,36 @@
+ 	struct mt7530_priv *priv = ds->priv;
+ 	struct mt7530_fdb _fdb = { 0 };
+ 	int cnt = MT7530_NUM_FDB_RECORDS;
+-	int ret = 0;
++	int ret;
+ 	u32 rsp = 0;
+ 
+ 	mutex_lock(&priv->reg_mutex);
+ 
+ 	ret = mt7530_fdb_cmd(priv, MT7530_FDB_START, &rsp);
+-	if (ret < 0)
+-		goto err;
+-
+-	do {
++	while (!ret) {
+ 		if (rsp & ATC_SRCH_HIT) {
+-			mt7530_fdb_read(priv, &_fdb);
++			ret = mt7530_fdb_read(priv, &_fdb);
++			if (ret)
++				break;
+ 			if (_fdb.port_mask & BIT(port)) {
+ 				ret = cb(_fdb.mac, _fdb.vid, _fdb.noarp,
+ 					 data);
+-				if (ret < 0)
+-					break;
++				if (ret)
++					goto out;
+ 			}
+ 		}
+-	} while (--cnt &&
+-		 !(rsp & ATC_SRCH_END) &&
+-		 !mt7530_fdb_cmd(priv, MT7530_FDB_NEXT, &rsp));
+-err:
++		if ((rsp & ATC_SRCH_END) || !--cnt)
++			break;
++		ret = mt7530_fdb_cmd(priv, MT7530_FDB_NEXT, &rsp);
++	}
++	if (ret)
++		dev_err_ratelimited(priv->dev, "port %d: FDB read failed (%d)\n",
++				    port, ret);
++out:
+ 	mutex_unlock(&priv->reg_mutex);
+ 
+-	return 0;
++	/* In particular, -EMSGSIZE tells rtnetlink to resume this port. */
++	return ret;
+ }
+ 
+ static int
+@@ -3286,6 +3326,7 @@
+ 	.port_bridge_flags	= mt7530_port_bridge_flags,
+ 	.port_bridge_join	= mt7530_port_bridge_join,
+ 	.port_bridge_leave	= mt7530_port_bridge_leave,
++	.port_fast_age		= mt7530_port_fast_age,
+ 	.port_fdb_add		= mt7530_port_fdb_add,
+ 	.port_fdb_del		= mt7530_port_fdb_del,
+ 	.port_fdb_dump		= mt7530_port_fdb_dump,

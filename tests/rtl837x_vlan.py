@@ -403,7 +403,7 @@ code += function(common, "rtl837x_reg_bits_write") + function(common, "rtl837x_r
 code += function(tag, "dsa_tag_8021q_standalone_vid")
 code += function((dsa / "tag.h").read_text(), "dsa_default_offload_fwd_mark")
 for name in ("drop_untagged", "set_pvid", "set_tag_rtl", "teardown_tag_rtl", "set_mxl_flood",
-             "set_fid", "teardown_tag_8021q", "mxl_write", "set_tag_8021q", "change_tag_protocol",
+             "set_fid", "teardown_tag_8021q", "write_checked", "set_tag_8021q", "change_tag_protocol",
              "fdb_update", "port_pre_bridge_flags", "port_bridge_flags",
              "port_set_isolation", "set_stp_state", "mxl_program", "mxl_cpu_only",
              "mxl_vlan_ready", "mxl_port_vlan", "mxl_vlan_stop", "mxl_vlan_start",

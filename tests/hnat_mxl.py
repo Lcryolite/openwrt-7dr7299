@@ -126,7 +126,7 @@ struct notifier_block { int unused; };
 struct switchdev_attr {
     int id;
     struct net_device *orig_dev;
-    struct { struct { unsigned long mask,val; } brport_flags; } u;
+    struct { struct { unsigned long mask,val; } brport_flags; bool vlan_filtering; } u;
 };
 struct switchdev_notifier_port_attr_info { struct switchdev_attr *attr; };
 enum { NOTIFY_DONE, SWITCHDEV_PORT_ATTR_SET, SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING,
@@ -310,6 +310,23 @@ for file, names in [
     for name in names:
         code += function(file, name)
 code += r"""
+/* Exercise the high-priority callback on a direct DSA user, before any
+ * lower-priority offload notifier can fail. VLAN rearm is tested separately.
+ */
+enum { SWITCHDEV_PORT_OBJ_ADD=10, SWITCHDEV_PORT_OBJ_DEL, SWITCHDEV_OBJ_ID_PORT_VLAN,
+       SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL, SWITCHDEV_ATTR_ID_PORT_VLAN_STATE };
+struct switchdev_notifier_port_obj_info { struct switchdev_attr *obj; };
+#define switchdev_notifier_info_to_dev(ptr) (info->attr->orig_dev)
+#define hnat_mxl_device(dev) ((dev) && (dev)->dp->cpu_dp->conduit==eth.netdev[2])
+#define hnat_mxl_quiesce() ((void)0)
+#define schedule_work(work) ((void)0)
+"""
+code += function("hnat_nf_hook.c", "hnat_vlan_event")
+code += r"""
+#undef schedule_work
+#undef hnat_mxl_quiesce
+#undef hnat_mxl_device
+#undef switchdev_notifier_info_to_dev
 static void expect_event(bool blocked, int id) {
     struct mtk_mac *mac=eth.mac[2];
     int changes=flushed+(blocked!=mac->dsa_ppe_bypass);
@@ -838,10 +855,25 @@ static void check_switches(struct net_device *rtl, struct net_device *br, struct
     bindings[2]=flow(6,15,1,BIT(3),0);
     bindings[3]=flow(4,15,2,0,0);
     users->br_flags=0;
-    hnat_dsa_event(NULL,SWITCHDEV_PORT_ATTR_SET,&event);
+    hnat_vlan_event(NULL,SWITCHDEV_PORT_ATTR_SET,&event);
     assert(bindings[0].bfib1.state==INVALID && bindings[1].bfib1.state==INVALID);
     assert(bindings[2].bfib1.state==BIND && bindings[3].bfib1.state==BIND);
+    int after_disable=flushed;
+    hnat_dsa_event(NULL,SWITCHDEV_PORT_ATTR_SET,&event);
+    assert(flushed==after_disable);
     users->br_flags=BR_LEARNING;
+
+    /* A failed MXL switch operation can stop the chain here. The first
+     * notifier must already have retired the old port in both directions.
+     */
+    disable.orig_dev=rtl;
+    bindings[0]=flow(4,1,15,ETH_P_8021Q,3076);
+    bindings[1]=flow(6,15,1,BIT(2),0);
+    bindings[2]=flow(4,1,15,ETH_P_8021Q,3077);
+    bindings[3]=flow(4,1,2,0,0);
+    hnat_vlan_event(NULL,SWITCHDEV_PORT_ATTR_SET,&event);
+    assert(bindings[0].bfib1.state==INVALID && bindings[1].bfib1.state==INVALID);
+    assert(bindings[2].bfib1.state==BIND && bindings[3].bfib1.state==BIND);
     puts("PASS: 20 directed cross-switch paths, IPv4/IPv6 TCP/UDP, FDB, STP and DSA tags");
     for (int p=0;p<CFG_PPE_NUM;p++) {
         struct foe_entry *e=hnat.foe_table_cpu[p];

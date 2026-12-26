@@ -70,7 +70,6 @@ code = code.replace(
 code = code.replace(
     "struct net_device *orig_dev;", "struct net_device *orig_dev; unsigned flags;"
 )
-code = code.replace("} brport_flags; } u;", "} brport_flags; bool vlan_filtering; } u;")
 switchdev = (kernel / "include/net/switchdev.h").read_text()
 types = []
 for name in ("switchdev_notifier_info", "switchdev_notifier_port_attr_info"):

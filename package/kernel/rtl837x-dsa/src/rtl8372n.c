@@ -968,7 +968,7 @@ static void rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
 #define RTL8372N_C2S_VID GENMASK(21, 10)
 
 /* Verify writes which can open a forwarding path. */
-static int rtl8372n_mxl_write(struct rtl837x_priv *priv, u32 reg, u32 mask, u32 val)
+static int rtl8372n_write_checked(struct rtl837x_priv *priv, u32 reg, u32 mask, u32 val)
 {
 	u32 check;
 	int ret;
@@ -1013,7 +1013,7 @@ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
 
 	/* No C-to-S match may survive a previous switch configuration. */
 	for (i = 0; i <= RTL837x_C2SIDXMAX; i++) {
-		ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_C2S_ENTRY_ADDR(i) + 4,
+		ret = rtl8372n_write_checked(priv, RTL8373_VLAN_C2S_ENTRY_ADDR(i) + 4,
 					  RTL8372N_C2S_MATCH, 0);
 		if (ret)
 			return ret;
@@ -1331,30 +1331,84 @@ static int rtl8372n_wait_flush(struct rtl837x_priv *priv)
 					20, 20000);
 }
 
+/* Restore the idle selector before enabling active-low link-down ageing.
+ * A failed MDIO transaction may still have started a flush. Never change
+ * the selector while it is busy, even when recovering from an error.
+ */
+static int rtl8372n_flush_restore(struct rtl837x_priv *priv)
+{
+	u32 val;
+	int ret;
+
+	ret = rtl8372n_wait_flush(priv);
+	if (ret)
+		return ret;
+	ret = rtl8372n_write_checked(priv, RTL8373_L2_TBL_FLUSH_MODE_ADDR,
+				     RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK |
+				     RTL8373_L2_TBL_FLUSH_MODE_FLUSH_MODE_MASK, 0);
+	if (ret)
+		return ret;
+
+	/* ACT is a trigger. Do not replay a sampled command on read-modify-write. */
+	ret = rtl837x_reg_write(priv, RTL8373_L2_TBL_FLUSH_CMD_ADDR, 0);
+	if (ret)
+		return ret;
+	ret = rtl837x_reg_read(priv, RTL8373_L2_TBL_FLUSH_CMD_ADDR, &val);
+	if (ret)
+		return ret;
+	if (val & (RTL8373_L2_TBL_FLUSH_CMD_FLUSH_PMSK_MASK |
+		   RTL8373_L2_TBL_FLUSH_CMD_FLUSH_BUSY_MASK))
+		return -EIO;
+
+	return rtl8372n_write_checked(priv, RTL8373_L2_CTRL_ADDR,
+				      RTL8373_L2_CTRL_LINKDOWN_AGEOUT_MASK, 0);
+}
+
 /* Mode zero selects a port mask. Preserve static entries on fast age. */
 static int rtl8372n_flush_ports(struct rtl837x_priv *priv, u32 ports, bool all)
 {
 	struct rtl8372n *chip = priv->chip_data;
-	int ret;
+	int ret, err;
 
 	guard(mutex)(&chip->table_lock);
 	ret = rtl8372n_wait_flush(priv);
 	if (ret)
 		return ret;
 
-	ret = regmap_update_bits(priv->map, RTL8373_L2_TBL_FLUSH_MODE_ADDR,
-				 RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK |
-				 RTL8373_L2_TBL_FLUSH_MODE_FLUSH_MODE_MASK,
-				 all ? RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK : 0);
-	if (ret)
-		return ret;
+	if (all) {
+		ret = rtl8372n_write_checked(priv, RTL8373_L2_CTRL_ADDR,
+					     RTL8373_L2_CTRL_LINKDOWN_AGEOUT_MASK, 1);
+		if (ret)
+			goto restore;
+		/* Drain any link-down flush that raced the disable. */
+		ret = rtl8372n_wait_flush(priv);
+		if (ret)
+			goto restore;
+	}
 
-	ret = rtl837x_reg_write(priv, RTL8373_L2_TBL_FLUSH_CMD_ADDR,
-				 RTL8373_L2_TBL_FLUSH_CMD_FLUSH_ACT_MASK | ports);
-	if (ret)
-		return ret;
+	ret = rtl8372n_write_checked(priv, RTL8373_L2_TBL_FLUSH_MODE_ADDR,
+				     RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK |
+				     RTL8373_L2_TBL_FLUSH_MODE_FLUSH_MODE_MASK,
+				     all ? RTL8373_L2_TBL_FLUSH_MODE_FLUSH_TYPE_MASK : 0);
+	if (!ret)
+		ret = rtl837x_reg_write(priv, RTL8373_L2_TBL_FLUSH_CMD_ADDR,
+					RTL8373_L2_TBL_FLUSH_CMD_FLUSH_ACT_MASK | ports);
+	if (!all) {
+		if (ret)
+			return ret;
+		ret = rtl8372n_wait_flush(priv);
+		if (ret)
+			return ret;
+		/* A previous failed restore may have left ageing disabled. */
+		return rtl8372n_write_checked(priv, RTL8373_L2_CTRL_ADDR,
+					      RTL8373_L2_CTRL_LINKDOWN_AGEOUT_MASK, 0);
+	}
 
-	return rtl8372n_wait_flush(priv);
+restore:
+	err = rtl8372n_flush_restore(priv);
+	if (err)
+		err = rtl8372n_flush_restore(priv);
+	return ret ?: err;
 }
 
 /* The L2 indirect interface takes three 32-bit words. Bits 0..47
@@ -1664,8 +1718,13 @@ static int rtl8372n_port_bridge_flags(struct dsa_switch *ds, int port,
 
 	/* Only bridge user ports reach this callback. The CPU limit stays zero. */
 	if (flags.mask & BR_LEARNING) {
-		ret = rtl837x_reg_write(priv, RTL8373_L2_LRN_PORT_CONSTRT_CTRL_ADDR(port),
-					 flags.val & BR_LEARNING ? RTL8372N_LUT_ENTRIES : 0);
+		u32 reg = RTL8373_L2_LRN_PORT_CONSTRT_CTRL_ADDR(port);
+		u32 mask = RTL8373_L2_LRN_PORT_CONSTRT_CTRL_CONSTRT_NUM_MASK;
+		u32 limit = flags.val & BR_LEARNING ? RTL8372N_LUT_ENTRIES : 0;
+
+		ret = rtl8372n_write_checked(priv, reg, mask, limit);
+		if (ret)
+			ret = rtl8372n_write_checked(priv, reg, mask, limit);
 		if (ret)
 			goto rollback;
 	}
@@ -1818,30 +1877,30 @@ static int rtl8372n_mxl_port_vlan(struct rtl837x_priv *priv, int port, bool enab
 	u16 pvid = enable ? chip->pvid[port] : 0;
 	int ret;
 
-	ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_PB_VLAN_ADDR(port),
+	ret = rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_PB_VLAN_ADDR(port),
 				  RTL8373_VLAN_PORT_PB_VLAN_PVID_MASK(port), pvid);
 	if (ret)
 		return ret;
-	ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_AFT_ADDR(port),
+	ret = rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_AFT_ADDR(port),
 				  RTL8373_VLAN_PORT_AFT_CTAG_ACCEPT_TYPE_MASK(port),
 				  enable && !pvid);
 	if (ret)
 		return ret;
-	ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_IGR_FLTR_ADDR(port),
+	ret = rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_IGR_FLTR_ADDR(port),
 				  RTL8373_VLAN_PORT_IGR_FLTR_IGR_FLTR_ACT_MASK(port), enable);
 	if (ret)
 		return ret;
-	ret = rtl8372n_mxl_write(priv, RTL8373_PORT_BASED_FID_EN_ADDR, BIT(port), !enable);
+	ret = rtl8372n_write_checked(priv, RTL8373_PORT_BASED_FID_EN_ADDR, BIT(port), !enable);
 	if (ret)
 		return ret;
 
 	/* Linux has already applied the egress policy to directed CPU TX. */
-	ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_EGR_KEEP_ADDR(port),
+	ret = rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_EGR_KEEP_ADDR(port),
 				  RTL8373_VLAN_PORT_EGR_KEEP_PMSK_MASK(port),
 				  enable ? dsa_cpu_ports(priv->ds) : 0);
 	if (ret)
 		return ret;
-	return rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_EGR_TAG_ADDR(port),
+	return rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_EGR_TAG_ADDR(port),
 				   RTL8373_VLAN_PORT_EGR_TAG_MODE_MASK(port),
 				   enable ? RTL8372N_EGRESS_ORIGINAL : RTL8372N_EGRESS_KEEP_FORMAT);
 }
@@ -1862,7 +1921,7 @@ static int rtl8372n_mxl_vlan_stop(struct dsa_switch *ds)
 		return 0;
 	dsa_switch_for_each_user_port(dp, ds) {
 		port = dp->index;
-		ret = rtl8372n_mxl_write(priv, RTL8373_PORT_ISO_PORT_PMSK_ADDR(port),
+		ret = rtl8372n_write_checked(priv, RTL8373_PORT_ISO_PORT_PMSK_ADDR(port),
 					  RTL8373_PORT_ISO_PORT_PMSK_PMSK_MASK, dsa_cpu_ports(ds));
 		if (ret)
 			return ret;
@@ -1873,12 +1932,12 @@ static int rtl8372n_mxl_vlan_stop(struct dsa_switch *ds)
 	while (chip->c2s_count) {
 		u32 reg = RTL8373_VLAN_C2S_ENTRY_ADDR(chip->c2s_count - 1);
 
-		ret = rtl8372n_mxl_write(priv, reg + 4, RTL8372N_C2S_MATCH, 0);
+		ret = rtl8372n_write_checked(priv, reg + 4, RTL8372N_C2S_MATCH, 0);
 		if (ret)
 			return ret;
 		chip->c2s_count--;
 	}
-	ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_CTRL_ADDR, GENMASK(2, 0),
+	ret = rtl8372n_write_checked(priv, RTL8373_VLAN_CTRL_ADDR, GENMASK(2, 0),
 				  chip->vlan_ctrl);
 	if (ret)
 		return ret;
@@ -1889,7 +1948,7 @@ static int rtl8372n_mxl_vlan_stop(struct dsa_switch *ds)
 	}
 	dsa_switch_for_each_cpu_port(dp, ds) {
 		port = dp->index;
-		ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_PB_VLAN_ADDR(port),
+		ret = rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_PB_VLAN_ADDR(port),
 					  RTL8373_VLAN_PORT_PB_VLAN_PVID_MASK(port), 0);
 		if (ret)
 			return ret;
@@ -1996,12 +2055,12 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 			if (!(v->member & BIT(dp->index)))
 				continue;
 			reg = RTL8373_VLAN_C2S_ENTRY_ADDR(chip->c2s_count++);
-			ret = rtl8372n_mxl_write(priv, reg, RTL8373_VLAN_C2S_ENTRY_SVID_ASSIGN_MASK,
+			ret = rtl8372n_write_checked(priv, reg, RTL8373_VLAN_C2S_ENTRY_SVID_ASSIGN_MASK,
 						  dsa_tag_8021q_standalone_vid(dp) +
 						  RTL8372N_RX_PORT_OFFSET);
 			if (ret)
 				return ret;
-			ret = rtl8372n_mxl_write(priv, reg + 4, RTL8372N_C2S_MATCH,
+			ret = rtl8372n_write_checked(priv, reg + 4, RTL8372N_C2S_MATCH,
 						  FIELD_PREP(RTL8372N_C2S_VID, vid) | BIT(dp->index));
 			if (ret)
 				return ret;
@@ -2014,7 +2073,7 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 	 */
 	dsa_switch_for_each_cpu_port(dp, ds) {
 		port = dp->index;
-		ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_PORT_PB_VLAN_ADDR(port),
+		ret = rtl8372n_write_checked(priv, RTL8373_VLAN_PORT_PB_VLAN_ADDR(port),
 					  RTL8373_VLAN_PORT_PB_VLAN_PVID_MASK(port), cpu_pvid);
 		if (ret)
 			return ret;
@@ -2027,7 +2086,7 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 			return ret;
 	}
 	/* Classify priority tags by PVID and reject VID 4095 via an empty row. */
-	ret = rtl8372n_mxl_write(priv, RTL8373_VLAN_CTRL_ADDR, GENMASK(2, 0),
+	ret = rtl8372n_write_checked(priv, RTL8373_VLAN_CTRL_ADDR, GENMASK(2, 0),
 				  RTL8373_VLAN_CTRL_CVLAN_FILTER_MASK |
 				  RTL8373_VLAN_CTRL_VID4095_TYPE_MASK);
 	if (ret)
@@ -2042,7 +2101,7 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 			if (ret)
 				return ret;
 		}
-		ret = rtl8372n_mxl_write(priv, RTL8373_PORT_ISO_PORT_PMSK_ADDR(port),
+		ret = rtl8372n_write_checked(priv, RTL8373_PORT_ISO_PORT_PMSK_ADDR(port),
 					  RTL8373_PORT_ISO_PORT_PMSK_PMSK_MASK,
 					  cpu | (bridged & ~BIT(port)));
 		if (ret)
@@ -2121,11 +2180,10 @@ static void rtl8372n_port_fast_age(struct dsa_switch *ds, int port)
 	struct rtl837x_priv *priv = ds->priv;
 	int ret = rtl8372n_flush_ports(priv, BIT(port), false);
 
-	if (ret && priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q) {
+	if (ret)
 		ret = rtl8372n_flush_ports(priv, BIT(port), false);
-		if (ret)
-			rtl8372n_mxl_fallback(ds);
-	}
+	if (ret && priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q)
+		rtl8372n_mxl_fallback(ds);
 	if (ret)
 		dev_err(ds->dev, "port %d: dynamic FDB flush failed (%d)\n", port, ret);
 }
@@ -2617,6 +2675,8 @@ rtl8372n_port_bridge_leave(struct dsa_switch *ds, int port,
 	 */
 	ret = rtl8372n_flush_ports(priv, BIT(port), true);
 	if (ret)
+		ret = rtl8372n_flush_ports(priv, BIT(port), true);
+	if (ret)
 		dev_err(ds->dev, "port %d: bridge FDB flush failed (%d)\n", port, ret);
 
 	/* Clear the bits for the ports we can not access, leave ourselves */
@@ -3088,12 +3148,11 @@ static int rtl8372n_setup(struct dsa_switch *ds)
 		return ret;
 
 	/* An address learned outside the ingress isolation matrix must be
-	 * treated as unknown. Link-down ageing is active low. Keep forwarding
-	 * when a hash bucket or learning limit is full.
+	 * treated as unknown. Keep forwarding when a hash bucket or learning
+	 * limit is full. The initial flush enables active-low link-down ageing.
 	 */
 	ret = regmap_update_bits(priv->map, RTL8373_L2_CTRL_ADDR,
 				 RTL8373_L2_CTRL_CFG_LOOKUP_HIT_ISO_ACT_MASK |
-				 RTL8373_L2_CTRL_LINKDOWN_AGEOUT_MASK |
 				 RTL8373_L2_CTRL_HASH_FULL_ACT_MASK,
 				 RTL8373_L2_CTRL_CFG_LOOKUP_HIT_ISO_ACT_MASK);
 	if (ret)
