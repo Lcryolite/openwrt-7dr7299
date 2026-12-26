@@ -32,6 +32,10 @@ typedef int32_t INT32, INT, NDIS_STATUS;
 typedef void VOID;
 #define GNU_PACKED __attribute__((packed))
 #define WIFI_UNIFIED_COMMAND
+#define TRUE true
+#define FALSE false
+#define fallthrough __attribute__((fallthrough))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define le2cpu16 le16toh
 #define le2cpu32 le32toh
 #define le16_to_cpu le16toh
@@ -49,7 +53,7 @@ typedef void (*MSG_TO_HANDLER)(struct cmd_msg *);
 chip = src / 'chip/mt7992/mt7992.c'
 cmd = src / 'include/mcu/mt_cmd.h'
 uni = src / 'include/hw_ctrl/cmm_fw_uni_cmd.h'
-code += part(cmd, 'enum CONTROL_FLAG_INIT_COMBINATION {', '/* CMD ATTRIBUTE ctrl flags related Macro */')
+code += part(cmd, 'enum CONTROL_FLAG_INIT_COMBINATION {', '/* CMD MSG initlize related Marco */')
 code += part(cmd, 'typedef struct _CTRL_PARAM {', '/**')
 code += part(cmd, 'struct _EXT_CMD_EFUSE_BUFFER_MODE_V2_T {', 'typedef struct _EXT_CMD_HWCFG_READ_T')
 code += part(cmd, 'union _EXT_CMD_EFUSE_BUFFER_MODE_T {', 'typedef struct GNU_PACKED _EXT_CMD_EVENT_DUMP_MEM_T')
@@ -61,7 +65,12 @@ code += part(src / 'include/chip/mt7992.h', '#define MT7992_EEPROM_SIZE ', '#def
 code += (src / 'include/hw_ctrl/eeprom/mt7992_e2p_iPAiLNA.h').read_text()
 code += part(src / 'include/hw_ctrl/cmm_fw_uni_event.h', 'struct GNU_PACKED UNI_EVENT_CMD_RESULT_T {', 'typedef enum')
 code += part(uni, 'struct GNU_PACKED UNI_CMD_EFUSE_CONTROL {', 'struct GNU_PACKED UNI_CMD_EFUSE_FREE_BLOCK {')
-code += 'enum {\n' + part(uni, 'UNI_CMD_ID_EFUSE_CONTROL ', '\n') + part(uni, 'UNI_CMD_ID_HANDLE_PRECAL_RESULT ', '\n') + '};\n'
+code += 'enum {\n'
+for name in ('EFUSE_CONTROL', 'HANDLE_PRECAL_RESULT', 'BF', 'TESTMODE_CTRL', 'EEPROM_CONTROL'):
+    code += part(uni, f'UNI_CMD_ID_{name} ', '\n')
+code += '};\n'
+code += part(src / 'include/os/hwifi_mac.h', '#define MCU_CMD_EEPROM_TIMEOUT', 'struct wifi_dev;')
+code += part(src / 'hw_ctrl/hwifi_main.c', 'static int hwifi_mcu_timeout(', '#endif /* WIFI_UNIFIED_COMMAND */')
 for name in ('enum mtk_mcu_type', 'enum mtk_mcu_state', 'struct mtk_mcu_rx_data'):
     code += part(hw / 'mcu.h', name + ' {', '};') + '};\n'
 for name in ('struct mcu_rxd', 'enum mcu_uni_event_opt', 'enum mcu_event_id', 'enum mcu_ext_event_id'):
@@ -114,6 +123,16 @@ for cpu in ('wm', 'wa'):
     code += part(hw / f'mcu_{cpu}.c', f'static int\nmcu_{cpu}_rx(', f'static int\nmcu_{cpu}_init(')
 code += part(hw / 'mcu.c', 'static void\n_mcu_rx_event(', 'static int\nmcu_get_mcu_path(')
 code += part(hw / 'mcu.c', 'static int\nmcu_write_back_resp(', 'static int\nmcu_wait_response(')
+code += r"""
+enum { jiffies = 123, HZ = 250 };
+static unsigned long deadline;
+static struct sk_buff *mcu_get_response(struct mtk_hw_dev *dev, struct mtk_mcu_entry *entry,
+                                        unsigned long expires) {
+    deadline = expires;
+    return NULL;
+}
+"""
+code += part(hw / 'mcu.c', 'static int\nmcu_wait_response(', 'static struct sk_buff *\n_mcu_msg_alloc(')
 code += r"""
 typedef struct { UINT16 EFUSE_BUFFER_CONTENT_SIZE, EEPROM_DEFAULT_BIN_SIZE; } RTMP_CHIP_CAP;
 struct physical_device { UINT8 *EEPROMImage; };
@@ -186,9 +205,10 @@ static void check_rx(void) {
 static int chip_cmd_tx(RTMP_ADAPTER *ad, struct cmd_msg *msg) {
     enum mode mode = ++packets == fault_at ? fault : OK;
     UINT8 cid = msg->attr.type;
+    int timeout = hwifi_mcu_timeout(&msg->attr);
     assert(msg->attr.ctrl.flags == 0x6f && msg->attr.ctrl.expect_size == 8);
     if (cid == 0x2d) {
-        assert(msg->attr.ctrl.wait_ms_time == 60000);
+        assert(msg->attr.ctrl.wait_ms_time == 60000 && timeout == 60);
         struct UNI_CMD_EFUSE_BUFFER_MODE *page = (void *)(msg->data + sizeof(struct UNI_CMD_EFUSE_CONTROL));
         assert(page->ucContentFormat >> 5 == 7);
         assert(((page->ucContentFormat >> 2) & 7) == packets - 1);
@@ -197,13 +217,20 @@ static int chip_cmd_tx(RTMP_ADAPTER *ad, struct cmd_msg *msg) {
         assert(!memcmp(page->BinContent, ad->physical_dev->EEPROMImage + (packets - 1) * 1024, valid));
         for (int i = valid; i < 1024; ++i) assert(!page->BinContent[i]);
     } else {
-        assert(cid == 0x47 && msg->attr.ctrl.wait_ms_time == 0);
+        assert(cid == 0x47 && msg->attr.ctrl.wait_ms_time == 0 && timeout == 3);
     }
     struct mtk_hw_dev dev = radio();
     struct mtk_mcu_entry *entry = &dev.mcu_ctrl.entries[MCU_WM];
     UINT8 response[2048];
     struct mtk_mcu_resp resp = { .rx_data = response, .rx_len = sizeof(response) };
     struct mtk_mcu_txblk tx = { .seq=1, .cmd=cid, .action=MCU_ACT_SET, .uni_cmd=true, .ack=true, .resp=&resp };
+    if (mode == TIMEOUT) {
+        tx.timeout = timeout;
+        int ret = mcu_wait_response(&dev, entry, &tx);
+        assert(deadline == jiffies + (cid == 0x2d ? 60 : 3) * HZ);
+        free(msg);
+        return ret;
+    }
     struct frame f = {
         .rxd = { .seq=mode == WRONG_SEQ ? 2 : 1, .option=MCU_UNI_CMD_OPT_BIT_1_UNI_EVENT },
         .payload = {{ .cid=htole16(mode == WRONG_CID ? 0x147 : cid),
@@ -228,12 +255,18 @@ static int chip_cmd_tx(RTMP_ADAPTER *ad, struct cmd_msg *msg) {
     }
     if (!ret && mode != MISSING) msg->attr.rsp.handler(msg, resp.rx_data, resp.rx_len);
     free(msg);
-    return mode == TIMEOUT ? -ETIMEDOUT : ret;
+    return ret;
 }
 """
-code += part(src / 'chip/mcu/cmm_fw_uni_cmd.c', 'static VOID UniCmdCalResultRsp(', 'INT32 UniCmdEfusBufferModeGet(')
+code += part(src / 'chip/mcu/cmm_fw_uni_cmd.c', 'static VOID UniCmdSetStatusRsp(', 'INT32 UniCmdEfusBufferModeGet(')
 code += r"""
 int main(void) {
+    CMD_ATTRIBUTE attr = { .type=UNI_CMD_ID_EFUSE_CONTROL, .ctrl.flags=INIT_LEN_VAR_UNI_CMD_QUERY_AND_WAIT_RETRY_RSP };
+    assert(hwifi_mcu_timeout(&attr) == 20);
+    attr.ctrl.wait_ms_time = 20001;
+    assert(hwifi_mcu_timeout(&attr) == 21);
+    attr.type = UNI_CMD_ID_EEPROM_CONTROL;
+    assert(hwifi_mcu_timeout(&attr) == 30);
     check_rx();
     init_cap(&device_cap);
     mock_chip.ee_gen_cmd = rtmp_ee_fr_host;
@@ -258,6 +291,7 @@ int main(void) {
         fault_at = 2;
         ret = UniCmdEfuseBufferModeSet(&ad, EEPROM_FLASH);
         assert((ret == 0) == success && packets == (success ? 8 : 2));
+        if (fault == TIMEOUT) assert(ret == -ETIMEDOUT);
     }
     packets = 0;
     device_cap.EFUSE_BUFFER_CONTENT_SIZE = 9 * EEPROM_BUFFER_MODE_DATA_LIMIT;

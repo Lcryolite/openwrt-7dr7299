@@ -15,6 +15,8 @@ BEGIN {
     print "Select only one of ports, cross, pairs, downloads or wan" > "/dev/stderr"
     exit 2
   }
+  # Routed and cross-switch totals must also reject non-BIND duplicates.
+  all_states = routed || cross
   if (pairs)
     cross = 1
   if ((ports || cross || routed) && !delta) {
@@ -189,12 +191,12 @@ function unique_slot(key) {
 }
 
 function record(first,    i, key, flow, packets, bytes, input, tuple, macs, action, n, malformed, id, original) {
-  if ((downloads && $0 !~ /(^|[|])ppe=1([|]|$)/) || (!routed && $0 !~ /[|]state=BIND[|]type=IPV[46]_/))
+  if ((downloads && $0 !~ /(^|[|])ppe=1([|]|$)/) || (!all_states && $0 !~ /[|]state=BIND[|]type=IPV[46]_/))
     return
   split("", f)
   for (i = 1; i <= NF; i++) {
     n = split($i, pair, "=")
-    if ((routed || ports) && pair[1] in f) {
+    if ((all_states || ports) && pair[1] in f) {
       reject_slots(first)
       return
     }
@@ -211,7 +213,7 @@ function record(first,    i, key, flow, packets, bytes, input, tuple, macs, acti
       flow = flow "|" $i
   }
   key = f["ppe"] SUBSEP f["index"]
-  if (routed || ports) {
+  if (all_states || ports) {
     if (f["ppe"] !~ /^[012]$/ || f["index"] !~ /^(0|[1-9][0-9]*)$/ || f["index"] >= 32767)
       return
     # Count even unusable records so a repeated slot invalidates the sample.
@@ -297,9 +299,10 @@ function record(first,    i, key, flow, packets, bytes, input, tuple, macs, acti
     counts[key] = packets " " bytes
   } else if (pairs) {
     pair_flow(src, out, input, tuple, macs, packets, bytes)
-  } else if (cross) {
-    cross_pkts[out] += packets
-    cross_bytes[out] += bytes
+  } else if (cross || (ports && src == 2 && f["ppe"] == 1 && out ~ /^(lan[1-6]|sfp)$/)) {
+    target[key] = out
+    pkts[key] = packets
+    octets[key] = bytes
   } else if (!ports) {
     print f["ppe"], f["index"], f["type"], input, out, layers, ppp, packets, bytes
   } else if (dst == 2 && lan_source(src)) {
@@ -308,16 +311,19 @@ function record(first,    i, key, flow, packets, bytes, input, tuple, macs, acti
     sampled[key] = input
     pkts[key] = packets
     octets[key] = bytes
-  } else if (src == 2 && f["ppe"] == 1 && out ~ /^(lan[1-6]|sfp)$/) {
-    target[key] = out
-    pkts[key] = packets
-    octets[key] = bytes
   }
 }
 
 { record(0) }
 
 END {
+  # Wait for the complete second sample before crediting any slot.
+  if (nports && !pairs)
+    for (slot in target)
+      if (unique_slot(slot)) {
+        down_pkts[target[slot]] += pkts[slot]
+        down_bytes[target[slot]] += octets[slot]
+      }
   if (downloads) {
     for (slot in rows)
       if (unique_slot(slot))
@@ -347,19 +353,13 @@ END {
     print "ingress egress port delta_packets delta_bytes"
     for (i = 1; i <= nports; i++) {
       name = names[i]
-      printf "%s %s %.0f %.0f\n", (i <= 2 ? "GDMA3 GDMA1" : "GDMA1 GDMA3"), name, cross_pkts[name], cross_bytes[name]
+      printf "%s %s %.0f %.0f\n", (i <= 2 ? "GDMA3 GDMA1" : "GDMA1 GDMA3"), name, down_pkts[name], down_bytes[name]
     }
   } else if (nports) {
-    # Wait for the complete second sample before crediting any slot.
     for (slot in sampled)
       if (unique_slot(slot)) {
         up_pkts[sampled[slot]] += pkts[slot]
         up_bytes[sampled[slot]] += octets[slot]
-      }
-    for (slot in target)
-      if (unique_slot(slot)) {
-        down_pkts[target[slot]] += pkts[slot]
-        down_bytes[target[slot]] += octets[slot]
       }
     print "port sampled_up_packets sampled_up_bytes down_packets down_bytes"
     for (i = 1; i <= nports; i++) {

@@ -142,6 +142,11 @@ return view.extend({
 		o.default = o.disabled;
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'anon_usb_ext4', _('Anonymous USB ext4 Mount'),
+			_('Mount unconfigured USB ext4 filesystems at boot. Hotplug also requires Automount Filesystem. Anonymous Mount can still mount them when this option is off.'));
+		o.default = o.disabled;
+		o.rmempty = false;
+
 		o = s.option(form.Flag, 'auto_swap', _('Automount Swap'), _('Automatically mount swap on hotplug'));
 		o.default = o.enabled;
 		o.rmempty = false;

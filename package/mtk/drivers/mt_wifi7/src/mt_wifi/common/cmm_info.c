@@ -825,7 +825,7 @@ INT set_phy_channel_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 		freq.ap_bw = ap_bw;
 		freq.ap_cen_ch = ap_cen_ch;
 
-		AsicSwitchChannel(pAd, band_idx, &freq, scan);
+		return AsicSwitchChannel(pAd, band_idx, &freq, scan) == NDIS_STATUS_SUCCESS;
 	}
 
 	return TRUE;
@@ -19434,7 +19434,8 @@ INT set_ant_tx_rx_ant_mode(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 		res.oper = &operDev;
 
 		if (ctrl->hdev_ops && ctrl->hdev_ops->set_chan) {
-			ctrl->hdev_ops->set_chan(wdev, &res);
+			if (!ctrl->hdev_ops->set_chan(wdev, &res))
+				return FALSE;
 		} else {
 			MTWF_PRINT("No hook API, please check.\n");
 			return FALSE;

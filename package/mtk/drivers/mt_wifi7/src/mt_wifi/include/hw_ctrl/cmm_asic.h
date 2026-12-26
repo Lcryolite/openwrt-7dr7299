@@ -145,7 +145,7 @@ INT AsicSetCtrlCh(struct _RTMP_ADAPTER *pAd, UINT8 extch);
 INT AsicSetRtsSignalTA(struct _RTMP_ADAPTER *pAd, UCHAR bw_sig);
 #endif /* DOT11_VHT_AC */
 VOID AsicAntennaSelect(struct _RTMP_ADAPTER *pAd, UCHAR Channel);
-VOID AsicSwitchChannel(struct _RTMP_ADAPTER *pAd, UCHAR band_idx, struct freq_oper *oper, BOOLEAN bScan);
+INT32 AsicSwitchChannel(struct _RTMP_ADAPTER *pAd, UCHAR band_idx, struct freq_oper *oper, BOOLEAN bScan);
 
 #ifdef CONFIG_STA_SUPPORT
 VOID AsicSleepAutoWakeup(struct _RTMP_ADAPTER *pAd, struct _STA_ADMIN_CONFIG *pStaCfg);
@@ -482,7 +482,7 @@ typedef struct _RTMP_ARCH_OP {
 #ifdef DOT11_N_SUPPORT
 	INT (*archSetRDG)(struct _RTMP_ADAPTER *pAd, MT_RDG_CTRL_T *Rdg);
 #endif /* DOT11_N_SUPPORT */
-	VOID (*archSwitchChannel)(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg);
+	INT32 (*archSwitchChannel)(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg);
 	INT32 (*archSetDevMac)(
 		struct _RTMP_ADAPTER *pAd,
 		UINT8 OwnMacIdx,

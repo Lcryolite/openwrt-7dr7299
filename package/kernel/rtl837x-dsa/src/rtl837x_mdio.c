@@ -323,6 +323,8 @@ static void rtl837x_mdio_remove(struct mdio_device *mdiodev)
 
 	rtl837x_debug_proc_deinit(priv);
 
+	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q)
+		disable_work_sync(&priv->upper_recheck);
 	dsa_unregister_switch(priv->ds);
 	
 	/* leave the device reset asserted */
@@ -337,6 +339,9 @@ static void rtl837x_mdio_shutdown(struct mdio_device *mdiodev)
 	if (!priv)
 		return;
 
+	/* Shutdown drops the conduit reference without a DSA teardown. */
+	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q)
+		disable_work_sync(&priv->upper_recheck);
 	dsa_switch_shutdown(priv->ds);
 
 	dev_set_drvdata(&mdiodev->dev, NULL);

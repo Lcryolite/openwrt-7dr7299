@@ -579,7 +579,7 @@ static void mt7992_dpd_layout(struct _prek_ee_info *info, bool all_channels)
 		info->dpd_cal_6g_total_size;
 }
 
-void mt7992_apply_dpd_flatness_data(
+static INT32 mt7992_apply_dpd_flatness_data(
 	RTMP_ADAPTER          *pAd,
 	MT_SWITCH_CHANNEL_CFG SwChCfg
 	)
@@ -595,6 +595,7 @@ void mt7992_apply_dpd_flatness_data(
 	UINT16			upper_bound = 0;
 	UINT32			eeprom_ofst = 0;
 	UINT32 first_chunk, cal_id, legacy_size, legacy_channels;
+	INT32 ret;
 	bool is_5g;
 	RTMP_CHIP_OP *chip_ops = hc_get_chip_ops(pAd->hdev_ctrl);
 	struct _RTMP_CHIP_CAP *cap = NULL;
@@ -605,7 +606,7 @@ void mt7992_apply_dpd_flatness_data(
 	if (PD_GET_E2P_ACCESS_MODE(pAd->physical_dev) != E2P_FLASH_MODE
 		&& PD_GET_E2P_ACCESS_MODE(pAd->physical_dev) != E2P_BIN_MODE) {
 
-		return;
+		return NDIS_STATUS_SUCCESS;
 	}
 
 	chip_ops->eeread(pAd, PRECAL_INDICATION_BYTE, &doCal1);
@@ -622,7 +623,7 @@ void mt7992_apply_dpd_flatness_data(
 		if (SwChCfg.CentralChannel == 14) {
 			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_INFO,
 					 "CH 14 don't need DPD , return!!!\n");
-			return;
+			return NDIS_STATUS_SUCCESS;
 		} else if ((SwChCfg.CentralChannel < 14) && (SwChCfg.Channel_Band == 0)) {
 			Band = GBAND;
 
@@ -674,7 +675,7 @@ void mt7992_apply_dpd_flatness_data(
 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_INFO,
 			"eeprom 0x%2x bit 0 is 0, do runtime cal DOCAL%x BANDSELECT%x\n",
 			PRECAL_INDICATION_BYTE, doCal1, pAd->BandSel);
-		return;
+		return NDIS_STATUS_SUCCESS;
 	}
 
 	/* Find if CentralFreq is exist in DPD+Flatness pre-k table */
@@ -724,13 +725,13 @@ void mt7992_apply_dpd_flatness_data(
 	if (i == upper_bound) {
 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_INFO,
 			"Unexpected freq (%d)\n", CentralFreq);
-		return;
+		return NDIS_STATUS_SUCCESS;
 	}
 	is_5g = Freqofst == 5000;
 	legacy_channels = is_5g ? MT7992_PER_CH_A5_BW20_SIZE : MT7992_PER_CH_A6_BW20_SIZE;
 	if (Band == ABAND && (SwChCfg.Bw == BW_80 || SwChCfg.Bw == BW_160)) {
 		if (i < legacy_channels)
-			return;
+			return NDIS_STATUS_SUCCESS;
 		legacy_size = is_5g ? cap->prek_ee_info.dpd_cal_5g_legacy_size :
 			cap->prek_ee_info.dpd_cal_6g_legacy_size;
 		sendNum = (cap->prek_ee_info.per_mem_ch_cal_size +
@@ -739,7 +740,7 @@ void mt7992_apply_dpd_flatness_data(
 		cal_id = is_5g ? TX_DPD_FLATNESS_CAL_A5_MEM : TX_DPD_FLATNESS_CAL_A6_MEM;
 	} else {
 		if (Band == ABAND && i >= legacy_channels)
-			return;
+			return NDIS_STATUS_SUCCESS;
 		sendNum = (cap->prek_ee_info.per_legaycy_ch_cal_size +
 			cap->prek_ee_info.per_ch_cal_OTFG0_size) / PRE_CAL_SET_MAX_LENGTH;
 		first_chunk = i * sendNum;
@@ -752,54 +753,57 @@ void mt7992_apply_dpd_flatness_data(
 	    (first_chunk + sendNum) * PRE_CAL_SET_MAX_LENGTH > get_dev_eeprom_size(pAd->physical_dev)) {
 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_ERROR,
 			"DPD data outside EEPROM for frequency %u\n", CentralFreq);
-		return;
+		return NDIS_STATUS_INVALID_DATA;
 	}
 	for (ofst = 0; ofst < sendNum; ofst++) {
-		if (MtCmdSetDpdFlatnessCal_7992(pAd, first_chunk + ofst,
-				PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, cal_id)) {
+		ret = MtCmdSetDpdFlatnessCal_7992(pAd, first_chunk + ofst,
+				PRE_CAL_SET_MAX_LENGTH, eeprom_ofst, cal_id);
+		if (ret) {
 			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_PHY, DBG_LVL_ERROR,
 				"DPD command failed at chunk %u\n", first_chunk + ofst);
-			return;
+			return ret;
 		}
 	}
+	return NDIS_STATUS_SUCCESS;
 }
+
+#ifdef CONFIG_WLAN_SERVICE
+static void mt7992_check_prek(RTMP_ADAPTER *ad, MT_SWITCH_CHANNEL_CFG cfg)
+{
+	mt7992_apply_dpd_flatness_data(ad, cfg);
+}
+#endif
 
 #endif /* PRE_CAL_MT7992_SUPPORT */
 
 #ifndef MOBILE_FW_SUPPORT
-static void switch_channel(
+static INT32 switch_channel(
 	RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 {
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
-	UCHAR cent_ch;
-	struct Channel_Ops_Time *pChOpTime  = NULL;
-
+	RTMP_CHIP_CAP *cap;
+	struct Channel_Ops_Time *pChOpTime;
+	INT32 ret;
 
 	if (!pAd->hdev_ctrl) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
 			"(caller:%pS), pAd->hdev_ctrl is NULL.\n",
 			 OS_TRACE);
-		return;
+		return NDIS_STATUS_FAILURE;
 	}
 
+	cap = hc_get_chip_cap(pAd->hdev_ctrl);
 	pChOpTime = hc_get_channel_op_time(pAd->hdev_ctrl);
 
-	if (!pChOpTime) {
+	if (!cap || !pChOpTime) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
-			"(caller:%pS), pChOpTime is NULL.\n",
+			"(caller:%pS), cap or pChOpTime is NULL.\n",
 			 OS_TRACE);
-		return;
+		return NDIS_STATUS_FAILURE;
 	}
 
-	cap->channelbw = SwChCfg.Bw;
-
-#ifdef DOT11_EHT_BE
-	/* For BW320, pass eht_cen_ch to FW*/
-	if (SwChCfg.Bw == BW_320)
-		cent_ch = SwChCfg.eht_cen_ch;
-	else
-#endif /* DOT11_EHT_BE */
-		cent_ch = SwChCfg.CentralChannel;
+	/* Reject an invalid channel before preparing any per-channel data. */
+	if (!SwChCfg.CentralChannel)
+		return NDIS_STATUS_INVALID_DATA;
 
 #ifdef SINGLE_SKU_V2
 	/* update power limit table */
@@ -811,19 +815,23 @@ static void switch_channel(
 #endif /*ZERO_PKT_LOSS_SUPPORT*/
 
 #ifdef PRE_CAL_MT7992_SUPPORT
-	mt7992_apply_dpd_flatness_data(pAd, SwChCfg);
+	ret = mt7992_apply_dpd_flatness_data(pAd, SwChCfg);
+	if (ret)
+		return ret;
 #endif
 
 #ifdef WIFI_UNIFIED_COMMAND
 	if (cap->uni_cmd_support) {
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.start_time, 1);
-		UniCmdChannelSwitch(pAd, SwChCfg);
+		ret = UniCmdChannelSwitch(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.end_time, 1);
+		if (ret)
+			return ret;
 #ifdef ZERO_PKT_LOSS_SUPPORT
 		pAd->chan_switch_time[10] = jiffies_to_msecs(jiffies);
 #endif /*ZERO_PKT_LOSS_SUPPORT*/
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.start_time, 1);
-		UniCmdSetTxRxPath(pAd, SwChCfg);
+		ret = UniCmdSetTxRxPath(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.end_time, 1);
 #ifdef ZERO_PKT_LOSS_SUPPORT
 		pAd->chan_switch_time[11] = jiffies_to_msecs(jiffies);
@@ -831,15 +839,21 @@ static void switch_channel(
 	} else {
 #endif /* WIFI_UNIFIED_COMMAND */
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.start_time, 1);
-		MtCmdChannelSwitch(pAd, SwChCfg);
+		ret = MtCmdChannelSwitch(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.end_time, 1);
+		if (ret)
+			return ret;
 
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.start_time, 1);
-		MtCmdSetTxRxPath(pAd, SwChCfg);
+		ret = MtCmdSetTxRxPath(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.end_time, 1);
 #ifdef WIFI_UNIFIED_COMMAND
 	}
 #endif /* WIFI_UNIFIED_COMMAND */
+	if (ret)
+		return ret;
+
+	cap->channelbw = SwChCfg.Bw;
 	if (!SwChCfg.bScan) {
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_edcca_init.start_time, 1);
 		EDCCAInit(pAd, SwChCfg.BandIdx);
@@ -847,6 +861,7 @@ static void switch_channel(
 	}
 
 	pAd->LatchRfRegs.Channel = SwChCfg.CentralChannel;
+	return NDIS_STATUS_SUCCESS;
 }
 #endif
 
@@ -13516,7 +13531,7 @@ static VOID mt7992_chipOp_init(
 #ifdef PRE_CAL_MT7992_SUPPORT
 	chip_op->ate_group_prek = mt7992_ate_group_prek;
 	chip_op->ate_dpd_prek = mt7992_ate_dpd_prek;
-	chip_op->ChipCheckPrek = mt7992_apply_dpd_flatness_data;
+	chip_op->ChipCheckPrek = mt7992_check_prek;
 	chip_op->prek_preinit = mt7992_prek_preinit;
 #endif
 #endif

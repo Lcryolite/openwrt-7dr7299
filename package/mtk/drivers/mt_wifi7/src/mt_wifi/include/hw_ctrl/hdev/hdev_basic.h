@@ -40,6 +40,9 @@ enum {
 	REASON_NORMAL_SW,
 	REASON_NORMAL_SCAN,
 	REASON_ATE,
+	/* Cache states only. Neither can satisfy a channel request. */
+	REASON_SWITCHING,
+	REASON_SWITCH_FAILED,
 };
 
 /*

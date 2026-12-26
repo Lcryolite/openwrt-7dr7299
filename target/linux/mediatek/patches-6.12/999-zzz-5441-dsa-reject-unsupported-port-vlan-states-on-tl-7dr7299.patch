@@ -1,0 +1,58 @@
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2020, Nikolay Aleksandrov <nikolay@cumulusnetworks.com>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <net/ip_tunnels.h>
+@@ -133,6 +134,17 @@
+ 		int err;
+ 
+ 		err = switchdev_port_attr_set(attr.orig_dev, &attr, extack);
++#ifdef CONFIG_NET_SWITCHDEV
++		/* Software ports can enforce the state in the bridge. An
++		 * offloaded port must stop local switching before we commit.
++		 */
++		if (err == -EOPNOTSUPP && state != BR_STATE_FORWARDING &&
++		    !br_vlan_is_brentry(v) && v->port->offload_count &&
++		    of_machine_is_compatible("tplink,tl-7dr7299-v1")) {
++			NL_SET_ERR_MSG_MOD(extack, "Switch cannot offload this port VLAN state");
++			return err;
++		}
++#endif
+ 		if (err && err != -EOPNOTSUPP)
+ 			return err;
+ 	}
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -696,15 +696,24 @@
+ 			     struct netlink_ext_ack *extack)
+ {
+ 	struct dsa_port *dp = dsa_user_to_port(dev);
+-	struct switchdev_obj_port_vlan *vlan;
++	const struct switchdev_obj_port_vlan *vlan = SWITCHDEV_OBJ_PORT_VLAN(obj);
+ 	int err;
++
++	/* Only direct MXL user ports honor a blocked VID during replay.
++	 * The bridge treats -EOPNOTSUPP as a successful replay.
++	 */
++	if (vlan->non_forwarding &&
++	    of_machine_is_compatible("tplink,tl-7dr7299-v1") &&
++	    (vlan->obj.orig_dev != dev ||
++	     dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MXL862_8021Q)) {
++		NL_SET_ERR_MSG_MOD(extack, "Switch cannot replay this port VLAN state");
++		return -EBUSY;
++	}
+ 
+ 	if (dsa_port_skip_vlan_configuration(dp)) {
+ 		NL_SET_ERR_MSG_MOD(extack, "skipping configuration of VLAN");
+ 		return 0;
+ 	}
+-
+-	vlan = SWITCHDEV_OBJ_PORT_VLAN(obj);
+ 
+ 	/* Deny adding a bridge VLAN when there is already an 802.1Q upper with
+ 	 * the same VID.

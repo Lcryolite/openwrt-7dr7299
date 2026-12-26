@@ -91,6 +91,16 @@ enum { BR_STATE_DISABLED, BR_STATE_LISTENING, BR_STATE_LEARNING,
 #define BRIDGE_VLAN_INFO_PVID 2
 #define BRIDGE_VLAN_INFO_UNTAGGED 4
 struct mutex {};
+struct work_struct { void (*fn)(struct work_struct *); bool pending; };
+#define INIT_WORK(w,cb) ((w)->fn=(cb))
+#define schedule_work(w) ((w)->pending=true)
+#define cancel_work_sync(w) ((w)->pending=false)
+static void run_upper_work(struct work_struct *work)
+{
+    assert(work->pending && work->fn);
+    work->pending=false;
+    work->fn(work);
+}
 struct rtl8372n_pcs {};
 """
 code += defines(chip, "RTL8372N_") + defines(header, "RTL837x_") + defines(chip, "IS_SERDES_PORT")
@@ -102,21 +112,24 @@ code += chip[chip.rindex("static const struct {", 0, chip.index("} rtl8372n_floo
 code += r"""
 struct netlink_ext_ack;
 struct phy_device;
+struct switchdev_obj { struct net_device *orig_dev; };
 struct switchdev_obj_port_vlan {
     u16 vid, flags;
-    struct { struct net_device *orig_dev; } obj;
+    struct switchdev_obj obj;
     bool changed, non_forwarding;
 };
 struct switchdev_brport_flags { u32 mask, val; };
 struct dsa_bridge { int id; struct net_device *dev; };
 #define br_vlan_enabled(d) ((d)->vlan_filtering)
-enum dsa_tag_protocol { DSA_TAG_PROTO_RTL8_4, DSA_TAG_PROTO_MXL862_8021Q };
+enum dsa_tag_protocol { DSA_TAG_PROTO_RTL8_4, DSA_TAG_PROTO_MXL862_8021Q, DSA_TAG_PROTO_MTK };
+struct dsa_device_ops { enum dsa_tag_protocol proto; };
 struct rtl837x_priv {
     struct rtl8372n *chip_data;
     struct rtl837x_ops *ops;
     enum dsa_tag_protocol tag_proto;
     u32 *map;
     struct dsa_switch *ds;
+    struct work_struct upper_recheck;
 };
 struct rtl837x_ops {
     int (*get_vlan_4k)(struct rtl837x_priv *, u32, struct rtl837x_vlan_4k *);
@@ -127,6 +140,7 @@ struct net_device {
     bool detached, down, dsa, vlan_filtering, upper, running;
     int events;
     u16 pvid, proto;
+    struct dsa_port *dp;
 };
 struct netdev_notifier_changeupper_info { bool linking; struct net_device *upper_dev; };
 #define is_vlan_dev(dev) ((dev)->upper)
@@ -144,14 +158,16 @@ struct dsa_port {
     int index, bridge;
     bool filtering, learning;
     struct net_device *user, *conduit;
+    struct dsa_port *cpu_dp;
+    struct dsa_device_ops *tag_ops;
 };
 struct dsa_switch {
     struct rtl837x_priv *priv;
     int index;
     bool setup, vlan_filtering_is_global, vlan_filtering;
 };
-struct sk_buff { struct dsa_port *dev; bool offload_fwd_mark; };
-#define dsa_user_to_port(dev) (dev)
+struct sk_buff { struct net_device *dev; bool offload_fwd_mark; };
+#define dsa_user_to_port(dev) ((dev)->dp)
 static struct dsa_port ports[9];
 #define dsa_switch_for_each_port(p,d) for ((p)=ports; (p)<ports+9; (p)++)
 #define dsa_switch_for_each_user_port(p,d) dsa_switch_for_each_port(p,d) if ((p)->user)
@@ -168,9 +184,12 @@ static struct dsa_port ports[9];
 /* Drive the kernel's per-VLAN state path through the driver's notifier. */
 #define ASSERT_RTNL() ((void)0)
 #define BR_KERNEL_STP 1
+#define CONFIG_NET_SWITCHDEV 1
 #define SWITCHDEV_F_SKIP_EOPNOTSUPP 2
+static bool tl7299 = true;
+#define of_machine_is_compatible(name) (tl7299 && !strcmp(name, "tplink,tl-7dr7299-v1"))
 struct net_bridge { int stp_enabled; struct net_device *dev; };
-struct net_bridge_port { struct net_bridge *br; struct net_device *dev; };
+struct net_bridge_port { struct net_bridge *br; struct net_device *dev; int offload_count; };
 struct net_bridge_vlan { struct net_bridge *br; struct net_bridge_port *port; u16 vid; u8 state; };
 struct net_bridge_vlan_group { u16 pvid; u8 state; };
 #define br_vlan_is_brentry(v) ((v)->port==NULL)
@@ -183,13 +202,72 @@ static int switchdev_port_attr_set(struct net_device *dev, const struct switchde
 {
     struct switchdev_notifier_port_attr_info info = {attr};
     assert(dev==attr->orig_dev);
+    if (!registered)
+        return -EOPNOTSUPP;
     int ret = registered->notifier_call(registered, SWITCHDEV_PORT_ATTR_SET, &info);
+    if (ret==NOTIFY_DONE && !info.handled)
+        return -EOPNOTSUPP;
     assert(info.handled);
     return ret < 0 ? ret : 0;
 }
 """
 code += function((dsa.parent / "bridge/br_vlan_options.c").read_text(), "br_vlan_modify_state")
 code += r"""
+#define SWITCHDEV_OBJ_PORT_VLAN(p) container_of(p,struct switchdev_obj_port_vlan,obj)
+#define dsa_port_skip_vlan_configuration(p) (!(p)->filtering)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define dsa_user_vlan_check_for_8021q_uppers(dev,vlan) 0
+#define dsa_port_vlan_add(dp,vlan,extack) ((void)(vlan),0)
+"""
+code += function((dsa / "user.c").read_text(), "dsa_user_vlan_add")
+code += r"""
+static void check_vlan_state_offload(void)
+{
+    struct dsa_device_ops ops = {DSA_TAG_PROTO_MTK};
+    struct dsa_port cpu = {.tag_ops=&ops}, dp = {.cpu_dp=&cpu};
+    struct net_device user = {.dp=&dp};
+    struct net_bridge master = {0};
+    struct net_bridge_port bp = {&master,&user,1};
+    struct net_bridge_vlan v = {.port=&bp,.vid=100,.state=BR_STATE_FORWARDING};
+    struct net_bridge_vlan_group vg = {100,BR_STATE_FORWARDING};
+    struct switchdev_obj_port_vlan replay = {.vid=100,.obj.orig_dev=&user};
+    bool changed = false;
+
+    for (int state=BR_STATE_DISABLED; state<=BR_STATE_BLOCKING; state++) {
+        if (state==BR_STATE_FORWARDING)
+            continue;
+        assert(br_vlan_modify_state(&vg,&v,state,&changed,NULL)==-EOPNOTSUPP);
+        assert(!changed && v.state==BR_STATE_FORWARDING && vg.state==BR_STATE_FORWARDING);
+    }
+    bp.offload_count=0;
+    assert(!br_vlan_modify_state(&vg,&v,BR_STATE_BLOCKING,&changed,NULL));
+    assert(changed && v.state==BR_STATE_BLOCKING && vg.state==BR_STATE_BLOCKING);
+
+    /* Replay must fail even before the port starts filtering VLANs. */
+    assert(!dsa_user_vlan_add(&user,&replay.obj,NULL));
+    replay.non_forwarding=true;
+    assert(dsa_user_vlan_add(&user,&replay.obj,NULL)==-EBUSY);
+    dp.filtering=true;
+    ops.proto=DSA_TAG_PROTO_RTL8_4;
+    assert(dsa_user_vlan_add(&user,&replay.obj,NULL)==-EBUSY);
+    ops.proto=DSA_TAG_PROTO_MXL862_8021Q;
+    assert(!dsa_user_vlan_add(&user,&replay.obj,NULL));
+    replay.obj.orig_dev=&devices[0];
+    assert(dsa_user_vlan_add(&user,&replay.obj,NULL)==-EBUSY);
+
+    bp.offload_count=1;
+    assert(!br_vlan_modify_state(&vg,&v,BR_STATE_FORWARDING,&changed,NULL));
+    tl7299=false;
+    assert(!br_vlan_modify_state(&vg,&v,BR_STATE_BLOCKING,&changed,NULL));
+    assert(!dsa_user_vlan_add(&user,&replay.obj,NULL));
+    tl7299=true;
+    v.port=NULL;
+    v.br=&master;
+    assert(!br_vlan_modify_state(&vg,&v,BR_STATE_DISABLED,&changed,NULL));
+    puts("PASS: per-VID state rejection, replay, software ports and bridge self");
+}
+
 static struct rtl837x_vlan_4k vlans[4096];
 static u32 regs[0x10000];
 static bool filters[4096];
@@ -330,7 +408,8 @@ for name in ("drop_untagged", "set_pvid", "set_tag_rtl", "teardown_tag_rtl", "se
              "port_set_isolation", "set_stp_state", "mxl_program", "mxl_cpu_only",
              "mxl_vlan_ready", "mxl_port_vlan", "mxl_vlan_stop", "mxl_vlan_start",
              "mxl_fallback", "port_fast_age", "mxl_switch", "mxl_vlan_quiesce", "mxl_vlan_enable",
-             "mxl_vlan_event", "connect_tag_protocol", "port_prechangeupper", "mxl_vlan_change",
+             "mxl_vlan_event", "mxl_upper_recheck", "connect_tag_protocol",
+             "port_prechangeupper", "mxl_vlan_change",
              "port_stp_state_set",
              "set_egress_mode", "vlan_filtering", "port_vlan_change", "vlan_add", "vlan_del",
              "port_add_isolation", "port_remove_isolation", "port_bridge_leave",
@@ -405,6 +484,7 @@ static void reset(void)
     regs[RTL8373_VLAN_CTRL_ADDR] = RTL8373_VLAN_CTRL_CVLAN_FILTER_MASK;
     for (int p=3; p<=8; ++p) {
         devices[p].running = true;
+        devices[p].dp = &ports[p];
         ports[p] = (struct dsa_port){.ds=&ds,.index=p,.conduit=&devices[3],.user=p>3 ? &devices[p] : NULL};
         regs[RTL8373_PORT_ISO_PORT_PMSK_ADDR(p)] = p==3 ? GENMASK(8,4) : BIT(3);
         assert(!rtl8372n_set_egress_mode(&priv,p,false));
@@ -421,7 +501,7 @@ static void reset(void)
 static void check_rtl_bridge(void)
 {
     struct dsa_bridge br = {1};
-    struct sk_buff skb = {.dev=&ports[8]};
+    struct sk_buff skb = {.dev=&devices[8]};
     struct switchdev_obj_port_vlan customer = {100, BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED};
     struct switchdev_obj_port_vlan trunk = {100, 0};
     dsa_default_offload_fwd_mark(&skb);
@@ -1059,7 +1139,7 @@ static void check_mxl_vlans(void)
     struct switchdev_attr attr = {.orig_dev=&devices[8], .id=SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL};
     struct switchdev_notifier_port_attr_info info = {&attr};
     struct net_bridge master = {0};
-    struct net_bridge_port bp = {&master,&devices[4]};
+    struct net_bridge_port bp = {&master,&devices[4],1};
     struct net_bridge_vlan v = {.port=&bp,.vid=100,.state=BR_STATE_FORWARDING};
     struct net_bridge_vlan_group vg = {100, BR_STATE_FORWARDING};
     bool changed = false;
@@ -1069,6 +1149,9 @@ static void check_mxl_vlans(void)
     u16 rx;
 
     vlan_setup();
+    /* The registered MXL notifier must ignore ports on the integrated switch. */
+    assert(registered);
+    check_vlan_state_offload();
     assert(!rtl8372n_fdb_update(&ds,3,address,100,true));
     assert(!filtering(4,true));
     check_filtered_paths();
@@ -1096,8 +1179,15 @@ static void check_mxl_vlans(void)
     }
     assert(!rtl8372n_vlan_add(&ds,4,&host,NULL) && !chip.vlan[300].member);
     assert(!rtl8372n_vlan_del(&ds,4,&host));
+    /* The VLAN core rejects this link without issuing an unlink. */
+    assert(!rtl8372n_port_prechangeupper(&ds,4,&link));
+    check_transparent();
+    run_upper_work(&priv.upper_recheck);
+    check_filtered_paths();
     assert(!rtl8372n_port_prechangeupper(&ds,4,&link));
     devices[4].upper=true;
+    run_upper_work(&priv.upper_recheck);
+    check_transparent();
     assert(!change(4,100,ACCESS));
     check_transparent();
     devices[4].upper=link.linking=false;
@@ -1143,8 +1233,11 @@ static void check_mxl_vlans(void)
     assert(!change(8,100,0) && !change(8,200,0));
     learning(8,true);
     check_filtered_paths();
+    link.linking=true;
+    assert(!rtl8372n_port_prechangeupper(&ds,4,&link));
+    assert(priv.upper_recheck.pending);
     rtl8372n_teardown(&ds);
-    assert(!registered);
+    assert(!registered && !priv.upper_recheck.pending);
     check_tags(false);
     puts("PASS: filtered MXL access/trunk, all C-VIDs, CPU TX, PVID, port state, protocol, upper and 128/129 matches");
 }
@@ -1238,6 +1331,7 @@ int main(void)
     check_rtl_bridge();
     reset();
     if (!CONFIG_NET_DSA_TAG_MXL862_8021Q) {
+        check_vlan_state_offload();
         assert(rtl8372n_change_tag_protocol(&ds,DSA_TAG_PROTO_MXL862_8021Q)==-EPROTONOSUPPORT);
         assert(!steps);
         check_tags(false);

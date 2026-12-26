@@ -1449,6 +1449,10 @@ msgstr ""
 msgid "Anonymous Swap"
 msgstr ""
 
+#: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:145
+msgid "Anonymous USB ext4 Mount"
+msgstr ""
+
 #: modules/luci-base/htdocs/luci-static/resources/tools/views.js:33
 #: modules/luci-base/htdocs/luci-static/resources/tools/views.js:61
 msgid "Any"
@@ -7533,6 +7537,13 @@ msgstr ""
 
 #: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:137
 msgid "Mount swap not specifically configured"
+msgstr ""
+
+#: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:146
+msgid ""
+"Mount unconfigured USB ext4 filesystems at boot. Hotplug also requires "
+"Automount Filesystem. Anonymous Mount can still mount them when this option is "
+"off."
 msgstr ""
 
 #: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:202

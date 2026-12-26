@@ -3115,36 +3115,28 @@ static ssize_t hnat_l4s_toggle_write(struct file *file,
 				     const char __user *buffer,
 				     size_t count, loff_t *data)
 {
-	char buf[8] = {0};
-	int len = count;
-	int i;
+	bool enable;
+	int i, ret;
 
-	if ((len > 8) || copy_from_user(buf, buffer, len))
-		return -EFAULT;
+	ret = kstrtobool_from_user(buffer, count, &enable);
+	if (ret)
+		return ret;
 
-	if (buf[0] == '1') {
-		pr_info("l4s is going to be enabled !\n");
-		WRITE_ONCE(l4s_toggle, 1);
-		if (hnat_priv->dual_dsa) {
-			guard(rtnl)();
-			hnat_mxl_quiesce();
-		}
-	} else if (buf[0] == '0') {
-		pr_info("l4s is going to be disabled !\n");
-		l4s_toggle = 0;
-	} else {
-		pr_err("Input fail!\n");
-	}
+	/* Keep GDMA programming serialized with DSA bypass transitions. */
+	guard(rtnl)();
+	if (enable != l4s_toggle)
+		hnat_mxl_quiesce();
+	WRITE_ONCE(l4s_toggle, enable);
 
 	for (i = 0; i < CFG_PPE_NUM; i++)
-		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG, DSCP_TRFC_ECN_EN, l4s_toggle);
+		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG, DSCP_TRFC_ECN_EN, enable);
 
 	/* Reset GDM_IG_CTRL to corresponding port */
 	set_gmac_ppe_fwd(NR_GMAC1_PORT, 1);
 	set_gmac_ppe_fwd(NR_GMAC2_PORT, 1);
 	set_gmac_ppe_fwd(NR_GMAC3_PORT, 1);
 
-	return len;
+	return count;
 }
 
 static const struct file_operations hnat_l4s_toggle_fops = {

@@ -630,22 +630,8 @@ int mtk_cfg80211_event_reconf_sm(
 	return 0;
 }
 
-BOOLEAN mtk_cfg80211_auto_ch_sel(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev,
-			       ChannelSel_Alg alg, BOOLEAN score_only)
+BOOLEAN mtk_cfg80211_acs_acquire(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev)
 {
-	AUTO_CH_CTRL *pAutoChCtrl = HcGetAutoChCtrl(pAd);
-	struct _AUTOCH_SEL_CTRL *pAutoChSelCtrl = NULL;
-
-	if (pAutoChCtrl == NULL) {
-		MTWF_PRINT("pAutoChCtrl is null!\n");
-		return FALSE;
-	}
-	pAutoChSelCtrl = &pAutoChCtrl->AutoChSelCtrl;
-	if (pAutoChSelCtrl == NULL) {
-		MTWF_PRINT("pAutoChSelCtrl is null!\n");
-		return FALSE;
-	}
-
 	if (!wifi_wdev) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR, "NULL wdev!\n");
 		return FALSE;
@@ -660,30 +646,57 @@ BOOLEAN mtk_cfg80211_auto_ch_sel(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev,
 	}
 #endif
 
-#ifdef TR181_SUPPORT
-	{
-		struct hdev_ctrl *ctrl = pAd->hdev_ctrl;
-
-		/*set ACS trigger flag to Manual trigger*/
-		if (ctrl)
-			ctrl->rdev.pRadioCtrl->ACSTriggerFlag = 2;
-	}
-#endif /*TR181_SUPPORT*/
 	/*To do ACS, need TakeChannelOpCharge first*/
 	if (!TakeChannelOpCharge(pAd, wifi_wdev, CH_OP_OWNER_ACS, TRUE)) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
 				"TakeChannelOpCharge fail for ACS!!\n");
 		return FALSE;
 	}
-	if (!AutoChSelScanStart(pAd, wifi_wdev, alg, score_only))
+	return TRUE;
+}
+
+BOOLEAN mtk_cfg80211_acs_start_locked(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev,
+				     ChannelSel_Alg alg, BOOLEAN score_only)
+{
+	AUTO_CH_CTRL *ctrl = HcGetAutoChCtrl(pAd);
+#ifdef TR181_SUPPORT
+	struct hdev_ctrl *hdev = pAd->hdev_ctrl;
+	UINT8 previous = 0;
+#endif
+
+	if (!ctrl)
 		return FALSE;
 
+#ifdef TR181_SUPPORT
+	if (hdev && hdev->rdev.pRadioCtrl) {
+		previous = hdev->rdev.pRadioCtrl->ACSTriggerFlag;
+		hdev->rdev.pRadioCtrl->ACSTriggerFlag = 2;
+	}
+#endif
+	if (!AutoChSelScanStartLocked(pAd, wifi_wdev, alg, score_only)) {
+#ifdef TR181_SUPPORT
+		if (hdev && hdev->rdev.pRadioCtrl)
+			hdev->rdev.pRadioCtrl->ACSTriggerFlag = previous;
+#endif
+		return FALSE;
+	}
 	/*record ACS execute type and time*/
-	pAutoChCtrl->AutoChSelCtrl.LatestACSTimeNode = jiffies;
-	pAutoChCtrl->AutoChSelCtrl.LatestACSType = ACS_EXECUTE_TYPE_COMMAND;
-	pAutoChSelCtrl->CmdTriggerCount++;
+	ctrl->AutoChSelCtrl.LatestACSTimeNode = jiffies;
+	ctrl->AutoChSelCtrl.LatestACSType = ACS_EXECUTE_TYPE_COMMAND;
+	ctrl->AutoChSelCtrl.CmdTriggerCount++;
 
 	return TRUE;
+}
+
+BOOLEAN mtk_cfg80211_auto_ch_sel(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev,
+			       ChannelSel_Alg alg, BOOLEAN score_only)
+{
+	if (!mtk_cfg80211_acs_acquire(pAd, wifi_wdev))
+		return FALSE;
+	if (mtk_cfg80211_acs_start_locked(pAd, wifi_wdev, alg, score_only))
+		return TRUE;
+	ReleaseChannelOpCharge(pAd, wifi_wdev, CH_OP_OWNER_ACS);
+	return FALSE;
 }
 
 #ifdef DFS_SLAVE_SUPPORT

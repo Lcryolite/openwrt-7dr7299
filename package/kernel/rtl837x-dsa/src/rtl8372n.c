@@ -2232,6 +2232,19 @@ static int rtl8372n_mxl_vlan_event(struct notifier_block *nb, unsigned long even
 	return NOTIFY_DONE;
 }
 
+/* A rejected VLAN link has no matching unlink notification. After the
+ * RTNL writer finishes, vlan_uses_dev() reflects only committed uppers.
+ */
+static void rtl8372n_mxl_upper_recheck(struct work_struct *work)
+{
+	struct rtl837x_priv *priv = container_of(work, struct rtl837x_priv, upper_recheck);
+	struct rtl8372n *chip = priv->chip_data;
+
+	guard(rtnl)();
+	if (priv->ds->vlan_filtering && !chip->mxl_filtering)
+		rtl8372n_mxl_vlan_enable(priv->ds);
+}
+
 static int rtl8372n_connect_tag_protocol(struct dsa_switch *ds, enum dsa_tag_protocol proto)
 {
 	struct rtl837x_priv *priv = ds->priv;
@@ -2243,6 +2256,7 @@ static int rtl8372n_connect_tag_protocol(struct dsa_switch *ds, enum dsa_tag_pro
 	 */
 	if (ds->setup || proto != DSA_TAG_PROTO_MXL862_8021Q)
 		return 0;
+	INIT_WORK(&priv->upper_recheck, rtl8372n_mxl_upper_recheck);
 	chip->ds = ds;
 	chip->vlan_nb.notifier_call = rtl8372n_mxl_vlan_event;
 	chip->vlan_nb.priority = INT_MIN;
@@ -2386,13 +2400,21 @@ static int rtl8372n_port_prechangeupper(struct dsa_switch *ds, int port,
 					struct netdev_notifier_changeupper_info *info)
 {
 	struct rtl837x_priv *priv = ds->priv;
+	struct rtl8372n *chip = priv->chip_data;
+	int ret;
 
 	if (priv->tag_proto != DSA_TAG_PROTO_MXL862_8021Q ||
 	    !ds->vlan_filtering || !is_vlan_dev(info->upper_dev))
 		return 0;
-	if (info->linking)
-		return rtl8372n_mxl_vlan_quiesce(ds);
-	return rtl8372n_mxl_vlan_enable(ds);
+	if (!info->linking)
+		return rtl8372n_mxl_vlan_enable(ds);
+	if (!chip->mxl_filtering)
+		return 0;
+
+	ret = rtl8372n_mxl_vlan_quiesce(ds);
+	if (!ret)
+		schedule_work(&priv->upper_recheck);
+	return ret;
 }
 
 static int rtl8372n_mxl_vlan_change(struct dsa_switch *ds, int port,
@@ -3139,6 +3161,7 @@ static void rtl8372n_teardown(struct dsa_switch *ds)
 	/* DSA also calls teardown if registration fails after setup. */
 	if (chip->ds) {
 		unregister_switchdev_blocking_notifier(&chip->vlan_nb);
+		cancel_work_sync(&priv->upper_recheck);
 		chip->ds = NULL;
 	}
 	guard(rtnl)();

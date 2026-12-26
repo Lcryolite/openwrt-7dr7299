@@ -23,6 +23,7 @@ code = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 typedef uint32_t u32;
 enum { NOTIFY_DONE, SWITCHDEV_PORT_OBJ_ADD, SWITCHDEV_PORT_OBJ_DEL, SWITCHDEV_PORT_ATTR_SET,
        SWITCHDEV_OBJ_ID_PORT_VLAN, SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING,
@@ -63,7 +64,8 @@ struct net_device {
 #define vlan_dev_real_dev(d) ((d)->real)
 #define netdev_for_each_upper_dev_rcu(d,u,i) for (i=(d)->uppers; (u=i->dev); ++i)
 #define netdev_master_upper_dev_get_rcu(d) (assert(rcu), (d)->master)
-enum { MTK_GMAC2_ID=1, MTK_GMAC3_ID=2, NR_GMAC3_PORT=15, CFG_PPE_NUM=3, UNBIND=1, BIND=2 };
+enum { MTK_GMAC2_ID=1, MTK_GMAC3_ID=2, NR_GMAC1_PORT=1, NR_GMAC2_PORT=2, NR_GMAC3_PORT=15,
+       CFG_PPE_NUM=3, UNBIND=1, BIND=2 };
 struct dsa_port;
 struct foe_entry { struct { int state, sp; } bfib1; int dp; };
 #define udib1 bfib1
@@ -72,6 +74,7 @@ static struct eth { struct net_device *netdev[3]; } eth = {{&mtk, &wan, &mxl}};
 static struct priv {
     bool dual_dsa, mxl_blocked, mxl_bound, dsa_filter_pending;
     int entry_lock, flush_count;
+    int ppe_base[CFG_PPE_NUM][1];
     u32 bind_generation, foe_etry_num;
     struct foe_entry foe_table_cpu[CFG_PPE_NUM][2];
     struct eth *eth;
@@ -124,6 +127,28 @@ code += section(header, "static inline void hnat_flush_begin(", "extern int mape
 code += section(hooks, "static void foe_clear_gmac_bind_entries(", "static void foe_clear_ethdev_bind_entries(")
 code += section(hooks, "bool hnat_mxl_device(", "static bool hnat_board_dsa_user(")
 code += section(driver, "static int hnat_netdevice_event(", "static struct notifier_block nf_hnat_netdevice_nb")
+code += r"""
+struct file;
+#define __user
+static int l4s, gmac_mask;
+#define l4s_toggle (*(ASSERT_RTNL(), &l4s))
+static int kstrtobool_from_user(const char *buf, size_t count, bool *enable)
+{
+    if (!count || (buf[0]!='0' && buf[0]!='1')) return -1;
+    *enable=buf[0]=='1';
+    return 0;
+}
+#define PPE_TB_CFG 0
+#define cr_set_field(reg,mask,value) (ASSERT_RTNL(),*(reg)=(value))
+static void set_gmac_ppe_fwd(int port, int enable)
+{
+    ASSERT_RTNL();
+    assert(enable && hnat.mxl_blocked);
+    gmac_mask |= 1 << port;
+}
+"""
+code += section((hnat / "hnat_debugfs.c").read_text(), "static ssize_t hnat_l4s_toggle_write(",
+                "static const struct file_operations hnat_l4s_toggle_fops")
 code += r"""
 static int commit(struct foe_entry *foe, u32 generation, bool download)
 {
@@ -286,6 +311,14 @@ int main(void)
     finish();
     assert(hnat_netdevice_event(NULL,NETDEV_GOING_DOWN,&wan) == 11);
     finish();
+    for (int enable=1; enable>=0; --enable) {
+        rtnl=gmac_mask=0;
+        assert(hnat_l4s_toggle_write(NULL,enable ? "1" : "0",1,NULL)==1);
+        assert(!rtnl && l4s==enable && gmac_mask==((1<<1)|(1<<2)|(1<<15)));
+        for (int i=0; i<CFG_PPE_NUM; i++) assert(*hnat.ppe_base[i]==enable);
+        rtnl=1;
+        finish();
+    }
     assert(hnat_netdevice_event(NULL,NETDEV_UNREGISTER,&mxl) == 11);
     hnat_mxl_stop();
     assert(!hnat_mxl_work.pending);

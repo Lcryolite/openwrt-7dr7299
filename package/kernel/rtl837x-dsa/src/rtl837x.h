@@ -9,6 +9,7 @@
 #include <linux/regmap.h>
 #include <linux/debugfs.h>
 #include <linux/dsa/8021q.h>
+#include <linux/workqueue.h>
 #include <net/dsa.h>
 
 #include "rtl8373_reg_definition.h"
@@ -98,6 +99,7 @@ struct rtl837x_priv {
 	struct mutex		map_8224_lock;
 	int			mdio_addr;
 	enum dsa_tag_protocol tag_proto;
+	struct work_struct upper_recheck;
 
 	struct dentry *debugfs_parent;
 

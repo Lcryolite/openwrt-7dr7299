@@ -110,6 +110,19 @@ with tempfile.TemporaryDirectory() as tmp:
 
         for rows, later in (([up, up], [up]), ([down], [down, down])):
             assert all(row.endswith(" 0 0 0 0") for row in decode(rows, later, "ports"))
+
+        # A duplicate bridge slot in either sample invalidates only that slot.
+        bridge = flow(ipv6=True)[1].replace("ppe=1", "ppe=0").replace("0x22d04200", "0x22904100")
+        other = bridge.replace("index=123", "index=124").replace("3076", "3077")
+        clean = [bridge, other]
+        assert "GDMA1 GDMA3 lan3 20 2000" in decode(clean, mode="cross")
+        for duplicate in (bridge, bridge.replace("state=BIND", "state=UNBIND"),
+                          bridge.replace("ppe=0", "ppe=2|ppe=0")):
+            for initial, final in ((clean + [duplicate], clean), (clean, clean + [duplicate]),
+                                   (clean, [duplicate] + clean)):
+                rows = decode(initial, final, "cross")
+                assert "GDMA1 GDMA3 lan3 0 0" in rows and "GDMA1 GDMA3 lan4 20 2000" in rows, rows
+
         truncated = down.removesuffix("|dscp=0")
         assert not decode([up, truncated])
         assert not decode([truncated], mode="downloads")

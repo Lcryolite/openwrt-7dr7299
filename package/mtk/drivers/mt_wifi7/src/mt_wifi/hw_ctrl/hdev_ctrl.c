@@ -324,7 +324,7 @@ hc_radio_res_request(struct wifi_dev *wdev, struct radio_res *res)
 #endif
 
 	if (wlan_operate_get_state(wdev) == WLAN_OPER_STATE_INVALID)
-		return TRUE;
+		return res->reason != REASON_NORMAL_SCAN;
 
 	mac_bss = (struct mtk_mac_bss *)wdev->pHObj;
 	if (!mac_bss) {
@@ -1682,8 +1682,7 @@ UCHAR hc_reset_radio(struct _RTMP_ADAPTER *ad)
 	freq.prim_ch = mac_phy->chan;
 	freq.cen_ch_1 = mac_phy->cen_chan;
 	freq.cen_ch_2 = mac_phy->chan2;
-	AsicSwitchChannel(ad, hc_get_hw_band_idx(ad), &freq, FALSE);
-	return TRUE;
+	return AsicSwitchChannel(ad, hc_get_hw_band_idx(ad), &freq, FALSE) == NDIS_STATUS_SUCCESS;
 }
 
 /*

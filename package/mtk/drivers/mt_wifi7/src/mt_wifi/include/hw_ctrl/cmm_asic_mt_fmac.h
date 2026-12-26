@@ -40,7 +40,7 @@ struct _RX_BLK;
 struct _BSS_INFO_ARGUMENT_T;
 
 VOID mtf_wrap_protinfo_in_bssinfo(struct _RTMP_ADAPTER *ad, VOID *cookie);
-VOID MtfAsicSwitchChannel(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg);
+INT32 MtfAsicSwitchChannel(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg);
 INT MtfAsicSetRxFilter(struct _RTMP_ADAPTER *pAd, MT_RX_FILTER_CTRL_T RxFilter);
 INT MtfAsicSetGPTimer(struct _RTMP_ADAPTER *pAd, BOOLEAN enable, UINT32 timeout);
 #ifndef WIFI_UNIFIED_COMMAND

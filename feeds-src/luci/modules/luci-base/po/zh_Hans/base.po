@@ -1508,6 +1508,10 @@ msgstr "自动挂载未配置的磁盘分区"
 msgid "Anonymous Swap"
 msgstr "自动挂载未配置的 Swap 分区"
 
+#: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:145
+msgid "Anonymous USB ext4 Mount"
+msgstr "自动挂载未配置的 USB ext4 分区"
+
 #: modules/luci-base/htdocs/luci-static/resources/tools/views.js:33
 #: modules/luci-base/htdocs/luci-static/resources/tools/views.js:61
 msgid "Any"
@@ -7754,6 +7758,15 @@ msgstr "挂载点"
 #: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:137
 msgid "Mount swap not specifically configured"
 msgstr "自动挂载未专门配置的 swap 分区"
+
+#: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:146
+msgid ""
+"Mount unconfigured USB ext4 filesystems at boot. Hotplug also requires "
+"Automount Filesystem. Anonymous Mount can still mount them when this option is "
+"off."
+msgstr ""
+"启动时自动挂载未配置的 USB ext4 分区。若要在热插拔时挂载，还需启用“自动挂载磁盘”。"
+"关闭此选项后，“自动挂载未配置的磁盘分区”仍可挂载这些分区。"
 
 #: modules/luci-mod-system/htdocs/luci-static/resources/view/system/mounts.js:202
 msgid "Mounted file systems"

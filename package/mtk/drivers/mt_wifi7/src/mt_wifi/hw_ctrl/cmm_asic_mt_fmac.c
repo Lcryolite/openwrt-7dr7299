@@ -98,17 +98,18 @@ VOID asic_wrap_protinfo_in_bssinfo(struct _RTMP_ADAPTER *ad, VOID *cookie)
  *
  * ==========================================================================
  */
-VOID MtfAsicSwitchChannel(RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
+INT32 MtfAsicSwitchChannel(RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 {
 	/* TODO: Need to fix */
 	/* TODO: shiang-usw, unify the ops */
 	struct _RTMP_CHIP_OP *ops = hc_get_chip_ops(pAd->hdev_ctrl);
 
-	if (ops->ChipSwitchChannel)
-		ops->ChipSwitchChannel(pAd, SwChCfg);
-	else
-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
-			"For this chip, no specified channel switch function!\n");
+	if (ops && ops->ChipSwitchChannel)
+		return ops->ChipSwitchChannel(pAd, SwChCfg);
+
+	MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
+		"For this chip, no specified channel switch function!\n");
+	return NDIS_STATUS_FAILURE;
 }
 
 static VOID RxFilterCfg2Row(UINT32 FilterMask, UINT32 *RowFilterMask)

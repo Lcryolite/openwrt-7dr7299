@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Run at the source root. Include file names so added and removed patches change the list.
 export LC_ALL=C
-find package/libs/{libpcap,mbedtls,openssl,uclient,ustream-ssl,zlib} \
-  package/network/ipv6/odhcp6c package/network/services/{dnsmasq,dropbear,odhcpd,uhttpd} \
+find package/firmware/linux-firmware/{Makefile,mediatek.mk,misc.mk} \
+  package/libs/{libpcap,mbedtls,openssl,uclient,ustream-ssl,zlib} \
+  package/network/ipv6/odhcp6c package/network/services/{dnsmasq,dropbear,odhcpd,ppp,uhttpd} \
   package/system/{apk,ca-certificates,procd} package/utils/{busybox,ucode} \
   package/base-files/files/{sbin/sysupgrade,etc/uci-defaults/11_network-migrate-bridges} \
   package/kernel/mac80211/patches/build/310-backports-handle-sk_requests_wifi_status-upstream-backport.patch \

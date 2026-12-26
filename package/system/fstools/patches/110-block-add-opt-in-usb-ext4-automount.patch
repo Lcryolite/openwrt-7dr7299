@@ -145,7 +145,7 @@
  
  	return 0;
  }
-@@ -1080,8 +1101,30 @@
+@@ -1080,8 +1101,64 @@
  	return err;
  }
  
@@ -170,13 +170,47 @@
 +	return ret == GLOB_NOMATCH;
 +}
 +
++/* musl 1.2.5 exposes statx but omits this Linux mount attribute. */
++#ifndef STATX_ATTR_MOUNT_ROOT
++#define STATX_ATTR_MOUNT_ROOT 0x00002000
++#endif
++
++static bool usb_ext4_target_available(const char *target)
++{
++	struct statx st = { 0 };
++	struct stat reserved;
++	struct mount *m;
++
++	if (statx(AT_FDCWD, target, AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW,
++		  STATX_TYPE | STATX_INO, &st) || !S_ISDIR(st.stx_mode) ||
++	    !(st.stx_mask & STATX_INO) ||
++	    !(st.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT) ||
++	    (st.stx_attributes & STATX_ATTR_MOUNT_ROOT))
++		return false;
++
++	/* Reserve configured directories even when the matching disk is absent.
++	 * Compare inodes so aliases and trailing slashes also match.
++	 */
++	vlist_for_each_element(&mounts, m, node) {
++		if (m->type != TYPE_MOUNT || !m->target)
++			continue;
++		if (!strcmp(m->target, target))
++			return false;
++		if (!stat(m->target, &reserved) &&
++		    reserved.st_dev == makedev(st.stx_dev_major, st.stx_dev_minor) &&
++		    reserved.st_ino == st.stx_ino)
++			return false;
++	}
++	return true;
++}
++
  static int mount_device(struct probe_info *pr, int type)
  {
 +	struct mount usb_ext4 = { .type = TYPE_MOUNT, .flags = MS_NODEV | MS_NOSUID };
  	struct mount *m;
  	struct stat st;
  	char *_target = NULL;
-@@ -1122,6 +1165,12 @@
+@@ -1122,6 +1199,12 @@
  
  	if (type == TYPE_HOTPLUG)
  		blockd_notify("hotplug", device, m, pr);
@@ -189,3 +223,19 @@
  
  	/* Check if device should be mounted & set the target directory */
  	if (m) {
+@@ -1171,8 +1254,14 @@
+ 		check_filesystem(pr);
+ 
+ 	mkdir_p(target, 0755);
+-	if (!lstat(target, &st) && S_ISLNK(st.st_mode))
++	if (m == &usb_ext4) {
++		if (!usb_ext4_target_available(target)) {
++			ULOG_WARN("Skipping unavailable USB mount point %s\n", target);
++			free(_target);
++			return 0;
++		}
++	} else if (!lstat(target, &st) && S_ISLNK(st.st_mode))
+ 		unlink(target);
+ 
+ 	err = handle_mount(pr->dev, target, pr->type, m);
+ 	if (err) {

@@ -214,6 +214,13 @@ VOID AutoChSelScanTimeoutAction(
 BOOLEAN AutoChSelScanStart(RTMP_ADAPTER *pAd, struct wifi_dev *pwdev,
 			   ChannelSel_Alg alg, BOOLEAN score_only);
 
+/* Locked start helpers leave CH_OP_OWNER_ACS with the caller on failure. */
+BOOLEAN AutoChSelScanStartLocked(RTMP_ADAPTER *pAd, struct wifi_dev *pwdev,
+				 ChannelSel_Alg alg, BOOLEAN score_only);
+BOOLEAN mtk_cfg80211_acs_acquire(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev);
+BOOLEAN mtk_cfg80211_acs_start_locked(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev,
+				     ChannelSel_Alg alg, BOOLEAN score_only);
+
 BOOLEAN mtk_cfg80211_auto_ch_sel(PRTMP_ADAPTER pAd, struct wifi_dev *wifi_wdev,
 			       ChannelSel_Alg alg, BOOLEAN score_only);
 

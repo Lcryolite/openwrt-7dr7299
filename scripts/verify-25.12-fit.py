@@ -14,8 +14,12 @@ import libfdt
 EM_AARCH64 = 183
 drivers = ("rtl8372n_dsa", "mtkhnat", "mtk_warp", "mtk_wed", "mtk_pci",
            "mtk_hwifi", "mt7992", "connac_if", "mt_wifi")
-payloads = ["bin/busybox", "usr/bin/apk", "usr/sbin/dnsmasq", "usr/sbin/bridge"]
-payloads += [f"lib/modules/6.12.123/{name}.ko" for name in drivers]
+elf_payloads = ["bin/busybox", "usr/bin/apk", "usr/sbin/dnsmasq", "usr/sbin/bridge",
+                "usr/sbin/pppd", "usr/lib/pppd/2.5.5/pppoe.so"]
+elf_payloads += [f"lib/modules/6.12.123/{name}.ko" for name in drivers]
+firmware = [f"lib/firmware/mediatek/mt7988/mt7988_wo_{idx}.bin" for idx in range(2)]
+firmware += [f"lib/firmware/inside-secure/eip197_minifw/{name}.bin" for name in ("ifpp", "ipue")]
+warp_firmware = [f"lib/firmware/7988_WOCPU{idx}_RAM_CODE_release.bin" for idx in range(3)]
 
 
 def verify_wo(path, offset, dtb):
@@ -31,11 +35,10 @@ def verify_wo(path, offset, dtb):
         return struct.unpack(">QQ", tree.getprop(node, "reg"))
 
     shared = region("wo_data", "wocpu_data")
-    for idx in range(3):
+    for idx, name in enumerate(warp_firmware):
         emi = region(f"wo_emi{idx}", f"wocpu{idx}_emi")
         ilm = region(f"wo_ilm{idx}", f"wocpu{idx}_ilm")
         areas = dict((emi, ilm, shared))
-        name = f"lib/firmware/7988_WOCPU{idx}_RAM_CODE_release.bin"
         fw = subprocess.check_output(["unsquashfs", "-cat", "-o", str(offset), path, name])
         # The v3 trailer contains 40 bytes per region and a 36-byte footer.
         count = fw[-34] if len(fw) >= 36 else 0
@@ -108,7 +111,7 @@ def verify(path, recovery):
                 sys.exit(f"Missing {pattern}")
             check_build_path(pattern, binary)
 
-    for payload in payloads:
+    for payload in elf_payloads + firmware + warp_firmware:
         if recovery:
             binary = subprocess.check_output(
                 ["cpio", "-i", "--quiet", "--to-stdout", payload, "./" + payload], input=ramdisk)
@@ -116,7 +119,8 @@ def verify(path, recovery):
             binary = subprocess.check_output(["unsquashfs", "-cat", "-o", root_offset, path, payload])
         if not binary:
             sys.exit(f"{path}: missing {payload}")
-        if not binary.startswith(b"\x7fELF\x02\x01") or binary[18:20] != struct.pack("<H", EM_AARCH64):
+        if payload in elf_payloads and (not binary.startswith(b"\x7fELF\x02\x01") or
+                                        binary[18:20] != struct.pack("<H", EM_AARCH64)):
             sys.exit(f"{path}: expected an AArch64 ELF in {payload}")
         check_build_path(payload, binary)
         digests[payload] = hashlib.sha256(binary).digest()

@@ -3494,6 +3494,8 @@ define Device/tplink_tl-7dr7299-v1
   DEVICE_DTS_LOADADDR := 0x47f00000
   KERNEL_LOADADDR := 0x48000000
   DEVICE_PACKAGES += kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp kmod-usb3 mt7988-wo-firmware
+  DEVICE_COMPAT_VERSION := 1.1
+  DEVICE_COMPAT_MESSAGE := LAN3-LAN6 and SFP now use individual DSA ports. Upgrade without keeping settings.
   ARTIFACTS :=
 endef
 TARGET_DEVICES += tplink_tl-7dr7299-v1

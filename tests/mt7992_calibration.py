@@ -48,7 +48,7 @@ typedef uint8_t UINT8, UINT_8, UCHAR, *PUCHAR;
 typedef uint16_t UINT16, USHORT;
 typedef uint32_t UINT32, UINT_32;
 typedef uint64_t UINT64;
-typedef int INT, NDIS_STATUS;
+typedef int INT, INT32, NDIS_STATUS;
 typedef bool BOOLEAN;
 typedef void VOID;
 enum { NDIS_STATUS_SUCCESS, NDIS_STATUS_FAILURE, NDIS_STATUS_INVALID_DATA, NDIS_STATUS_RESOURCES };
@@ -58,7 +58,7 @@ enum { BW_20, BW_40, BW_80, BW_160 };
 enum { TX_DPD_FLATNESS_CAL, TX_DPD_FLATNESS_CAL_A5, TX_DPD_FLATNESS_CAL_A6,
        TX_DPD_FLATNESS_CAL_A5_MEM, TX_DPD_FLATNESS_CAL_A6_MEM };
 enum { E2P_FLASH_MODE = 2, E2P_BIN_MODE = 4, E2P_SRC_FROM_FLASH = 2 };
-typedef struct { int CentralChannel, Bw, Channel_Band; } MT_SWITCH_CHANNEL_CFG;
+typedef struct { int CentralChannel, Bw, Channel_Band, bScan, BandIdx; } MT_SWITCH_CHANNEL_CFG;
 typedef struct { int e2pCurMode, e2pSource; } EEPROM_CONTROL;
 """
 code += f'#define IMAGE_SIZE {size}\n'
@@ -76,7 +76,11 @@ typedef struct _RTMP_CHIP_OP {
     bool (*eeread)(PRTMP_ADAPTER, UINT32, UINT16 *);
     bool (*eeread_range)(PRTMP_ADAPTER, UINT32, UINT32, PUCHAR);
 } RTMP_CHIP_OP;
-struct _RTMP_CHIP_CAP { struct _prek_ee_info prek_ee_info; int ee_inited; UINT32 EFUSE_BUFFER_CONTENT_SIZE; };
+typedef struct _RTMP_CHIP_CAP {
+    struct _prek_ee_info prek_ee_info;
+    int ee_inited, channelbw, uni_cmd_support;
+    UINT32 EFUSE_BUFFER_CONTENT_SIZE;
+} RTMP_CHIP_CAP;
 struct physical_device {
     RTMP_CHIP_OP *chip_op;
     EEPROM_CONTROL ctrl;
@@ -87,6 +91,7 @@ struct physical_device {
 struct _RTMP_ADAPTER {
     struct physical_device *physical_dev, *hdev_ctrl;
     int ChipID, bRandomMac, BandSel;
+    struct { int Channel; } LatchRfRegs;
     struct loc_bias_table ftm_bias_tbl;
 };
 
@@ -132,7 +137,20 @@ code += function(eeprom, 'INT rtmp_read_eeprom_for_cal')
 code += function(ftm, 'VOID FtmInitBiasTable')
 code += function(chip, 'static void mt7992_dpd_layout')
 code += function(chip, 'void mt7992_prek_preinit')
-code += function(chip, 'void mt7992_apply_dpd_flatness_data')
+code += function(chip, 'static INT32 mt7992_apply_dpd_flatness_data')
+code += r"""
+#define WIFI_UNIFIED_COMMAND
+#define RecordTimeNode(...) ((void)0)
+static struct Channel_Ops_Time { int unused; } timing;
+#define hc_get_channel_op_time(ctrl) (&timing)
+static int channel_ret, path_ret, channels, paths, edcca;
+#define UniCmdChannelSwitch(ad, cfg) (assert((ad)->hdev_ctrl->cap.uni_cmd_support), channels++, channel_ret)
+#define UniCmdSetTxRxPath(ad, cfg) (assert((ad)->hdev_ctrl->cap.uni_cmd_support), paths++, path_ret)
+#define MtCmdChannelSwitch(ad, cfg) (assert(!(ad)->hdev_ctrl->cap.uni_cmd_support), channels++, channel_ret)
+#define MtCmdSetTxRxPath(ad, cfg) (assert(!(ad)->hdev_ctrl->cap.uni_cmd_support), paths++, path_ret)
+#define EDCCAInit(ad, band) edcca++
+"""
+code += function(chip, 'static INT32 switch_channel')
 code += 'static void init_cap(struct _RTMP_CHIP_CAP *chip_cap) {\n'
 code += between(chip, 'chip_cap->EFUSE_BUFFER_CONTENT_SIZE = ', 'chip_cap->efuse_free_block_ver')
 code += between(chip, 'chip_cap->prek_ee_info.info_size = 0x10;', '#endif')
@@ -169,20 +187,48 @@ int main(void) {
         assert(info->dpd_flash_offset_a5_begin == (ext ? 91 : 21) * 1024);
         ad.BandSel = BAND_SELECT_2G;
         chunks = 0;
-        mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){13, BW_20, 0});
+        assert(!mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){13, BW_20, 0}));
         assert(chunks == 7 && first == (ext ? 12 : 2) * 7168);
         ad.BandSel = BAND_SELECT_5G;
         chunks = 0;
-        mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){163, BW_160, 1});
+        assert(!mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){163, BW_160, 1}));
         assert(chunks == 18 && first + 18 * 1024 == info->dpd_flash_offset_a6_begin);
         chunks = 0; image_size = info->dpd_flash_offset + info->dpd_flash_offset_a6_begin - 1;
-        mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){163, BW_160, 1});
+        assert(mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){163, BW_160, 1}) == NDIS_STATUS_INVALID_DATA);
         assert(!chunks);
         image_size = IMAGE_SIZE;
     }
-    dpd_failure = 1;
-    mt7992_apply_dpd_flatness_data(&ad, (MT_SWITCH_CHANNEL_CFG){36, BW_20, 1});
-    assert(chunks == 1);
+    dpd_failure = -5;
+    assert(switch_channel(&ad, (MT_SWITCH_CHANNEL_CFG){36, BW_20, 1}) == dpd_failure);
+    assert(chunks == 1 && !channels && !paths && !edcca);
+
+    ad.BandSel = BAND_SELECT_2G;
+    assert(switch_channel(&ad, (MT_SWITCH_CHANNEL_CFG){0}) == NDIS_STATUS_INVALID_DATA);
+    assert(chunks == 1 && !channels && !paths && !edcca);
+
+    /* Channel 14 requires no DPD transfer, even when a transfer would fail. */
+    for (int uni = 0; uni <= 1; ++uni) {
+        MT_SWITCH_CHANNEL_CFG cfg = {14, BW_20, 0, 1};
+        dev.cap.uni_cmd_support = uni;
+        ad.LatchRfRegs.Channel = 6;
+        dev.cap.channelbw = BW_40;
+        channels = paths = edcca = chunks = 0;
+        channel_ret = NDIS_STATUS_RESOURCES;
+        assert(switch_channel(&ad, cfg) == channel_ret);
+        assert(channels == 1 && !paths && !edcca);
+        assert(ad.LatchRfRegs.Channel == 6 && dev.cap.channelbw == BW_40);
+        channel_ret = 0;
+        path_ret = -5;
+        assert(switch_channel(&ad, cfg) == path_ret);
+        assert(channels == 2 && paths == 1 && !edcca);
+        assert(ad.LatchRfRegs.Channel == 6 && dev.cap.channelbw == BW_40);
+        path_ret = 0;
+        assert(!switch_channel(&ad, cfg));
+        assert(channels == 3 && paths == 2 && !edcca && !chunks);
+        assert(ad.LatchRfRegs.Channel == 14 && dev.cap.channelbw == BW_20);
+        cfg.bScan = 0;
+        assert(!switch_channel(&ad, cfg) && edcca == 1 && !chunks);
+    }
     UINT8 *p = image + FTM_BIAS_OFFSET;
     struct loc_bias_table *table = &ad.ftm_bias_tbl;
     assert(sizeof(*table) == 336 && FTM_BIAS_OFFSET + sizeof(*table) <= IMAGE_SIZE);
@@ -204,7 +250,7 @@ int main(void) {
     UINT8 pair[2];
     assert(ops.eeread_range(&ad, UINT32_MAX, 2, pair) && pair[0] == 255 && pair[1] == 255);
     assert(!ops.eeread_range(&ad, 0, 2, pair));
-    puts("MT7992 Factory, calibration uploads, both DPD layouts and FTM bounds passed.");
+    puts("MT7992 Factory, calibration uploads, both DPD layouts, channel failures and FTM bounds passed.");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

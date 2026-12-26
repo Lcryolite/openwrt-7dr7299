@@ -18,6 +18,7 @@ case "$(board_name)" in
 	bananapi,bpi-r4-2g5|\
 	bananapi,bpi-r4-poe|\
 	routerich,ax3000|\
+	tplink,tl-7dr7299-v1|\
 	zbtlink,zbt-z8102ax-v2)
 		ucidef_set_compat_version "1.1"
 		;;

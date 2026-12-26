@@ -1301,45 +1301,63 @@ hwifi_set_chan(struct wifi_dev *wdev, struct radio_res *res)
 	struct mtk_mac_phy *mac_phy = mac_bss->mac_phy;
 	struct mtk_mac_dev *mac_dev = pad_to_mac_dev(wdev->sys_handle);
 	struct freq_oper *oper = res->oper;
-	uint8_t scan = (res->reason == REASON_NORMAL_SCAN) ? TRUE:FALSE;
+	struct mtk_mac_phy next = {
+		.chan = oper->prim_ch,
+		.chan2 = oper->cen_ch_2,
+		.cen_chan = oper->cen_ch_1,
+		.bw = oper->bw,
+		.ext_cha = oper->ext_cha,
+		.reason = res->reason,
+		.prim_freq = oper->prim_freq,
+		.cen_freq = oper->center_freq1,
+	};
+	bool scan = res->reason == REASON_NORMAL_SCAN;
 	int ret;
 #if defined(ANTENNA_CONTROL_SUPPORT) || defined(ZERO_PKT_LOSS_SUPPORT)
 	struct _RTMP_ADAPTER *ad = wdev->sys_handle;
 #endif
 
-	OS_SEM_LOCK(&mac_phy->lock);
-	/*update to mac_phy*/
-	mac_phy->chan = oper->prim_ch;
-	mac_phy->chan2 = oper->cen_ch_2;
 #ifdef DOT11_EHT_BE
 	if (oper->bw == BW_320)
-		mac_phy->cen_chan = oper->eht_cen_ch;
-	else
+		next.cen_chan = oper->eht_cen_ch;
 #endif
-		mac_phy->cen_chan = oper->cen_ch_1;
-	mac_phy->bw = oper->bw;
-	mac_phy->ext_cha = oper->ext_cha;
-	mac_phy->reason = res->reason;
-	mac_phy->prim_freq = oper->prim_freq;
-	mac_phy->cen_freq = oper->center_freq1;
-	ret = mac_dev->ops->config_phy(&mac_dev->hw, mac_phy);
+	/* Keep the last confirmed channel visible while waiting for firmware. */
+	OS_SEM_LOCK(&mac_phy->lock);
+	if (mac_phy->reason == REASON_SWITCHING)
+		goto err;
+	ret = mac_dev->ops->config_phy(&mac_dev->hw, &next);
 	if (ret)
 		goto err;
+	mac_phy->reason = REASON_SWITCHING;
 	OS_SEM_UNLOCK(&mac_phy->lock);
-	rcUpdatePhyMode(&hdev_ctrl->rdev, wdev->PhyMode);
 #ifdef ZERO_PKT_LOSS_SUPPORT
 	ad->chan_switch_time[7] = jiffies_to_msecs(jiffies);
 	/*before update channel suspend tx*/
 	HcSuspendMSDUTx(wdev->sys_handle);
 	ad->chan_switch_time[8] = jiffies_to_msecs(jiffies);
 #endif /*ZERO_PKT_LOSS_SUPPORT*/
-	AsicSwitchChannel(wdev->sys_handle, mac_bss->band_idx, oper, scan);
+	ret = AsicSwitchChannel(wdev->sys_handle, mac_bss->band_idx, oper, scan);
 #ifdef ZERO_PKT_LOSS_SUPPORT
 	/*after update channel resum tx*/
 	HcUpdateMSDUTxAllow(wdev->sys_handle);
 	ad->chan_switch_time[13] = jiffies_to_msecs(jiffies);
 #endif /*ZERO_PKT_LOSS_SUPPORT*/
 	OS_SEM_LOCK(&mac_phy->lock);
+	if (ret) {
+		/* A failed path setup can leave the radio partially switched. */
+		mac_phy->reason = REASON_SWITCH_FAILED;
+		goto err;
+	}
+
+	rcUpdatePhyMode(&hdev_ctrl->rdev, wdev->PhyMode);
+	mac_phy->chan = next.chan;
+	mac_phy->chan2 = next.chan2;
+	mac_phy->cen_chan = next.cen_chan;
+	mac_phy->bw = next.bw;
+	mac_phy->ext_cha = next.ext_cha;
+	mac_phy->reason = next.reason;
+	mac_phy->prim_freq = next.prim_freq;
+	mac_phy->cen_freq = next.cen_freq;
 #ifdef ANTENNA_CONTROL_SUPPORT
 	if (ad->bAntennaSetAPEnable)
 		mac_phy->rx_stream = ad->RxStream;
@@ -1348,7 +1366,7 @@ hwifi_set_chan(struct wifi_dev *wdev, struct radio_res *res)
 	return true;
 err:
 	OS_SEM_UNLOCK(&mac_phy->lock);
-	return 0;
+	return false;
 }
 
 static void
@@ -1442,6 +1460,26 @@ mcu_dest_trans(u16 mac_dest, u8 *dest)
 	return 0;
 }
 
+#ifdef WIFI_UNIFIED_COMMAND
+static int hwifi_mcu_timeout(const struct _CMD_ATTRIBUTE *attr)
+{
+	switch (attr->type) {
+	case UNI_CMD_ID_EFUSE_CONTROL:
+		/* HIF takes seconds per response, command attributes use milliseconds. */
+		if (IS_CMD_ATTR_UNI_CMD(*attr) && attr->ctrl.wait_ms_time)
+			return DIV_ROUND_UP(attr->ctrl.wait_ms_time, 1000);
+		fallthrough;
+	case UNI_CMD_ID_BF:
+	case UNI_CMD_ID_TESTMODE_CTRL:
+		return MCU_CMD_SPECIAL_TIMEOUT;
+	case UNI_CMD_ID_EEPROM_CONTROL:
+		return MCU_CMD_EEPROM_TIMEOUT;
+	default:
+		return MCU_CMD_TIMEOUT;
+	}
+}
+#endif /* WIFI_UNIFIED_COMMAND */
+
 static int
 hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
 {
@@ -1491,12 +1529,7 @@ hwifi_mcu_tx(struct _RTMP_ADAPTER *ad, struct cmd_msg *msg)
 	}
 
 #ifdef WIFI_UNIFIED_COMMAND
-	if ((mcu_msg.cmd == UNI_CMD_ID_EFUSE_CONTROL) || (mcu_msg.cmd == UNI_CMD_ID_BF) || (mcu_msg.cmd == UNI_CMD_ID_TESTMODE_CTRL))
-		mcu_msg.timeout = MCU_CMD_SPECIAL_TIMEOUT;
-	else if (mcu_msg.cmd == UNI_CMD_ID_EEPROM_CONTROL)
-		mcu_msg.timeout = MCU_CMD_EEPROM_TIMEOUT;
-	else
-		mcu_msg.timeout = MCU_CMD_TIMEOUT;
+	mcu_msg.timeout = hwifi_mcu_timeout(attr);
 #endif /* WIFI_UNIFIED_COMMAND */
 
 	mcu_msg.rx_data = buf;

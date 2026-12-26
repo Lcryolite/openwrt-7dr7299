@@ -3229,11 +3229,29 @@ static bool hnat_mxl_download(struct sk_buff *skb, const struct net_device *out,
 	}
 
 	if (hdr->h_proto == htons(ETH_P_IP) && IS_IPV4_HNAPT(entry)) {
+		const struct nf_conntrack_tuple *tuple;
+		const struct hnat_ipv4_hnapt *ip = &key->ipv4_hnapt;
 		const struct iphdr *iph = ip_hdr(skb);
+		enum ip_conntrack_info ctinfo;
+		const struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
 
-		if (iph->ihl != 5 || !hnat_dsa_bridge_l4(skb, iph->protocol,
+		if (!ct || !nf_ct_is_confirmed(ct) || nf_ct_is_dying(ct) ||
+		    nf_ct_is_template(ct) || iph->ihl != 5 ||
+		    !hnat_dsa_bridge_l4(skb, iph->protocol,
 				skb_network_offset(skb) + sizeof(*iph),
 				ntohs(iph->tot_len) - sizeof(*iph)))
+			return false;
+
+		/* The slot may already have aged and been reused before the
+		 * egress snapshot. Match the packet's pre-NAT tuple in its
+		 * actual direction, including replies to outbound connections.
+		 */
+		tuple = nf_ct_tuple(ct, CTINFO2DIR(ctinfo));
+		if (tuple->src.l3num != AF_INET || tuple->dst.protonum != iph->protocol ||
+		    key->udib1.udp != (iph->protocol == IPPROTO_UDP) ||
+		    ntohl(tuple->src.u3.ip) != ip->sip || ntohl(tuple->dst.u3.ip) != ip->dip ||
+		    ntohs(tuple->src.u.all) != ip->sport || ntohs(tuple->dst.u.all) != ip->dport ||
+		    !hnat_flow_entry_match(key, entry))
 			return false;
 	} else if (hdr->h_proto == htons(ETH_P_IPV6) && IS_IPV6_5T_ROUTE(entry)) {
 		const struct ipv6hdr *ip6h = ipv6_hdr(skb);

@@ -12,9 +12,12 @@ defaults = root / "target/linux/mediatek/filogic/base-files/etc/uci-defaults/09-
 
 added = "\n".join(line[1:] for line in patch.read_text().splitlines() if line.startswith("+"))
 start = added.index("static bool is_usb_ext4(")
-function = added[start:added.index("\n}", start) + 2]
+target = added.index("static bool usb_ext4_target_available(", start)
+functions = added[start:added.index("\n}", target) + 2]
 test = """
+#define _GNU_SOURCE
 #include <assert.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <glob.h>
 #include <limits.h>
@@ -22,7 +25,14 @@ test = """
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-""" + function.replace('"/sys/class/block/', '"sys/class/block/') + """
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+enum { TYPE_MOUNT, TYPE_SWAP };
+static struct mount { int type; const char *target; } mounts = { TYPE_MOUNT, "mnt/sda1/" };
+#define vlist_for_each_element(tree, m, node) for ((m) = (tree); (m); (m) = NULL)
+""" + functions.replace('"/sys/class/block/', '"sys/class/block/') + """
 int main(void)
 {
     assert(is_usb_ext4("sda", "ext4"));
@@ -34,6 +44,23 @@ int main(void)
     assert(!is_usb_ext4("sdc", "ext4")); /* SATA */
     assert(!is_usb_ext4("mmcblk0", "ext4"));
     assert(!is_usb_ext4("sdz", "ext4")); /* Removed device */
+
+    assert(!mkdir("mnt", 0755));
+    assert(!mkdir("mnt/sda1", 0755));
+    assert(!mkdir("mnt/sdb1", 0755));
+    assert(!usb_ext4_target_available("mnt/sda1")); /* Configured disk absent. */
+    assert(usb_ext4_target_available("mnt/sdb1"));
+    mounts.target = "mnt/sda1";
+    assert(!usb_ext4_target_available("mnt/sda1"));
+    assert(!mkdir("mnt/sda10", 0755));
+    assert(usb_ext4_target_available("mnt/sda10"));
+    assert(!symlink("sda1", "mnt/alias"));
+    mounts.target = "mnt/alias";
+    assert(!usb_ext4_target_available("mnt/sda1"));
+    mounts.target = NULL;
+    assert(usb_ext4_target_available("mnt/sda1"));
+    assert(!usb_ext4_target_available("mnt/alias"));
+    assert(!usb_ext4_target_available("/proc")); /* Already mounted. */
 }
 """
 
@@ -77,4 +104,4 @@ with tempfile.TemporaryDirectory() as tmp:
         initialize()
         assert fstab.read_text() == saved
 
-print("PASS: USB ext4 selection, partitioned disks and board-specific fstab initialization")
+print("PASS: USB ext4 selection, partitioned disks, mount targets and board-specific fstab initialization")

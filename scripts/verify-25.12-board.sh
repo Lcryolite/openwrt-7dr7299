@@ -164,7 +164,7 @@ case "$tag" in
 esac
 kernel_version=6.12.123
 kernel_config=$source_dir/build_dir/target-aarch64_cortex-a53_musl/linux-mediatek_filogic/linux-$kernel_version/.config
-for symbol in MEDIATEK_NETSYS_V3 BRIDGE_VLAN_FILTERING NET_DSA_TAG_MTK "NET_DSA_TAG_${tag^^}" DEBUG_FS; do
+for symbol in MEDIATEK_NETSYS_V3 BRIDGE_VLAN_FILTERING NET_DSA_TAG_MTK "NET_DSA_TAG_${tag^^}" DEBUG_FS LEDS_TRIGGER_NETDEV; do
   grep -Fx "CONFIG_$symbol=y" "$kernel_config"
 done
 grep -Fx 'CONFIG_NET_MEDIATEK_HNAT=m' "$kernel_config"
@@ -173,6 +173,18 @@ read_image_file() {
   unsquashfs -cat -o "$((header + root_offset))" "$image" "$1"
 }
 
+check_board_default() {
+  read_image_file "etc/board.d/$1" | awk -v expected="$2" '
+    { $1 = $1 }
+    /^tplink,tl-7dr7299-v1[|)]/ { board = 1 }
+    $0 == ";;" { board = 0 }
+    board && $0 == expected { found++ }
+    END { exit found != 1 }
+  ' || { echo "Missing or duplicate TL-7DR7299 default in $1" >&2; exit 1; }
+}
+
+check_board_default 01_leds 'ucidef_set_led_netdev "sfp" "SFP+" "green:sfp" "sfp" "link tx rx"'
+check_board_default 05_compat-version 'ucidef_set_compat_version "1.1"'
 read_image_file etc/board.d/02_network | awk '
   /^[[:space:]]*(#|$)/ { next }
   { $1 = $1 }
@@ -190,7 +202,8 @@ read_image_file etc/board.d/02_network | awk '
 ' || { echo "Expected TL-7DR7299 ports and a board-only LAN address of 192.168.6.1" >&2; exit 1; }
 read_image_file bin/config_generate | grep -F 'lan) ipad=${ipaddr:-"192.168.1.1"} ;;'
 
-commands=(sbin/block usr/sbin/ethtool etc/init.d/fstab)
+commands=(sbin/block usr/sbin/ethtool etc/init.d/fstab
+  usr/sbin/pppd usr/lib/pppd/2.5.5/pppoe.so lib/netifd/proto/ppp.sh lib/netifd/ppp-net-init)
 listing=$(unsquashfs -ll -o "$((header + root_offset))" "$image" "${commands[@]}" etc/rc.d/S11fstab etc/board.d)
 if grep -Fq 'squashfs-root/etc/board.d/99-lan-ip' <<< "$listing"; then
   echo "99-lan-ip would override the board LAN address" >&2
@@ -202,6 +215,11 @@ for path in "${commands[@]}"; do
     exit 1
   }
 done
+ppp_files="$source_dir/package/network/services/ppp/files"
+read_image_file lib/netifd/proto/ppp.sh | cmp - "$ppp_files/ppp.sh"
+read_image_file lib/netifd/ppp-net-init | cmp - "$ppp_files/lib/netifd/ppp-net-init"
+read_image_file etc/capabilities/pppd.json | cmp - "$ppp_files/pppd.capabilities"
+read_image_file usr/share/acl.d/pppd.json | cmp - "$ppp_files/pppd_acl.json"
 grep -F 'squashfs-root/etc/rc.d/S11fstab -> ../init.d/fstab' <<< "$listing"
 read_image_file etc/init.d/fstab | cmp - "$source_dir/package/system/fstools/files/fstab.init"
 read_image_file etc/hotplug.d/block/10-mount | cmp - "$source_dir/package/system/fstools/files/mount.hotplug"

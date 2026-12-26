@@ -273,11 +273,14 @@ end:
  *
  * ==========================================================================
  */
-VOID AsicSwitchChannel(RTMP_ADAPTER *pAd, UCHAR band_idx, struct freq_oper *oper, BOOLEAN bScan)
+INT32 AsicSwitchChannel(RTMP_ADAPTER *pAd, UCHAR band_idx, struct freq_oper *oper, BOOLEAN bScan)
 {
 	RTMP_ARCH_OP *arch_ops = hc_get_arch_ops(pAd->hdev_ctrl);
-
+	INT32 ret;
 	MT_SWITCH_CHANNEL_CFG SwChCfg;
+#ifdef NEW_SET_RX_STREAM
+	extern MT_SWITCH_CHANNEL_CFG CurrentSwChCfg[2];
+#endif
 #ifdef CONFIG_6G_SUPPORT
 	struct wifi_dev *wdev = &pAd->ApCfg.MBSSID[MAIN_MBSSID].wdev;
 	UINT8 PsdLimit = CheckPSDLimitType(pAd);
@@ -352,8 +355,22 @@ VOID AsicSwitchChannel(RTMP_ADAPTER *pAd, UCHAR band_idx, struct freq_oper *oper
 	SwChCfg.eht_cen_ch = oper->eht_cen_ch;
 #endif /* DOT11_EHT_BE */
 
-	if (arch_ops->archSwitchChannel)
-		arch_ops->archSwitchChannel(pAd, SwChCfg);
+	if (!arch_ops || !arch_ops->archSwitchChannel)
+		return NDIS_STATUS_FAILURE;
+	ret = arch_ops->archSwitchChannel(pAd, SwChCfg);
+	if (ret)
+		return ret;
+
+	/* Save the channel only once both switching and path setup succeeded. */
+#ifdef NEW_SET_RX_STREAM
+	if (band_idx < ARRAY_SIZE(CurrentSwChCfg))
+		CurrentSwChCfg[band_idx] = SwChCfg;
+#endif
+#ifdef BACKGROUND_SCAN_SUPPORT
+	if (band_idx < ARRAY_SIZE(pAd->BgndScanCtrl.CurrentSwChCfg))
+		pAd->BgndScanCtrl.CurrentSwChCfg[band_idx] = SwChCfg;
+#endif
+	return NDIS_STATUS_SUCCESS;
 }
 
 #ifdef CONFIG_STA_SUPPORT

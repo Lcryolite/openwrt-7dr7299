@@ -755,18 +755,19 @@ void mt7993_apply_dpd_flatness_data(
 #endif /* PRE_CAL_MT7993_SUPPORT */
 
 #ifndef MOBILE_FW_SUPPORT
-static void switch_channel(
+static INT32 switch_channel(
 	RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 {
 	RTMP_CHIP_CAP *cap = NULL;
 	UCHAR cent_ch;
-	struct Channel_Ops_Time *pChOpTime  = NULL;
+	struct Channel_Ops_Time *pChOpTime;
+	INT32 ret;
 
 	if (!pAd->hdev_ctrl) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
 			"(caller:%pS), pAd->hdev_ctrl is NULL.\n",
 			 OS_TRACE);
-		return;
+		return NDIS_STATUS_FAILURE;
 	}
 
 	cap = hc_get_chip_cap(pAd->hdev_ctrl);
@@ -776,16 +777,14 @@ static void switch_channel(
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
 			"(caller:%pS), cap is NULL.\n",
 			 OS_TRACE);
-		return;
+		return NDIS_STATUS_FAILURE;
 	}
 	if (!pChOpTime) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_CHN, DBG_LVL_ERROR,
 			"(caller:%pS), pChOpTime is NULL.\n",
 			 OS_TRACE);
-		return;
+		return NDIS_STATUS_FAILURE;
 	}
-
-	cap->channelbw = SwChCfg.Bw;
 
 #ifdef DOT11_EHT_BE
 	/* For BW320, pass eht_cen_ch to FW*/
@@ -808,26 +807,34 @@ static void switch_channel(
 #ifdef WIFI_UNIFIED_COMMAND
 	if (cap->uni_cmd_support) {
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.start_time, 1);
-		UniCmdChannelSwitch(pAd, SwChCfg);
+		ret = UniCmdChannelSwitch(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.end_time, 1);
+		if (ret)
+			return ret;
 
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.start_time, 1);
-		UniCmdSetTxRxPath(pAd, SwChCfg);
+		ret = UniCmdSetTxRxPath(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.end_time, 1);
 	} else {
 #endif /* WIFI_UNIFIED_COMMAND */
 
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.start_time, 1);
-		MtCmdChannelSwitch(pAd, SwChCfg);
+		ret = MtCmdChannelSwitch(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_sw_ch.end_time, 1);
+		if (ret)
+			return ret;
 
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.start_time, 1);
-		MtCmdSetTxRxPath(pAd, SwChCfg);
+		ret = MtCmdSetTxRxPath(pAd, SwChCfg);
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_set_txrx.end_time, 1);
 
 #ifdef WIFI_UNIFIED_COMMAND
 	}
 #endif /* WIFI_UNIFIED_COMMAND */
+	if (ret)
+		return ret;
+
+	cap->channelbw = SwChCfg.Bw;
 	if (!SwChCfg.bScan) {
 		RecordTimeNode(pChOpTime, &pChOpTime->fw_edcca_init.start_time, 1);
 		EDCCAInit(pAd, SwChCfg.BandIdx);
@@ -835,6 +842,7 @@ static void switch_channel(
 	}
 
 	pAd->LatchRfRegs.Channel = SwChCfg.CentralChannel;
+	return NDIS_STATUS_SUCCESS;
 }
 #endif
 

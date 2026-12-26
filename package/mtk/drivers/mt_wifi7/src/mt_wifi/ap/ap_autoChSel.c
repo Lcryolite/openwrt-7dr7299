@@ -6137,12 +6137,13 @@ VOID AutoChSelScanTimeoutAction(
 }
 
 
-/* Callers hold CH_OP_OWNER_ACS until the scan or its channel switch completes. */
-BOOLEAN AutoChSelScanStart(RTMP_ADAPTER *pAd, struct wifi_dev *pwdev,
-			   ChannelSel_Alg alg, BOOLEAN score_only)
+/* Keep CH_OP_OWNER_ACS on failure so callers can roll back before releasing it. */
+BOOLEAN AutoChSelScanStartLocked(RTMP_ADAPTER *pAd, struct wifi_dev *pwdev,
+				 ChannelSel_Alg alg, BOOLEAN score_only)
 {
 	AUTO_CH_CTRL *ctrl = HcGetAutoChCtrl(pAd);
 	ChannelSel_Alg previous = pAd->ApCfg.AutoChannelAlg;
+	BOOLEAN previous_score = pAd->ApCfg.auto_ch_score_flag;
 
 	if (!ctrl || !ctrl->pChannelInfo)
 		goto fail;
@@ -6165,7 +6166,15 @@ BOOLEAN AutoChSelScanStart(RTMP_ADAPTER *pAd, struct wifi_dev *pwdev,
 
 fail:
 	pAd->ApCfg.AutoChannelAlg = previous;
-	pAd->ApCfg.auto_ch_score_flag = FALSE;
+	pAd->ApCfg.auto_ch_score_flag = previous_score;
+	return FALSE;
+}
+
+BOOLEAN AutoChSelScanStart(RTMP_ADAPTER *pAd, struct wifi_dev *pwdev,
+			   ChannelSel_Alg alg, BOOLEAN score_only)
+{
+	if (AutoChSelScanStartLocked(pAd, pwdev, alg, score_only))
+		return TRUE;
 	ReleaseChannelOpCharge(pAd, pwdev, CH_OP_OWNER_ACS);
 	return FALSE;
 }

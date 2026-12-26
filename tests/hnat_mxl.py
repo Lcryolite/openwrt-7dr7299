@@ -181,7 +181,20 @@ struct net_bridge { struct net_bridge_fdb_entry entries[2]; u16 vid; };
 static struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,const u8 *addr,u16 vid) {
     return vid==br->vid && addr[5]>=1 && addr[5]<=2 ? &br->entries[addr[5]-1] : NULL;
 }
+enum ip_conntrack_info { IP_CT_ESTABLISHED, IP_CT_ESTABLISHED_REPLY=3 };
+struct nf_conntrack_tuple {
+    struct { struct { u32 ip; } u3; struct { u16 all; } u; int l3num,protonum; } src,dst;
+};
+struct nf_conn { bool confirmed,dying,tmpl; struct nf_conntrack_tuple tuples[2]; };
+#define nf_ct_get(s,info) (*(info)=(s)->ctinfo,(s)->ct)
+#define nf_ct_is_confirmed(c) ((c)->confirmed)
+#define nf_ct_is_dying(c) ((c)->dying)
+#define nf_ct_is_template(c) ((c)->tmpl)
+#define nf_ct_tuple(c,dir) (&(c)->tuples[dir])
+#define CTINFO2DIR(i) ((i)>=IP_CT_ESTABLISHED_REPLY)
 struct sk_buff {
+    struct nf_conn *ct;
+    enum ip_conntrack_info ctinfo;
     struct ethhdr eth;
     struct net_device *dev;
     int sport,mac_len,tops,cdrt,ppe,skb_iif;
@@ -598,6 +611,23 @@ static void check_download(struct net_device *out) {
         struct foe_entry key=flow(type,NR_GMAC2_PORT,NR_GMAC3_PORT,0,0);
         key.udib1.state=UNBIND;
         key.udib1.udp=udp;
+        struct nf_conn ct={.confirmed=true};
+        if (type==4) {
+            key.ipv4_hnapt.sip=0xc0000201;
+            key.ipv4_hnapt.dip=0xc6336402;
+            key.ipv4_hnapt.sport=443;
+            key.ipv4_hnapt.dport=51000;
+            ct.tuples[0].src.l3num=AF_INET;
+            ct.tuples[0].dst.protonum=udp ? IPPROTO_UDP : IPPROTO_TCP;
+            ct.tuples[0].src.u3.ip=htonl(key.ipv4_hnapt.sip);
+            ct.tuples[0].dst.u3.ip=htonl(key.ipv4_hnapt.dip);
+            ct.tuples[0].src.u.all=htons(key.ipv4_hnapt.sport);
+            ct.tuples[0].dst.u.all=htons(key.ipv4_hnapt.dport);
+            skb.ct=&ct;
+            skb.ctinfo=IP_CT_ESTABLISHED;
+        } else {
+            skb.ct=NULL;
+        }
         struct foe_entry e=key;
         e.bfib1.ttl=1;
         skb.protocol=skb.eth.h_proto=htons(type==4 ? ETH_P_IP : ETH_P_IPV6);
@@ -613,6 +643,26 @@ static void check_download(struct net_device *out) {
 #define REJECT(field,val) do { __auto_type save=((void)0,(field)); (field)=(val); \
     assert(!ALLOWED()); (field)=save; } while (0)
         assert(ALLOWED());
+        if (type==4) {
+            REJECT(skb.ct,NULL);
+            REJECT(ct.confirmed,false);
+            REJECT(ct.dying,true);
+            REJECT(ct.tmpl,true);
+            REJECT(ct.tuples[0].src.l3num,AF_INET6);
+            REJECT(ct.tuples[0].dst.protonum,udp ? IPPROTO_TCP : IPPROTO_UDP);
+            REJECT(ct.tuples[0].src.u3.ip,htonl(1));
+            REJECT(ct.tuples[0].dst.u3.ip,htonl(2));
+            REJECT(ct.tuples[0].src.u.all,htons(444));
+            REJECT(ct.tuples[0].dst.u.all,htons(51001));
+            REJECT(e.ipv4_hnapt.dport,51001);
+            REJECT(key.ipv4_hnapt.sip,1);
+            /* SNAT replies use the reply tuple, inbound DNAT the original. */
+            REJECT(skb.ctinfo,IP_CT_ESTABLISHED_REPLY);
+            ct.tuples[1]=ct.tuples[0];
+            ct.tuples[0].dst.u.all=htons(51001);
+            skb.ctinfo=IP_CT_ESTABLISHED_REPLY;
+            assert(ALLOWED());
+        }
         REJECT(hnat.dual_dsa,false);
         REJECT(hnat.fdb_notifier,false);
         REJECT(hnat.mxl_blocked,true);

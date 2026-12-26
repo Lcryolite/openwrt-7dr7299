@@ -8,12 +8,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=linux-firmware
-PKG_VERSION:=20261019
+PKG_VERSION:=20261224
 PKG_RELEASE:=1
 
 PKG_SOURCE_URL:=@KERNEL/linux/kernel/firmware
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz
-PKG_HASH:=a10d1ab5baf2c74ba92e8c7cf313e691696c26bddfa6df00db795e48d70cd4ca
+PKG_HASH:=c87e3991a53c78308c1eaa96d2ccf546980593eb09831fdba0a100acde37500c
 
 PKG_MAINTAINER:=Felix Fietkau <nbd@nbd.name>
 

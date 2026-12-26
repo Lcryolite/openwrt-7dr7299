@@ -13,7 +13,7 @@ Signed-off-by: John Crispin <john@phrozen.org>
 ---
 --- a/networking/udhcp/dhcpc.c
 +++ b/networking/udhcp/dhcpc.c
-@@ -1611,6 +1611,22 @@ int udhcpc_main(int argc UNUSED_PARAM, c
+@@ -1611,6 +1611,23 @@ int udhcpc_main(int argc UNUSED_PARAM, c
  			/* ^^^ switches to LISTEN_NONE */
  			timeout = INT_MAX;
  			continue;
@@ -29,6 +29,7 @@ Signed-off-by: John Crispin <john@phrozen.org>
 +			change_listen_mode(LISTEN_NONE);
 +			server_id = 0;
 +			requested_ip = 0;
++			client_data.first_secs = 0;
 +			packet_num = 0;
 +			client_data.state = INIT_SELECTING;
 +			timeout = 0;

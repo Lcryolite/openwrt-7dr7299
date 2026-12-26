@@ -2428,12 +2428,28 @@ UCHAR GetCfgBw2RawBw(UCHAR CfgBw)
 MT_SWITCH_CHANNEL_CFG CurrentSwChCfg[2];
 #endif
 
+static VOID MtCmdChannelStatusRsp(struct cmd_msg *msg, char *payload, UINT16 len)
+{
+	const struct _EVENT_EXT_CMD_RESULT_T *rsp = (const void *)payload;
+	UINT32 *status = msg->attr.rsp.wb_buf_in_calbk;
+
+	if (!rsp || len < sizeof(*rsp) || rsp->ucExTenCID != msg->attr.ext_type ||
+	    le2cpu32(rsp->u4Status)) {
+		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_ERROR,
+			"Invalid channel reply for EXT CID 0x%x (%u bytes)\n",
+			msg->attr.ext_type, len);
+		return;
+	}
+	*status = NDIS_STATUS_SUCCESS;
+}
+
 INT32 MtCmdChannelSwitch(RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 {
 	struct cmd_msg *msg;
 	struct _EXT_CMD_CHAN_SWITCH_T CmdChanSwitch;
 	INT32 ret = 0;
 	struct _CMD_ATTRIBUTE attr = {0};
+	UINT32 status = NDIS_STATUS_FAILURE;
 	UINT8 TxPowerDrop = 0;
 	UINT8 ucTxPath = pAd->Antenna.field.TxPath;
 #ifdef SINGLE_SKU_V2
@@ -2475,8 +2491,8 @@ INT32 MtCmdChannelSwitch(RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 	SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_CMD_SET_AND_WAIT_RETRY_RSP);
 	SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, 5000);
 	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, 8);
-	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, NULL);
-	SET_CMD_ATTR_RSP_HANDLER(attr, EventExtCmdResult);
+	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, &status);
+	SET_CMD_ATTR_RSP_HANDLER(attr, MtCmdChannelStatusRsp);
 	MtAndesInitCmdMsg(msg, attr);
 	os_zero_mem(&CmdChanSwitch, sizeof(CmdChanSwitch));
 	CmdChanSwitch.ucPrimCh = SwChCfg.ControlChannel;
@@ -2586,12 +2602,6 @@ INT32 MtCmdChannelSwitch(RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 	for (SKUIdx = 0; SKUIdx < SKU_TOTAL_SIZE; SKUIdx++)
 		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_DEBUG, "CmdChanSwitch.aucTxPowerSKU[%d]: 0x%x\n", SKUIdx,
 				 CmdChanSwitch.acTxPowerSKU[SKUIdx]);
-
-	os_move_mem(pAd->TxPowerSKU, CmdChanSwitch.acTxPowerSKU, SKU_SIZE);
-
-	for (SKUIdx = 0; SKUIdx < SKU_SIZE; SKUIdx++)
-		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_DEBUG, "pAd->TxPowerSKU[%d]: 0x%x\n", SKUIdx,
-				 pAd->TxPowerSKU[SKUIdx]);
 #endif /* SINGLE_SKU_V2 */
 
 	/* ant num error handling */
@@ -2612,15 +2622,18 @@ INT32 MtCmdChannelSwitch(RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 	}
 
 	MtAndesAppendCmdMsg(msg, (char *)&CmdChanSwitch, sizeof(CmdChanSwitch));
-#ifdef NEW_SET_RX_STREAM
-	/* TODO: temporary to keep channel setting */
-	os_move_mem(&CurrentSwChCfg[SwChCfg.BandIdx], &SwChCfg, sizeof(MT_SWITCH_CHANNEL_CFG));
-#endif
-#ifdef BACKGROUND_SCAN_SUPPORT
-	/* Backup swtich channel configuration for background scan */
-	os_move_mem(&pAd->BgndScanCtrl.CurrentSwChCfg[SwChCfg.BandIdx], &SwChCfg, sizeof(MT_SWITCH_CHANNEL_CFG));
-#endif
 	ret = chip_cmd_tx(pAd, msg);
+	if (!ret)
+		ret = status;
+#ifdef SINGLE_SKU_V2
+	if (ret)
+		goto error;
+	os_move_mem(pAd->TxPowerSKU, CmdChanSwitch.acTxPowerSKU, SKU_SIZE);
+
+	for (SKUIdx = 0; SKUIdx < SKU_SIZE; SKUIdx++)
+		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_DEBUG, "pAd->TxPowerSKU[%d]: 0x%x\n", SKUIdx,
+				 pAd->TxPowerSKU[SKUIdx]);
+#endif /* SINGLE_SKU_V2 */
 error:
 	MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_DEBUG,
 			 "(ret = %d)\n", ret);
@@ -2704,6 +2717,7 @@ INT MtCmdSetTxRxPath(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 	struct _EXT_CMD_CHAN_SWITCH_T CmdChanSwitch;
 	INT32 ret = 0, i = 0;
 	struct _CMD_ATTRIBUTE attr = {0};
+	UINT32 status = NDIS_STATUS_FAILURE;
 	MT_SWITCH_CHANNEL_CFG *pSwChCfg = &SwChCfg;
 	UCHAR RxPath = 0;
 	UCHAR tx_ant_num = 0, rx_ant_num = 0;
@@ -2752,8 +2766,8 @@ INT MtCmdSetTxRxPath(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 	SET_CMD_ATTR_CTRL_FLAGS(attr, INIT_CMD_SET_AND_WAIT_RETRY_RSP);
 	SET_CMD_ATTR_RSP_WAIT_MS_TIME(attr, 0);
 	SET_CMD_ATTR_RSP_EXPECT_SIZE(attr, 8);
-	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, NULL);
-	SET_CMD_ATTR_RSP_HANDLER(attr, EventExtCmdResult);
+	SET_CMD_ATTR_RSP_WB_BUF_IN_CALBK(attr, &status);
+	SET_CMD_ATTR_RSP_HANDLER(attr, MtCmdChannelStatusRsp);
 	MtAndesInitCmdMsg(msg, attr);
 	os_zero_mem(&CmdChanSwitch, sizeof(CmdChanSwitch));
 	CmdChanSwitch.ucPrimCh = pSwChCfg->ControlChannel;
@@ -2822,6 +2836,8 @@ INT MtCmdSetTxRxPath(struct _RTMP_ADAPTER *pAd, MT_SWITCH_CHANNEL_CFG SwChCfg)
 
 	MtAndesAppendCmdMsg(msg, (char *)&CmdChanSwitch, sizeof(CmdChanSwitch));
 	ret = chip_cmd_tx(pAd, msg);
+	if (!ret)
+		ret = status;
 error:
 	MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_DEBUG, "(ret = %d)\n", ret);
 	return ret;

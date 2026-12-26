@@ -12,6 +12,7 @@ include $(INCLUDE_DIR)/kernel.mk
 # MT7992 BE7200 firmware only. See mt_wifi7/src/mt_wifi/license and individual headers.
 PKG_NAME:=mt_wifi7
 PKG_VERSION:=2025.06.13~415824
+PKG_RELEASE:=2
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 
 PKG_KCONFIG:= \

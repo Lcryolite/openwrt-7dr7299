@@ -4632,230 +4632,189 @@ int cfg80211_drv_vndr_set_mwds(
 #endif /* !MWDS */
 }
 
+/* The scan worker may consume these values as soon as MLME accepts the request. */
+static BOOLEAN cfg80211_apply_acs_scan(PRTMP_ADAPTER ad, struct wifi_dev *wdev,
+	struct _AUTOCH_SEL_CTRL *scan, const struct mt_auto_ch_sel_param *param,
+	BOOLEAN trigger, ChannelSel_Alg alg, BOOLEAN score_only)
+{
+	unsigned long flags = param->flags;
+	BOOLEAN partial = scan->PartialScanACS, tx_power = scan->TXPowerCons;
+	USHORT dwell = scan->ScanningDwell, restore = scan->RestoreDwell;
+	UCHAR count = scan->ScanningChNum, threshold = ad->ApCfg.AcsCfg.ACSSwChThr;
+	UINT rate_weight = scan->DataRateWeight, prio_weight = scan->PrioWeight;
+#ifdef CONFIG_6G_SUPPORT
+	BOOLEAN psc = scan->PSC_ACS;
+
+	if ((flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_6G_PSC)) &&
+	    wlan_config_get_ch_band(wdev) == CMD_CH_BAND_6G)
+		scan->PSC_ACS = !!param->is_6g_psc;
+#endif
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_PARTIAL))
+		scan->PartialScanACS = !!param->partial;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_SCANNING_DWELL))
+		scan->ScanningDwell = param->scanning_dwell;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_RESTORE_DWELL))
+		scan->RestoreDwell = param->restore_dwell;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_NUM))
+		scan->ScanningChNum = param->partial_scan_ch_num;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_DATA_RATE_WT))
+		scan->DataRateWeight = param->data_rate_wt;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_PRIO_WT))
+		scan->PrioWeight = param->ch_prio_wt;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_TX_POWER_CONS))
+		scan->TXPowerCons = !!param->tx_power_cons;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_SWITCH_THR))
+		ad->ApCfg.AcsCfg.ACSSwChThr = param->switch_thr;
+
+	if (!trigger || mtk_cfg80211_acs_start_locked(ad, wdev, alg, score_only))
+		return TRUE;
+
+#ifdef CONFIG_6G_SUPPORT
+	scan->PSC_ACS = psc;
+#endif
+	scan->PartialScanACS = partial;
+	scan->ScanningDwell = dwell;
+	scan->RestoreDwell = restore;
+	scan->ScanningChNum = count;
+	scan->DataRateWeight = rate_weight;
+	scan->PrioWeight = prio_weight;
+	scan->TXPowerCons = tx_power;
+	ad->ApCfg.AcsCfg.ACSSwChThr = threshold;
+	return FALSE;
+}
+
 int cfg80211_drv_vndr_set_auto_ch_sel(
 	struct _RTMP_ADAPTER *mac_ad,
 	struct wifi_dev *wdev,
 	void *ctrl_data_)
 {
-	AUTO_CH_CTRL *pAutoChCtrl = NULL;
-	int ret = 0;
-	BOOLEAN need_trigger_acs = FALSE;
-	BOOLEAN score_only = FALSE;
+	const struct mt_cfg80211_vndr_ctrl *ctrl_data = ctrl_data_;
+	const struct mt_auto_ch_sel_param *param = ctrl_data->data;
+	AUTO_CH_CTRL *ctrl;
+	struct _AUTOCH_SEL_CTRL *scan;
+	CHANNEL_CTRL *channels = NULL;
 	ChannelSel_Alg alg = mac_ad->ApCfg.AutoChannelAlg;
-	struct mt_cfg80211_vndr_ctrl *ctrl_data = (struct mt_cfg80211_vndr_ctrl *)ctrl_data_;
-	struct mt_auto_ch_sel_param *auto_ch_sel_param_ptr = NULL;
+	BOOLEAN trigger = FALSE, score_only = FALSE, periodic_due = FALSE;
+	unsigned long flags;
+	UCHAR old_skip[sizeof(mac_ad->ApCfg.AutoChannelSkipList)], old_skip_count = 0;
+	UCHAR old_priority[MAX_NUM_OF_CHANNELS], old_owner = 0, old_max = 0;
+	UCHAR old_count = 0;
+	UCHAR i;
 
-	if (!RTMP_TEST_FLAG(mac_ad, fRTMP_ADAPTER_START_UP)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-			"Interface not start up. return!!\n");
+	if (!RTMP_TEST_FLAG(mac_ad, fRTMP_ADAPTER_START_UP))
 		return -RTMP_IO_ENETDOWN;
-	}
-
-	if (ctrl_data->data_len < sizeof(struct mt_auto_ch_sel_param)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-			"ctrl_data->data_len < mt_auto_ch_sel_param's length, return!!\n");
+	if (!wdev || !param || ctrl_data->data_len < sizeof(*param))
 		return -RTMP_IO_EFAULT;
-	}
-
-	auto_ch_sel_param_ptr = (struct mt_auto_ch_sel_param *)ctrl_data->data;
-
-	if (auto_ch_sel_param_ptr == NULL) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-			"auto_ch_sel_param_ptr is NULL, return\n");
+	ctrl = HcGetAutoChCtrl(mac_ad);
+	if (!ctrl || GetCurrentChannelOpOwner(mac_ad, wdev) == CH_OP_OWNER_ACS)
 		return -RTMP_IO_EFAULT;
-	}
 
-
-	pAutoChCtrl = HcGetAutoChCtrl(mac_ad);
-	if (pAutoChCtrl == NULL) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-			"pAutoChCtrl is NULL, return\n");
-		return -RTMP_IO_EFAULT;
-	}
-
-	/*if ACS is running, the ACS parameter should not be changed*/
-	if (GetCurrentChannelOpOwner(mac_ad, wdev) == CH_OP_OWNER_ACS) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-				"Failed!!!ACS is running, please try again after ACS done!\n");
-		return -RTMP_IO_EFAULT;
-	}
-
-	MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_INFO,
-		"start to parsing cmd, flags= 0x%lx\n", auto_ch_sel_param_ptr->flags);
-#ifdef CONFIG_6G_SUPPORT
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_6G_PSC)) {
-		if (wlan_config_get_ch_band(wdev) != CMD_CH_BAND_6G) {
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-				"not 6G BAND, no need configure PSC ACS.\n");
-		} else {
-			if (auto_ch_sel_param_ptr->is_6g_psc > 0)
-				pAutoChCtrl->AutoChSelCtrl.PSC_ACS = TRUE;
-			else
-				pAutoChCtrl->AutoChSelCtrl.PSC_ACS = FALSE;
-
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-					"6G PSC_ACS is %d\n", pAutoChCtrl->AutoChSelCtrl.PSC_ACS);
-		}
-	}
-#endif
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_SKIP_LIST)) {
-		struct ch_list_info *skip_list; /* defined in mtk_vendor_nl80211.h */
-
-		if (auto_ch_sel_param_ptr->skip_list_len < sizeof(struct ch_list_info))
-			return -RTMP_IO_EINVAL;
-		skip_list = (struct ch_list_info *)auto_ch_sel_param_ptr->skip_list;
-		if (update_auto_ch_skip_list(mac_ad, skip_list)) {
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-			"skip_list is set!\n");
-		}
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_PREFER_LIST)) {
-		struct ch_list_info *prefer_list; /* defined in mtk_vendor_nl80211.h */
-
-		if (auto_ch_sel_param_ptr->prefer_list_len < sizeof(struct ch_list_info))
-			return -RTMP_IO_EINVAL;
-		prefer_list = (struct ch_list_info *)auto_ch_sel_param_ptr->prefer_list;
-		if (update_auto_ch_priority_from_prefer_list(mac_ad, wdev, prefer_list)) {
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-			"prefer_list is set!\n");
-		}
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_PARTIAL)) {
-		if (auto_ch_sel_param_ptr->partial > 0)
-			pAutoChCtrl->AutoChSelCtrl.PartialScanACS = TRUE;
-		else
-			pAutoChCtrl->AutoChSelCtrl.PartialScanACS = FALSE;
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"PartialScanACS is %d\n",
-				pAutoChCtrl->AutoChSelCtrl.PartialScanACS);
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_SCANNING_DWELL)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Set Scanning Dwell=%d\n", auto_ch_sel_param_ptr->scanning_dwell);
-		pAutoChCtrl->AutoChSelCtrl.ScanningDwell = auto_ch_sel_param_ptr->scanning_dwell;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_RESTORE_DWELL)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Set Restoring Dwell=%d\n", auto_ch_sel_param_ptr->restore_dwell);
-		pAutoChCtrl->AutoChSelCtrl.RestoreDwell = auto_ch_sel_param_ptr->restore_dwell;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_NUM)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Set Partial Scan ACS ScanningChNum=%d\n", auto_ch_sel_param_ptr->partial_scan_ch_num);
-		pAutoChCtrl->AutoChSelCtrl.ScanningChNum = auto_ch_sel_param_ptr->partial_scan_ch_num;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_SEL)) {
-		switch (auto_ch_sel_param_ptr->sel_alg) {
+	scan = &ctrl->AutoChSelCtrl;
+	flags = param->flags;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_SEL)) {
+		switch (param->sel_alg) {
 		case 7:
 			score_only = TRUE;
 			fallthrough;
 		case 3:
 			alg = ChannelAlgBusyTime;
-			need_trigger_acs = TRUE;
 			break;
 		case 8:
 			alg = ChannelAlgIntlgntMaxMin;
-			need_trigger_acs = TRUE;
 			break;
 		case 9:
 			alg = ChannelAlgIntlgntAvg;
-			need_trigger_acs = TRUE;
 			break;
 		default:
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-					"Algo(%d) error!\n", auto_ch_sel_param_ptr->sel_alg);
-			ret = -RTMP_IO_EINVAL;
-		}
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-			"use Algo %d!\n", alg);
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_CHECK_TIME)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"ACS check time=%d\n", auto_ch_sel_param_ptr->periodic_check_time);
-		mac_ad->ApCfg.AcsCfg.ACSCheckTime = auto_ch_sel_param_ptr->periodic_check_time;
-		pAutoChCtrl->AutoChSelCtrl.AutoCheckStartTime = 0;
-		if (auto_ch_sel_param_ptr->periodic_check_time == 0) {
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"disable Periodic ACS\n");
-			pAutoChCtrl->AutoChSelCtrl.ACSCheckCount = 0;
-		} else if (pAutoChCtrl->AutoChSelCtrl.ACSCheckCount >= auto_ch_sel_param_ptr->periodic_check_time) {
-			pAutoChCtrl->AutoChSelCtrl.ACSCheckCount = 0;
-#ifdef EM_PLUS_SUPPORT
-			if (!IS_MAP_TURNKEY_ENABLE(pAd))
-#endif /* EM_PLUS_SUPPORT */
-				need_trigger_acs = TRUE;
-		}
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_STA_NUM_THR)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Set Periodic ACS StaNumThr=%d\n", auto_ch_sel_param_ptr->periodic_sta_num_thr);
-		mac_ad->ApCfg.AcsCfg.StaNumThr = auto_ch_sel_param_ptr->periodic_sta_num_thr;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 <<  MTK_NL80211_VENDOR_ATTR_AUTO_CH_DATA_RATE_WT)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Set Intlgnt ACS data_rate_wt=%d\n", auto_ch_sel_param_ptr->data_rate_wt);
-		pAutoChCtrl->AutoChSelCtrl.DataRateWeight = auto_ch_sel_param_ptr->data_rate_wt;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 <<  MTK_NL80211_VENDOR_ATTR_AUTO_CH_PRIO_WT)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Set Intlgnt ACS PrioWeight=%d\n", auto_ch_sel_param_ptr->ch_prio_wt);
-		pAutoChCtrl->AutoChSelCtrl.PrioWeight = auto_ch_sel_param_ptr->ch_prio_wt;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_TX_POWER_CONS)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"is Intlgnt ACS TXPowerCons =%d\n", auto_ch_sel_param_ptr->tx_power_cons);
-		if (auto_ch_sel_param_ptr->tx_power_cons)
-			pAutoChCtrl->AutoChSelCtrl.TXPowerCons = TRUE;
-		else
-			pAutoChCtrl->AutoChSelCtrl.TXPowerCons = FALSE;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_CH_UTIL_THR)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"ACS ch_util_thr =%d\n", auto_ch_sel_param_ptr->ch_util_thr);
-		mac_ad->ApCfg.AcsCfg.ChUtilThr = auto_ch_sel_param_ptr->ch_util_thr;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_ICE_CH_UTIL_THR)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"ACS ice_ch_util_thr =%d\n", auto_ch_sel_param_ptr->ice_ch_util_thr);
-		mac_ad->ApCfg.AcsCfg.ACSIceChUtilThr = auto_ch_sel_param_ptr->ice_ch_util_thr;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_MAX_ACS_TIMES)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"ACS max_acs_times =%d\n", auto_ch_sel_param_ptr->max_acs_times);
-		mac_ad->ApCfg.AcsCfg.ACSMaxACSTimes = auto_ch_sel_param_ptr->max_acs_times;
-	}
-
-	if (auto_ch_sel_param_ptr->flags & (1 << MTK_NL80211_VENDOR_ATTR_AUTO_CH_SWITCH_THR)) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"ACS sw_ch_thr =%d\n", auto_ch_sel_param_ptr->switch_thr);
-		mac_ad->ApCfg.AcsCfg.ACSSwChThr = auto_ch_sel_param_ptr->switch_thr;
-	}
-
-	if (need_trigger_acs) {
-		MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_NOTICE,
-				"Start to trigger acs scan.\n");
-		if (!mtk_cfg80211_auto_ch_sel(mac_ad, wdev, alg, score_only)) {
-			MTWF_DBG(mac_ad, DBG_CAT_CHN, CATCHN_ACS, DBG_LVL_WARN,
-					"Trigger acs scan failed.\n");
 			return -RTMP_IO_EINVAL;
 		}
+		trigger = TRUE;
 	}
-	return ret;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_CHECK_TIME)) {
+		periodic_due = param->periodic_check_time &&
+			scan->ACSCheckCount >= param->periodic_check_time;
+#ifdef EM_PLUS_SUPPORT
+		if (!IS_MAP_TURNKEY_ENABLE(mac_ad))
+#endif
+			trigger |= periodic_due;
+	}
+	if ((flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_SKIP_LIST)) &&
+	    param->skip_list_len < sizeof(struct ch_list_info))
+		return -RTMP_IO_EINVAL;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_PREFER_LIST)) {
+		channels = hc_get_channel_ctrl(mac_ad->hdev_ctrl);
+		if (!channels || param->prefer_list_len < sizeof(struct ch_list_info))
+			return -RTMP_IO_EINVAL;
+	}
+
+	/* Take ownership before publishing any part of a combined request. */
+	if (trigger && !mtk_cfg80211_acs_acquire(mac_ad, wdev))
+		return -RTMP_IO_EINVAL;
+
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_SKIP_LIST)) {
+		old_skip_count = mac_ad->ApCfg.AutoChannelSkipListNum;
+		memcpy(old_skip, mac_ad->ApCfg.AutoChannelSkipList, sizeof(old_skip));
+		if (!update_auto_ch_skip_list(mac_ad, param->skip_list))
+			goto fail;
+	}
+	if (channels) {
+		if (trigger) {
+			/* UpdatePreferChannel must not rebuild the list we are saving. */
+			if (!hc_check_ChCtrlChListStat(channels, CH_LIST_STATE_DONE))
+				goto restore_skip;
+			NdisAcquireSpinLock(&channels->ChPrioOpLock);
+			old_owner = channels->CurChPrioOpOwner;
+			old_max = channels->MaxChPrio;
+			old_count = channels->ChListNum;
+			for (i = 0; i < old_count; i++)
+				old_priority[i] = channels->ChList[i].Priority;
+			NdisReleaseSpinLock(&channels->ChPrioOpLock);
+		}
+		if (!update_auto_ch_priority_from_prefer_list(mac_ad, wdev, param->prefer_list))
+			goto restore_skip;
+	}
+
+	if (!cfg80211_apply_acs_scan(mac_ad, wdev, scan, param, trigger, alg, score_only))
+		goto restore_priority;
+
+	/* Periodic controls are independent of the current scan. */
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_CHECK_TIME)) {
+		mac_ad->ApCfg.AcsCfg.ACSCheckTime = param->periodic_check_time;
+		scan->AutoCheckStartTime = 0;
+		if (!param->periodic_check_time || periodic_due)
+			scan->ACSCheckCount = 0;
+	}
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_STA_NUM_THR))
+		mac_ad->ApCfg.AcsCfg.StaNumThr = param->periodic_sta_num_thr;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_CH_UTIL_THR))
+		mac_ad->ApCfg.AcsCfg.ChUtilThr = param->ch_util_thr;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_ICE_CH_UTIL_THR))
+		mac_ad->ApCfg.AcsCfg.ACSIceChUtilThr = param->ice_ch_util_thr;
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_MAX_ACS_TIMES))
+		mac_ad->ApCfg.AcsCfg.ACSMaxACSTimes = param->max_acs_times;
+	return 0;
+
+restore_priority:
+	if (channels) {
+		NdisAcquireSpinLock(&channels->ChPrioOpLock);
+		if (channels->CurChPrioOpOwner == CH_PRIO_OP_OWNER_RUNTIME_CFG &&
+		    channels->ChListNum == old_count) {
+			channels->CurChPrioOpOwner = old_owner;
+			channels->MaxChPrio = old_max;
+			for (i = 0; i < old_count; i++)
+				channels->ChList[i].Priority = old_priority[i];
+		}
+		NdisReleaseSpinLock(&channels->ChPrioOpLock);
+	}
+restore_skip:
+	if (flags & BIT(MTK_NL80211_VENDOR_ATTR_AUTO_CH_SKIP_LIST)) {
+		mac_ad->ApCfg.AutoChannelSkipListNum = old_skip_count;
+		memcpy(mac_ad->ApCfg.AutoChannelSkipList, old_skip, sizeof(old_skip));
+	}
+fail:
+	if (trigger)
+		ReleaseChannelOpCharge(mac_ad, wdev, CH_OP_OWNER_ACS);
+	return -RTMP_IO_EINVAL;
 }
 
 int cfg80211_drv_vndr_set_scan(

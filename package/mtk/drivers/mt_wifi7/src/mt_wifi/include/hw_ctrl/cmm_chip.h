@@ -337,7 +337,7 @@ typedef struct _RTMP_CHIP_OP {
 
 	/* AGC */
 	VOID (*BbpInitFromEEPROM)(struct _RTMP_ADAPTER *pAd);
-	VOID (*ChipSwitchChannel)(struct _RTMP_ADAPTER *pAd, struct _MT_SWITCH_CHANNEL_CFG SwChCfg);
+	INT32 (*ChipSwitchChannel)(struct _RTMP_ADAPTER *pAd, struct _MT_SWITCH_CHANNEL_CFG SwChCfg);
 	VOID (*ChipCheckPrek)(struct _RTMP_ADAPTER *pAd, struct _MT_SWITCH_CHANNEL_CFG SwChCfg);
 
 #ifdef NEW_SET_RX_STREAM
