@@ -28,7 +28,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	case OPT_ADD_upgrade:
  		actx->solver_flags |= APK_SOLVERF_UPGRADE;
  		break;
-@@ -177,7 +181,7 @@ static int add_main(void *ctx, struct ap
+@@ -178,7 +182,7 @@ static int add_main(void *ctx, struct ap
  			apk_deps_add(&world, &dep);
  			apk_solver_set_name_flags(dep.name,
  						  actx->solver_flags,
@@ -37,7 +37,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  		}
  	}
  	if (actx->virtpkg) {
-@@ -185,7 +189,7 @@ static int add_main(void *ctx, struct ap
+@@ -186,7 +190,7 @@ static int add_main(void *ctx, struct ap
  		apk_deps_add(&world, &virtdep);
  		apk_solver_set_name_flags(virtdep.name,
  					  actx->solver_flags,

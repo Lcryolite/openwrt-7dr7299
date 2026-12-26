@@ -25,8 +25,9 @@ done
 sha256sum -c sha256sums --quiet
 (( $(stat -c %s "$image") <= 96 * 1024 * 1024 ))
 grep -E '^kernel - 6\.12\.123(~|[- ])' "$manifest"
-for version in 'dnsmasq-full - 2.93-r6' 'dropbear - 2026.95-r2' 'libopenssl3 - 3.5.10-r1' \
-  'busybox - 1.37.0-r8' 'ca-bundle - 20261130-r1' 'procd - 2026.03.13~58eb263d-r2' \
+for version in 'apk-openssl - 3.0.15-r1' 'busybox - 1.38.0-r8' 'dnsmasq-full - 2.93-r7' \
+  'dropbear - 2026.95-r2' 'libopenssl3 - 3.5.10-r1' \
+  'ca-bundle - 20261130-r1' 'procd - 2026.03.13~58eb263d-r2' \
   'ucode - 2026.07.09~b885dd0f-r5' 'libucode20230711 - 2026.07.09~b885dd0f-r5' \
   'libustream-openssl20201210 - 2026.03.01~99f1c0db-r2' \
   'libuclient20201210 - 2026.06.07~daad21fa-r2' 'zlib - 1.3.2-r2' \

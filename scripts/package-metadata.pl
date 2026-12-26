@@ -180,6 +180,7 @@ sub mconf_depends {
 		}
 		if ($flags =~ /\+/) {
 			my $vdep = $vpackage{$depend};
+			my $inherited_condition = $condition;
 			if ($vdep) {
 				my @vdeps;
 
@@ -194,10 +195,12 @@ sub mconf_depends {
 
 				$depend = shift @vdeps;
 
-				if (@vdeps > 1) {
-					$condition = ($condition ? "$condition && " : '') . join("&&", map { "PACKAGE_$_<PACKAGE_$pkgname" } @vdeps);
-				} elsif (@vdeps > 0) {
-					$condition = ($condition ? "$condition && " : '') . "PACKAGE_${vdeps[0]}<PACKAGE_$pkgname";
+				if (@vdeps) {
+					# Only select may compare against the requesting package.
+					# Inheriting that comparison would create a self-dependency.
+					my $prefix = $condition ? "$condition && " : '';
+					$condition = $prefix . join("&&", map { "PACKAGE_$_<PACKAGE_$pkgname" } @vdeps);
+					$inherited_condition = $prefix . join("&&", map { "!PACKAGE_$_" } @vdeps);
 				}
 			}
 
@@ -205,7 +208,7 @@ sub mconf_depends {
 			# thus if FOO depends on other config options, these dependencies
 			# will not be checked. To fix this, we simply emit all of FOO's
 			# depends here as well.
-			$package{$depend} and push @t_depends, [ $package{$depend}->{depends}, $condition ];
+			$package{$depend} and push @t_depends, [ $package{$depend}->{depends}, $inherited_condition ];
 
 			$m = "select";
 			next if $only_dep;

@@ -25,7 +25,7 @@ awk '
   }
 ' "$profile" "$seed" > .config
 
-make defconfig
+make RECURSIVE_DEP_IS_ERROR=1 defconfig
 awk '
   NR == FNR {
     if (/^CONFIG_/) required[$0] = 1

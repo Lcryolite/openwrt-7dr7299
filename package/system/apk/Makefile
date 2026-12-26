@@ -1,14 +1,15 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=apk
-PKG_RELEASE:=3
+PKG_VERSION:=3.0.15
+PKG_RELEASE:=1
 
-PKG_SOURCE_URL=https://gitlab.alpinelinux.org/alpine/apk-tools.git
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_VERSION:=b5a31c0d865342ad80be10d68f1bb3d3ad9b0866
-PKG_MIRROR_HASH:=bdb70571302d4baeafd4558522a49ce4c834c2acb51b954a19a3eea7f20b01b7
-
-PKG_VERSION=3.0.5
+PKG_SOURCE:=apk-tools-v$(PKG_VERSION).tar.gz
+PKG_SOURCE_URL:=https://distfiles.alpinelinux.org/distfiles/v3.25/ \
+	https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/v$(PKG_VERSION)/
+PKG_HASH:=98dc1c6b1dc502e720e8e083e55ec12729e72e218873f0fb1c586b94e6170fa5
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(BUILD_VARIANT)/apk-tools-v$(PKG_VERSION)
+HOST_BUILD_DIR:=$(BUILD_DIR_HOST)/apk-tools-v$(PKG_VERSION)
 
 PKG_MAINTAINER:=Paul Spooren <mail@aparcar.org>
 PKG_LICENSE:=GPL-2.0-only
@@ -27,7 +28,7 @@ define Package/apk/default
   CATEGORY:=Base system
   TITLE:=apk package manager
   DEPENDS:=+zlib +wget-any
-  URL:=$(PKG_SOURCE_URL)
+  URL:=https://gitlab.alpinelinux.org/alpine/apk-tools
   PROVIDES:=apk
 endef
 
