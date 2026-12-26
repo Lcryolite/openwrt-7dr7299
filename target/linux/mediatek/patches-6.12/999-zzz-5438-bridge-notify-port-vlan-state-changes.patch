@@ -52,9 +52,9 @@
 +	/* A per-VLAN state change does not trigger a port STP update.
 +	 * Let offload drivers withdraw autonomous forwarding first.
 +	 */
-+	if (!br_vlan_is_brentry(v)) {
++	{
 +		struct switchdev_attr attr = {
-+			.orig_dev = v->port->dev,
++			.orig_dev = br_vlan_is_brentry(v) ? br->dev : v->port->dev,
 +			.id = SWITCHDEV_ATTR_ID_PORT_VLAN_STATE,
 +			.flags = SWITCHDEV_F_SKIP_EOPNOTSUPP,
 +			.u.vlan_state = { .vid = v->vid, .state = state },

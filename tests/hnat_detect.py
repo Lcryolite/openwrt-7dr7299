@@ -27,15 +27,21 @@ def netdev(name, **files):
     return dev
 
 
-def check(tag, lan, expected):
+def check(tag, lan, expected, other=None):
     if tag is not None:
         netdev("eth2", dsa__tagging=tag + "\n")
-    cmd = [*ucode, "-L", tmp, "-D", f"lan={json.dumps(lan)}", tmp / "selection.uc"]
+    zones = {"lan": lan}
+    if other is not None:
+        zones["guest"] = other
+    cmd = [*ucode, "-L", tmp, "-D", f"zones={json.dumps(zones)}", tmp / "selection.uc"]
     result = json.loads(subprocess.check_output(cmd, text=True))
     assert result["wan"] == "eth1" and not result["ext"], result
     assert sorted(result["eps"]) == sorted(expected[0]), result
     assert result["ppd"] == expected[1], result
-    assert set(result["names"]) == set(expected[2]), result
+    if other is not None:
+        assert result["names"] == expected[2], result
+    else:
+        assert set(result["names"]) == set(expected[2]), result
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -70,7 +76,7 @@ import * as sysnet from 'hnat.utils.sysnet';
 let roots = sysnet.get_gmac_roots();
 let fw4 = { get_zone_devices: zone => zone };
 let log = { debug: s => null, warn: s => null };
-let zones = { lan: lan }, lan_zone_name = 'lan', src_zones = ['lan'], nat_zone = ['pppoe-wan'];
+let lan_zone_name = 'lan', src_zones = keys(zones), nat_zone = ['pppoe-wan'];
 """ + selection + """
 print(sprintf('%J', {
     eps: lan_eps, ppd: ppd_name, wan: wan_name, names: [lan_name, lan2_name],
@@ -88,8 +94,25 @@ print(sprintf('%J', {
     check(tag, ["sfp", "lan3"], (["sfp", "lan3"], "eth2", ["sfp", "lan3"]))
     check(tag, ["eth2"], none)
     check("rtl8_4", ["sfp", "lan3"], none)
+
+    # Two source bridges forward to one WAN. Keep PPD on the primary bridge.
+    rtl = netdev("br-rtl")
+    (rtl / "bridge").mkdir()
+    (rtl / "brif").mkdir()
+    for name in ports[2:]:
+        (bridge / "brif" / name).rename(rtl / "brif" / name)
+    split = (ports[:2], "eth0", ["lan", "sfp"])
+    check(tag, ["br-lan"], split, ["br-rtl"])
+    check(tag, ["br-lan"], split, ["br-lan", "br-rtl"])
+    check(tag, ["br-lan"], (ports[:2], "eth0", ["lan", "/"]), ports[2:6])
+    netdev("aux", phys_switch_id="1", phys_port_name="p9", lower_eth2="")
+    check(tag, ["sfp"], (["sfp"], "eth2", ["sfp", "lan"]), ["aux", *ports[:6]])
+    check(tag, ["br-lan"], native, ["lan3", "sfp"])
+    check("rtl8_4", ["br-lan"], native, ["br-rtl"])
+    check("rtl8_4", ["br-rtl"], none, ["br-lan"])
     netdev("lan9", phys_switch_id="9", phys_port_name="p9", lower_eth2="")
     check(tag, ["lan1", "lan3"], (["lan1", "lan3"], "eth0", ["lan1", "lan3"]))
+    check(tag, ["br-lan"], native, ["br-rtl"])
 
     # Inject a failed write or readback after the first LAN attribute changes.
     apply = tmp / "apply.uc"
@@ -177,4 +200,4 @@ let debugfs = { hook_toggle: attr(test.initial), ppd: attr(ppd_name),
             expected = "hook=0"
         assert proc.returncode == int("fail" in args) and proc.stderr.strip() == expected, (args, proc.stderr)
 
-print("HNAT detector passed 11 mixed-GMAC selections, 10 hook updates and 16 PPPoE teardown cases")
+print("HNAT detector passed 19 mixed-GMAC selections, 10 hook updates and 16 PPPoE teardown cases")

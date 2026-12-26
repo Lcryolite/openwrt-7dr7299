@@ -93,7 +93,7 @@ enum { BR_STATE_DISABLED, BR_STATE_LISTENING, BR_STATE_LEARNING,
 struct mutex {};
 struct rtl8372n_pcs {};
 """
-code += defines(chip, "RTL8372N_") + defines(header, "RTL837x_")
+code += defines(chip, "RTL8372N_") + defines(header, "RTL837x_") + defines(chip, "IS_SERDES_PORT")
 code += chip[chip.index("enum RTL8373_MSTP_STATE"):chip.rindex("static int rtl8372n_set_stp_state")]
 code += defines(mxl, "RTL8372N_") + defines(tag, "DSA_8021Q_")
 code += header[header.index("struct rtl837x_vlan_4k {"):header.index("struct rtl837x_vlan_data {")]
@@ -101,6 +101,7 @@ code += chip[chip.rindex("static const struct {", 0, chip.index("} rtl8372n_floo
              chip.index("static int rtl8372n_detect")]
 code += r"""
 struct netlink_ext_ack;
+struct phy_device;
 struct switchdev_obj_port_vlan {
     u16 vid, flags;
     struct { struct net_device *orig_dev; } obj;
@@ -120,9 +121,10 @@ struct rtl837x_priv {
 struct rtl837x_ops {
     int (*get_vlan_4k)(struct rtl837x_priv *, u32, struct rtl837x_vlan_4k *);
     int (*set_vlan_4k)(struct rtl837x_priv *, const struct rtl837x_vlan_4k *);
+    int (*phy_write_c45)(struct rtl837x_priv *, int, int, int, u16);
 };
 struct net_device {
-    bool detached, down, dsa, vlan_filtering, upper;
+    bool detached, down, dsa, vlan_filtering, upper, running;
     int events;
     u16 pvid, proto;
 };
@@ -134,6 +136,7 @@ static int br_vlan_get_pvid(struct net_device *dev, u16 *pvid) { *pvid=dev->pvid
 static struct net_device devices[9];
 #define netif_device_detach(d) ((d)->detached=true)
 #define netif_carrier_off(d) ((d)->down=true)
+#define netif_running(d) ((d)->running)
 #define netdev_uses_dsa(d) ((d)->dsa)
 #define linkwatch_fire_event(d) ((d)->events++)
 struct dsa_port {
@@ -166,7 +169,7 @@ static struct dsa_port ports[9];
 #define ASSERT_RTNL() ((void)0)
 #define BR_KERNEL_STP 1
 #define SWITCHDEV_F_SKIP_EOPNOTSUPP 2
-struct net_bridge { int stp_enabled; };
+struct net_bridge { int stp_enabled; struct net_device *dev; };
 struct net_bridge_port { struct net_bridge *br; struct net_device *dev; };
 struct net_bridge_vlan { struct net_bridge *br; struct net_bridge_port *port; u16 vid; u8 state; };
 struct net_bridge_vlan_group { u16 pvid; u8 state; };
@@ -262,6 +265,16 @@ static int put(struct rtl837x_priv *p, const struct rtl837x_vlan_4k *vlan)
     if (!fail || late_error) vlans[vlan->vid] = *vlan;
     return fail ? -EIO : 0;
 }
+static int phy_write(struct rtl837x_priv *priv, int port, int devad, int reg, u16 val)
+{
+    assert(port>=4 && port<=7 && devad==31 && reg==0xa610);
+    assert(val==0x2058 || val==0x2858);
+    if (val==0x2058 && !ports[port].bridge && priv->tag_proto==DSA_TAG_PROTO_MXL862_8021Q) {
+        assert(!priv->chip_data->mxl_filtering && !priv->chip_data->mxl_faults);
+        assert(!priv->chip_data->c2s_count && !(regs[RTL8373_VLAN_CTRL_ADDR] & 4));
+    }
+    return fault() ? -EIO : 0;
+}
 static int vlan_vid_add(struct net_device *dev, u16 proto, u16 vid)
 {
     assert(dev==&devices[3] && proto==htons(ETH_P_8021Q) && !filters[vid]);
@@ -321,10 +334,10 @@ for name in ("drop_untagged", "set_pvid", "set_tag_rtl", "teardown_tag_rtl", "se
              "port_stp_state_set",
              "set_egress_mode", "vlan_filtering", "port_vlan_change", "vlan_add", "vlan_del",
              "port_add_isolation", "port_remove_isolation", "port_bridge_leave",
-             "port_bridge_join", "teardown"):
+             "port_bridge_join", "port_enable", "port_disable", "teardown"):
     code += function(chip, "rtl8372n_" + name)
 code += r"""
-static struct rtl837x_ops ops = {get, put};
+static struct rtl837x_ops ops = {get, put, phy_write};
 static struct rtl8372n chip;
 static struct rtl837x_priv priv = {&chip, &ops, DSA_TAG_PROTO_RTL8_4, regs};
 static struct dsa_switch ds = {&priv};
@@ -391,6 +404,7 @@ static void reset(void)
     for (int i=0; i<ARRAY_SIZE(misses); i++) regs[misses[i]] = OLD_MISS(i);
     regs[RTL8373_VLAN_CTRL_ADDR] = RTL8373_VLAN_CTRL_CVLAN_FILTER_MASK;
     for (int p=3; p<=8; ++p) {
+        devices[p].running = true;
         ports[p] = (struct dsa_port){.ds=&ds,.index=p,.conduit=&devices[3],.user=p>3 ? &devices[p] : NULL};
         regs[RTL8373_PORT_ISO_PORT_PMSK_ADDR(p)] = p==3 ? GENMASK(8,4) : BIT(3);
         assert(!rtl8372n_set_egress_mode(&priv,p,false));
@@ -889,6 +903,157 @@ static void check_transparent(void)
     check_tags(true);
 }
 
+/* net/core/dev.c updates netif_running() before ndo_open/ndo_stop. */
+static void close_port(int p)
+{
+    assert(devices[p].running);
+    devices[p].running = false;
+    rtl8372n_port_disable(&ds,p);
+}
+
+static int open_port(int p)
+{
+    assert(!devices[p].running);
+    devices[p].running = true;
+    int ret = rtl8372n_port_enable(&ds,p,NULL);
+    if (ret) devices[p].running = false;
+    return ret;
+}
+
+static void check_idle_paths(void)
+{
+    const u32 active = BIT(5)|BIT(6)|BIT(7);
+    u16 rx;
+
+    assert(chip.mxl_filtering && chip.switched==active && chip.c2s_count==3);
+    assert(vlans[100].member==(BIT(3)|BIT(5)) && vlans[100].untag==BIT(5));
+    assert(vlans[200].member==(BIT(3)|BIT(6)|BIT(7)) && vlans[200].untag==(BIT(6)|BIT(7)));
+    for (int p=4; p<=8; p++) {
+        if (!(active & BIT(p))) {
+            assert(fid(p)==15 && svid(p)==3072+p);
+            assert(regs[RTL8373_PORT_ISO_PORT_PMSK_ADDR(p)]==BIT(3));
+            assert(!regs[RTL8373_L2_LRN_PORT_CONSTRT_CTRL_ADDR(p)]);
+            assert(!(vlan_flood(p,100,0,&rx) & users));
+            assert(!(vlan_flood(p,200,0,&rx) & users));
+            continue;
+        }
+        assert(regs[RTL8373_PORT_ISO_PORT_PMSK_ADDR(p)]==(BIT(3)|(active & ~BIT(p))));
+        assert(regs[RTL8373_L2_LRN_PORT_CONSTRT_CTRL_ADDR(p)]==RTL8372N_LUT_ENTRIES);
+        assert(vlan_flood(p,0,0,&rx)==(BIT(3)|(p==5 ? 0 : BIT(p^1))) && rx==3078+p);
+        assert(vlan_flood(3,0,3072+p,&rx)==BIT(p) && rx==3072+p);
+    }
+}
+
+static void idle_setup(void)
+{
+    vlan_setup();
+    for (int p=4; p<=8; p+=4) {
+        close_port(p);
+        leave(p);
+        rtl8372n_port_stp_state_set(&ds,p,BR_STATE_FORWARDING);
+        for (int i=0; i<=RTL837x_FIDMAX; i++)
+            assert(FIELD_GET(RTL8373_STP_STATE_MASK(p),regs[RTL8373_MSPT_STATE_ADDR(i)])==MSTP_DISABLE);
+    }
+    assert(!filtering(5,true));
+    check_idle_paths();
+}
+
+static void check_idle_ports(void)
+{
+    u16 rx;
+
+    idle_setup();
+    for (int p=4; p<=8; p+=4) {
+        /* Both service rows remain reserved even on an idle user. */
+        for (int off=0; off<=6; off+=6) {
+            assert(!change(5,3072+p+off,0));
+            check_transparent();
+            assert(!change(5,3072+p+off,-1));
+            check_idle_paths();
+        }
+        devices[p].upper = true;
+        assert(!change(5,100,ACCESS));
+        check_transparent();
+        devices[p].upper = false;
+        assert(!change(5,100,ACCESS));
+        check_idle_paths();
+
+        assert(!open_port(p));
+        rtl8372n_port_stp_state_set(&ds,p,BR_STATE_FORWARDING);
+        for (int i=0; i<=RTL837x_FIDMAX; i++)
+            assert(FIELD_GET(RTL8373_STP_STATE_MASK(p),regs[RTL8373_MSPT_STATE_ADDR(i)])==MSTP_FORWARDING);
+        check_transparent();
+        /* Loss of carrier alone must not make a standalone port idle. */
+        devices[p].down = true;
+        assert(!change(5,100,ACCESS));
+        check_transparent();
+        devices[p].down = false;
+        close_port(p);
+        check_idle_paths();
+        assert(!join(p,br) && (chip.switched & BIT(p)));
+        assert(!change(p,100,p==4 ? ACCESS : 0));
+        learning(p,true);
+        assert(vlan_flood(5,0,0,&rx)==(BIT(3)|BIT(p)) && rx==3083);
+        leave(p);
+        assert(!chip.pvid[p] && !(chip.vlan[100].member & BIT(p)));
+        check_idle_paths();
+    }
+    for (int p=5; p<=7; p++) {
+        close_port(p);
+        leave(p);
+    }
+    check_transparent();
+    rtl8372n_teardown(&ds);
+
+    idle_setup();
+    /* A stale customer membership must not reopen a standalone port. */
+    assert(!change(4,100,ACCESS));
+    check_transparent();
+    assert(!change(4,100,-1));
+    check_idle_paths();
+    /* During join rollback DSA calls leave before clearing dp->bridge. */
+    assert(!join(4,br));
+    rtl8372n_port_bridge_leave(&ds,4,br);
+    ports[4].bridge = 0;
+    check_transparent();
+    assert(!change(5,100,ACCESS));
+    check_idle_paths();
+    assert(!open_port(4));
+    inject = steps+1;
+    close_port(4);
+    inject = 0;
+    check_transparent();
+    assert(!open_port(8));
+    devices[3].dsa = false;
+    close_port(8);
+    check_transparent();
+    rtl8372n_teardown(&ds);
+
+    for (int p=4; p<=8; p+=4) {
+        idle_setup();
+        missed_write = RTL8373_VLAN_C2S_ENTRY_ADDR(0)+4;
+        assert(open_port(p)==-EIO);
+        assert(!devices[p].running && devices[p].detached && devices[p].down);
+        assert(!chip.switched && chip.mxl_faults==users && devices[3].events==1);
+        missed_write = UINT32_MAX;
+        assert(open_port(p)==-EIO);
+        rtl8372n_teardown(&ds);
+    }
+    puts("PASS: idle PHY and SerDes isolation, reserved SVIDs, bridge changes, reopen and stop failures");
+}
+
+static void check_full_c2s(void)
+{
+    u16 rx;
+
+    /* The last two entries share VID 521 so both must switch to a peer. */
+    assert(chip.mxl_filtering && chip.c2s_count==128);
+    assert(regs[0x57e4+8*127]==((521<<10)|BIT(8)) && regs[0x57e0+8*127]==3086);
+    assert(vlan_flood(8,521,0,&rx)==(BIT(3)|BIT(4)) && rx==3086);
+    assert(vlan_flood(4,521,0,&rx)==(BIT(3)|BIT(8)) && rx==3082);
+    assert(!vlan_flood(8,522,0,&rx));
+}
+
 static void check_mxl_vlans(void)
 {
     struct switchdev_attr attr = {.orig_dev=&devices[8], .id=SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL};
@@ -961,11 +1126,17 @@ static void check_mxl_vlans(void)
     check_filtered_paths();
     assert(!filtering(4,false));
     check_paths(users);
-    for (int i=0;i<122;i++) assert(!change(8,400+i,0));
-    assert(!filtering(4,true) && chip.c2s_count==128);
+    for (int vid=401;vid<=521;vid++) assert(!change(8,vid,0));
+    assert(!change(4,521,0));
+    assert(!filtering(4,true));
+    check_full_c2s();
     assert(!change(8,522,0));
     check_transparent();
-    assert(!change(8,522,-1) && chip.c2s_count==128);
+    assert(vlan_flood(8,521,0,&rx)==BIT(3) && rx==3080);
+    assert(vlan_flood(8,522,0,&rx)==BIT(3) && rx==3080);
+    assert(!change(8,522,-1));
+    check_full_c2s();
+    assert(!change(4,521,-1));
     leave(8);
     check_transparent();
     assert(!join(8,br) && chip.mxl_filtering && chip.c2s_count==4);
@@ -1102,6 +1273,7 @@ int main(void)
     check_vlan_failure();
     check_mxl_recovery();
     check_mxl_vlans();
+    check_idle_ports();
     check_mxl_vlan_faults();
     /* An unused port inside the range must not be included by a fixed mask. */
     reset();

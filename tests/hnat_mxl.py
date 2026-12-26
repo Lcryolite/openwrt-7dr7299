@@ -27,6 +27,8 @@ code = r"""
 #include <string.h>
 #include <arpa/inet.h>
 #include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
 typedef uint8_t u8;
@@ -112,7 +114,7 @@ struct mtk_eth { struct net_device *netdev[3]; struct mtk_mac *mac[3]; };
 enum { INVALID, UNBIND, BIND, SLOTS=11 };
 struct mtk_hnat {
     struct mtk_eth *eth;
-    bool dual_dsa, fdb_notifier;
+    bool dual_dsa, fdb_notifier, mxl_blocked, dsa_filter_pending;
     struct hnat_data { int version; } *data;
     void *fe_base;
     struct foe_entry *foe_table_cpu[CFG_PPE_NUM];
@@ -161,36 +163,58 @@ static u16 get_unaligned_be16(const u8 *p) {
     memcpy(&word,p,sizeof(word));
     return ntohs(word);
 }
-struct flow_offload_hw_path { u8 eth_src[ETH_ALEN],eth_dest[ETH_ALEN]; u16 pppoe_sid; };
+struct flow_offload_hw_path {
+    u8 eth_src[ETH_ALEN],eth_dest[ETH_ALEN];
+    u16 pppoe_sid, vlan_id[2], vlan_proto[2];
+    unsigned num_vlans;
+};
 #define netif_running(d) ((d)->flags & IFF_UP)
 #define netif_device_present(d) (!(d)->detached)
 #define is_valid_ether_addr(a) ((a)[0] && !((a)[0]&1))
 enum { BR_FDB_DYNAMIC_LEARNED, BR_FDB_ADDED_BY_EXT_LEARN, BR_FDB_LOCKED, BR_FDB_LOCAL };
 struct net_bridge_port { struct net_bridge *br; int state; };
 struct net_bridge_fdb_entry { struct net_bridge_port *dst; unsigned long flags; bool expired; };
-struct net_bridge { struct net_bridge_fdb_entry entries[2]; };
+struct net_bridge { struct net_bridge_fdb_entry entries[2]; u16 vid; };
 #define br_port_get_check_rcu(dev) ((dev)->brport)
 #define test_bit(bit,flags) (*(flags)&BIT(bit))
 #define has_expired(br,fdb) ((fdb)->expired)
 static struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,const u8 *addr,u16 vid) {
-    return !vid && addr[5]>=1 && addr[5]<=2 ? &br->entries[addr[5]-1] : NULL;
+    return vid==br->vid && addr[5]>=1 && addr[5]<=2 ? &br->entries[addr[5]-1] : NULL;
 }
 struct sk_buff {
     struct ethhdr eth;
-    int sport,mac_len,tops,cdrt;
-    u16 protocol;
-    bool vlan;
+    struct net_device *dev;
+    int sport,mac_len,tops,cdrt,ppe,skb_iif;
+    u16 protocol,local_vid,vlan_tci,vlan_proto;
+    bool vlan,wan,decap,decrypt,secpath,helper;
+    struct iphdr ip;
+    struct ipv6hdr ip6;
+    int l4_offset;
     union { struct tcphdr tcp; struct udphdr udp; } l4;
 };
 static void *skb_header_pointer(const struct sk_buff *s, int offset, int len, void *buf)
 {
-    if (offset || len > sizeof(s->l4)) return NULL;
+    if (offset != s->l4_offset || len > sizeof(s->l4)) return NULL;
     return memcpy(buf,&s->l4,len);
 }
 #define skb_hnat_sport(s) ((s)->sport)
+#define skb_hnat_ppe(s) ((s)->ppe)
+#define FROM_GE_WAN(s) ((s)->wan)
+#define skb_hnat_is_decap(s) ((s)->decap)
+#define skb_hnat_is_decrypt(s) ((s)->decrypt)
+/* bridge_vlan_access.py exercises the complete VLAN predicate. */
+#define skb_sec_path(s) ((s)->secpath)
+#define mtk_hnat_accel_type(s) (!(s)->helper)
+#define skb_vlan_tag_get(s) ((s)->vlan_tci)
+#define br_vlan_egress_rcu(s,d) ((s)->local_vid && \
+    (!(s)->vlan || ((s)->vlan_proto==htons(ETH_P_8021Q) && (s)->vlan_tci==(s)->local_vid)) && \
+    br_fdb_learned_on_rcu(d,(s)->eth.h_dest,(s)->local_vid))
 #define skb_hnat_tops(s) ((s)->tops)
 #define skb_hnat_cdrt(s) ((s)->cdrt)
 #define eth_hdr(s) (&(s)->eth)
+#define ip_hdr(s) (&(s)->ip)
+#define ipv6_hdr(s) (&(s)->ip6)
+#define skb_network_offset(s) 0
 #define skb_mac_header_len(s) ((s)->mac_len)
 #define skb_vlan_tag_present(s) ((s)->vlan)
 #define VLAN_VID_MASK 4095
@@ -198,7 +222,7 @@ static void *skb_header_pointer(const struct sk_buff *s, int offset, int len, vo
 #define HNAT_STAG_TPID_8021Q 256
 #define HNAT_STAG_TPID_8021AD 512
 #define vid_is_dsa_8021q(v) (((v)&3072)==3072)
-#define eth_type_vlan(t) ((t)==htons(ETH_P_8021Q))
+#define eth_type_vlan(t) ((t)==htons(ETH_P_8021Q) || (t)==htons(ETH_P_8021AD))
 /* The PPE table stores descriptors on word boundaries. */
 #define __packed __attribute__((packed, aligned(4)))
 #define PPE_ENTRY_SIZE 128
@@ -256,13 +280,13 @@ for macro in ("IS_DSA_TAG_PROTO_8021Q", "IS_DSA_TAG_PROTO_MTK", "HNAT_GMAC_FP", 
 for file, names in [
     ("hnat.c", ["set_gmac_ppe_fwd", "hnat_match_mac", "hnat_entry_mac_match"]),
     ("hnat_stag.c", ["hnat_dsa_get_port"]),
-    ("hnat_debugfs.c", ["__entry_delete", "hnat_print_count", "hnat_gdma_target", "hnat_stats_read"]),
+    ("hnat_debugfs.c", ["hnat_get_ppe_hash", "__entry_delete", "hnat_print_count", "hnat_gdma_target", "hnat_stats_read"]),
     ("hnat.h", ["hnat_entry_output", "hnat_entry_vlan_fields"]),
     ("hnat_stag.c", ["hnat_dsa_fill_stag"]),
     ("hnat_nf_hook.c", ["hnat_get_mac", "hnat_ingress_matches", "hnat_flow_entry_match",
-                        "ppe_fill_L2_info", "hnat_foe_entry_commit",
-                        "hnat_dsa_bridge_port", "hnat_dsa_bridge_path",
-                        "hnat_prepare_dsa_bridge", "hnat_dsa_bridge_l4", "hnat_matches_egress",
+                        "ppe_fill_L2_info", "hnat_foe_entry_commit", "hnat_fill_entry_vlans",
+                        "hnat_dsa_bridge_port", "hnat_dsa_bridge_path", "hnat_dsa_bridge_l4",
+                        "hnat_prepare_dsa_bridge", "hnat_mxl_download", "hnat_matches_egress",
                         "foe_clear_gmac_bind_entries",
                         "foe_clear_ethdev_bind_entries",
                         "gmac_ppe_fwd_enable", "hnat_dsa_bridge_ok", "hnat_refresh_conduit",
@@ -406,6 +430,30 @@ static void check_link_loss(struct net_device *user) {
     eth.netdev[0]->dsa_ptr=NULL;
     eth.netdev[0]->uppers[0].dev=NULL;
 }
+/* These are the software bucket and revalidation rules, not a model of
+ * the silicon comparator. Keep both ingress and tuple fixed across VIDs.
+ */
+static void check_vid_keys(struct foe_entry key) {
+    unsigned saved=hnat.foe_etry_num;
+    struct foe_entry other=key;
+    u16 *first,*second,*tag;
+    assert(!hnat_entry_vlan_fields(&key,&first,&second,&tag));
+    *first=100;
+    assert(!hnat_entry_vlan_fields(&other,&first,&second,&tag));
+    *first=200;
+    for (unsigned capacity=1024; capacity<=32768; capacity*=2) {
+        hnat.foe_etry_num=capacity;
+        assert(hnat_get_ppe_hash(&key)==hnat_get_ppe_hash(&other));
+    }
+    hnat.foe_etry_num=saved;
+    assert(hnat_flow_entry_match(&key,&other));
+    other.udib1.udp=!key.udib1.udp;
+    assert(!hnat_flow_entry_match(&key,&other));
+    other.udib1.udp=key.udib1.udp;
+    if (IS_IPV4_HNAPT(&other)) other.ipv4_hnapt.dport++;
+    else other.ipv6_5t_route.dport++;
+    assert(!hnat_flow_entry_match(&key,&other));
+}
 static void check_bridge_pair(struct net_device *in, struct net_device *out, int src, int dst) {
     struct sk_buff skb={.sport=src,.mac_len=ETH_HLEN,.protocol=htons(ETH_P_IP),
         .eth={.h_source={2,17,34,51,68,1},.h_dest={6,85,102,119,136,2},.h_proto=htons(ETH_P_IP)}};
@@ -446,6 +494,7 @@ static void check_bridge_pair(struct net_device *in, struct net_device *out, int
             e.ipv6_5t_route.sport=126; e.ipv6_5t_route.dport=245;
         }
         struct foe_entry key=e;
+        check_vid_keys(key);
         e=ppe_fill_L2_info(e,&path);
         assert(hnat_ingress_matches(&skb,&key));
         key.udib1.sp=dst;
@@ -530,6 +579,159 @@ static void check_bridge_pair(struct net_device *in, struct net_device *out, int
     in->dp->ds=out->dp->ds=NULL;
     hnat.data=NULL;
 }
+static void check_download(struct net_device *out) {
+    struct net_device *wan=eth.netdev[1], *conduit=eth.netdev[2];
+    struct dsa_switch ds={0};
+    struct net_bridge br={.vid=37};
+    struct net_bridge_port port={&br,BR_STATE_FORWARDING};
+    struct sk_buff skb={.sport=NR_GMAC2_PORT,.ppe=1,.skb_iif=7,.wan=true,.dev=out,
+        .mac_len=ETH_HLEN,.local_vid=37,.eth.h_dest={2,0,0,0,0,2}};
+    br.entries[1]=(struct net_bridge_fdb_entry){&port,BIT(BR_FDB_DYNAMIC_LEARNED)};
+    out->brport=&port;
+    out->br_flags=BR_LEARNING;
+    out->dp->ds=&ds;
+    observed=hnat.g_wandev=wan;
+    wan->flags=IFF_UP;
+    wan->carrier=packet_path=true;
+    assert(!hnat_get_mac(conduit) && regs[1]==BITS_GDM_ALL_FRC_P_PPE1 && !regs[2]);
+    for (int type=4;type<=6;type+=2) for (int udp=0;udp<2;udp++) {
+        struct foe_entry key=flow(type,NR_GMAC2_PORT,NR_GMAC3_PORT,0,0);
+        key.udib1.state=UNBIND;
+        key.udib1.udp=udp;
+        struct foe_entry e=key;
+        e.bfib1.ttl=1;
+        skb.protocol=skb.eth.h_proto=htons(type==4 ? ETH_P_IP : ETH_P_IPV6);
+        int len=udp ? sizeof(struct udphdr) : sizeof(struct tcphdr);
+        skb.l4_offset=type==4 ? sizeof(skb.ip) : sizeof(skb.ip6);
+        skb.ip.protocol=skb.ip6.nexthdr=udp ? IPPROTO_UDP : IPPROTO_TCP;
+        skb.ip.ihl=5;
+        skb.ip.tot_len=htons(sizeof(skb.ip)+len);
+        skb.ip6.payload_len=htons(len);
+        if (udp) skb.l4.udp.len=htons(len);
+        else skb.l4.tcp.doff=5;
+#define ALLOWED() hnat_mxl_download(&skb,out,conduit,&key,&e)
+#define REJECT(field,val) do { __auto_type save=((void)0,(field)); (field)=(val); \
+    assert(!ALLOWED()); (field)=save; } while (0)
+        assert(ALLOWED());
+        REJECT(hnat.dual_dsa,false);
+        REJECT(hnat.fdb_notifier,false);
+        REJECT(hnat.mxl_blocked,true);
+        REJECT(skb.l4_offset,0);
+        if (type==4) REJECT(skb.ip.protocol,IPPROTO_ICMP);
+        else REJECT(skb.ip6.nexthdr,IPPROTO_IPIP);
+        if (udp) REJECT(skb.l4.udp.len,htons(4));
+        REJECT(l4s_toggle,1);
+        REJECT(conduit,eth.netdev[0]);
+        REJECT(conduit->mac->dsa_ppe_bypass,false);
+        for (int i=0;i<3;i++)
+            REJECT(eth.mac[i]->ppe_idx,i==1 ? 0 : 1);
+        REJECT(skb.ppe,2);
+        REJECT(skb.sport,NR_GMAC1_PORT);
+        REJECT(key.udib1.sp,NR_GMAC3_PORT);
+        REJECT(hnat.g_wandev,conduit);
+        REJECT(skb.wan,false);
+        REJECT(skb.secpath,true);
+        REJECT(skb.helper,true);
+        REJECT(skb.skb_iif,8);
+        REJECT(observed,out);
+        REJECT(wan->uppers[0].dev,out);
+        REJECT(wan->carrier,false);
+        REJECT(skb.dev,wan);
+        REJECT(skb.vlan,true);
+        REJECT(skb.mac_len,ETH_HLEN+4);
+        REJECT(skb.eth.h_proto,htons(ETH_P_8021Q));
+        REJECT(skb.eth.h_dest[0],1);
+        REJECT(skb.tops,1);
+        REJECT(skb.cdrt,1);
+        REJECT(skb.decap,true);
+        REJECT(skb.decrypt,true);
+        REJECT(e.bfib1.ttl,0);
+        REJECT(e.bfib1.psn,1);
+        REJECT(e.bfib1.rmt,1);
+        REJECT(e.bfib1.vlan_layer,1);
+        REJECT(key.udib1.udp,!udp);
+        REJECT(key.udib1.pkt_type,IPV6_3T_ROUTE);
+        REJECT(out->dp->bridge,false);
+        REJECT(out->dp->cpu_dp->tag_ops->proto,DSA_TAG_PROTO_8021Q);
+        REJECT(out->br_flags,BR_LEARNING|BR_ISOLATED);
+        REJECT(out->brport,NULL);
+        REJECT(skb.local_vid,38);
+        REJECT(br.entries[1].expired,true);
+        REJECT(br.entries[1].dst,NULL);
+        assert(ALLOWED());
+        assert(hnat_dsa_fill_stag(out,&e,ntohs(skb.protocol),0)==out->dp->index);
+        assert(!ALLOWED() && e.bfib1.vlan_layer==1 && !e.bfib1.vpm && e.bfib1.ttl);
+        u16 *vlan1,*vlan2,*tag;
+        assert(!hnat_entry_vlan_fields(&e,&vlan1,&vlan2,&tag));
+        assert(*tag==ETH_P_8021Q && *vlan1==3072+out->dp->index && !*vlan2);
+        assert(hnat_matches_egress(&e,NR_GMAC3_PORT,out->dp));
+
+        struct flow_offload_hw_path path={.num_vlans=1,.vlan_id={37},
+                                           .vlan_proto={htons(ETH_P_8021Q)}};
+        skb.vlan=true;
+        skb.vlan_tci=37;
+        skb.vlan_proto=htons(ETH_P_8021Q);
+        assert(!hnat_fill_entry_vlans(&e,&path));
+        assert(ALLOWED());
+        REJECT(*tag,ETH_P_8021AD);
+        REJECT(*vlan1,38);
+        REJECT(*vlan2,1);
+        REJECT(skb.vlan,false);
+        REJECT(skb.vlan_proto,htons(ETH_P_8021AD));
+        REJECT(skb.local_vid,38);
+        REJECT(e.bfib1.vlan_layer,2);
+        for (int i=0;i<5;i++) {
+            const u16 invalid[]={0,3076,4095,37|4096,37|8192};
+            skb.vlan_tci=*vlan1=invalid[i];
+            assert(!ALLOWED());
+        }
+        skb.vlan_tci=*vlan1=37;
+        assert(ALLOWED() && hnat_dsa_fill_stag(out,&e,ntohs(skb.protocol),0)==out->dp->index);
+        assert(!ALLOWED() && e.bfib1.vlan_layer==2 && !e.bfib1.vpm && e.bfib1.ttl);
+        assert(*tag==ETH_P_8021Q && *vlan1==3072+out->dp->index && *vlan2==37);
+        assert(hnat_matches_egress(&e,NR_GMAC3_PORT,out->dp));
+        skb.vlan=false;
+#undef REJECT
+#undef ALLOWED
+    }
+    packet_path=wan->carrier=false;
+    wan->flags=0;
+    observed=NULL;
+    out->brport=NULL;
+    out->dp->ds=NULL;
+}
+static void check_wan_port(struct net_device *user, int gmac)
+{
+    struct dsa_switch ds={0};
+    struct net_device *conduit=user;
+    struct hnat_data data={MTK_HNAT_V3};
+    hnat.data=&data;
+    int id=gmac==NR_GMAC1_PORT ? MTK_GMAC1_ID : MTK_GMAC3_ID;
+    user->dp->ds=&ds;
+    assert(hnat_dsa_get_port(&conduit)==user->dp->index && conduit==eth.netdev[id]);
+    assert(hnat_get_mac(conduit)==eth.mac[id] && eth.mac[id]->ppe_idx==id);
+    for (int type=4; type<=6; type+=2) for (int udp=0; udp<2; udp++) {
+        struct foe_entry up=flow(type,gmac,NR_GMAC2_PORT,0,0);
+        struct foe_entry down=flow(type,NR_GMAC2_PORT,gmac,0,0);
+        struct sk_buff skb={.sport=gmac};
+        up.bfib1.udp=down.bfib1.udp=udp;
+        up.bfib1.ttl=down.bfib1.ttl=1;
+        up.bfib1.state=down.bfib1.state=UNBIND;
+        struct foe_entry a=up, b=down;
+        assert(hnat_ingress_matches(&skb,&a) && !hnat_ingress_matches(&skb,&b));
+        skb.sport=NR_GMAC2_PORT;
+        assert(hnat_ingress_matches(&skb,&b) && !hnat_ingress_matches(&skb,&a));
+        assert(hnat_dsa_fill_stag(user,&down,type==4 ? ETH_P_IP : ETH_P_IPV6,0)==user->dp->index);
+        assert(hnat_flow_entry_match(&a,&up) && hnat_flow_entry_match(&b,&down));
+        assert(!hnat_foe_entry_commit(&a,&up,BIND));
+        assert(!hnat_foe_entry_commit(&b,&down,BIND));
+        assert(a.bfib1.ttl && !a.bfib1.vlan_layer && hnat_entry_output(&a)==NR_GMAC2_PORT);
+        assert(b.bfib1.ttl && b.bfib1.vlan_layer==1 && hnat_matches_egress(&b,gmac,user->dp));
+        assert(b.bfib1.vpm==(gmac==NR_GMAC1_PORT));
+    }
+    user->dp->ds=NULL;
+    hnat.data=NULL;
+}
 static void check_switches(struct net_device *rtl, struct net_device *br, struct net_device *other) {
     struct ops ops={DSA_TAG_PROTO_MTK};
     struct dsa_port cpu={.tag_ops=&ops,.conduit=eth.netdev[0]}, ports[2]={0};
@@ -551,6 +753,20 @@ static void check_switches(struct net_device *rtl, struct net_device *br, struct
         check_bridge_pair(users+m,rtl+r,1,15);
         check_bridge_pair(rtl+r,users+m,15,1);
     }
+    /* One independent bridge per conduit may still route via the WAN. */
+    for (int m=0;m<2;m++)
+        users[m].master=users[m].uppers[0].dev=other;
+    notify(users,NETDEV_CHANGE);
+    assert(hnat_dsa_bridge_ok(eth.netdev[0]) && hnat_dsa_bridge_ok(eth.netdev[2]));
+    assert(regs[0]==BITS_GDM_ALL_FRC_P_PPE && regs[1]==BITS_GDM_ALL_FRC_P_PPE1 &&
+           regs[2]==BITS_GDM_ALL_FRC_P_PPE2);
+    for (int m=0;m<2;m++) check_wan_port(&users[m],NR_GMAC1_PORT);
+    for (int r=0;r<5;r++) check_wan_port(&rtl[r],NR_GMAC3_PORT);
+    for (int m=0;m<2;m++)
+        users[m].master=users[m].uppers[0].dev=br;
+    notify(users,NETDEV_CHANGE);
+    puts("PASS: dual bridge routing eligibility and 56 WAN actions across seven ports");
+    puts("PASS: VIDs 100 and 200 share the software IP bucket and tuple check");
     struct sk_buff pkt={.l4.tcp.doff=5};
     assert(hnat_dsa_bridge_l4(&pkt,IPPROTO_TCP,0,20));
     assert(!hnat_dsa_bridge_l4(&pkt,IPPROTO_TCP,1,20));
@@ -634,7 +850,14 @@ static void check_switches(struct net_device *rtl, struct net_device *br, struct
     br->vlan=true;
     notify(br,NETDEV_CHANGE);
     assert(!regs[0] && !regs[2] && regs[1]==BITS_GDM_ALL_FRC_P_PPE1);
+    for (int i=0;i<5;i++)
+        check_download(&rtl[i]);
+    puts("PASS: WAN/PPE1 downloads to five MXL ports, IPv4/IPv6 TCP/UDP, access and tagged TX");
     br->vlan=false;
+    hnat.dsa_filter_pending=true;
+    notify(br,NETDEV_CHANGE);
+    assert(!regs[0] && !regs[2]);
+    hnat.dsa_filter_pending=false;
     notify(br,NETDEV_CHANGE);
     assert(regs[0]==BITS_GDM_ALL_FRC_P_PPE && regs[2]==BITS_GDM_ALL_FRC_P_PPE2);
     for (int p=0;p<CFG_PPE_NUM;p++) {
@@ -886,8 +1109,48 @@ for cmd in commands:
             assert not paired(forward, reverse.replace(left, right))
             assert not paired(forward, reverse, change=("index=11", "index=21"))
             assert not paired(forward, reverse, forward.replace("index=11", "index=21"))
+
+        downloads = [*cmd, "-v", "downloads=1"]
+        assert subprocess.run([*downloads, "-f", decoder, start], capture_output=True).returncode == 2
+        for mode in ("ports", "cross", "pairs"):
+            assert subprocess.run([*downloads, "-v", f"{mode}=1", "-f", decoder, start, end],
+                                  capture_output=True).returncode == 2
+
+        # Routed IPv4 may rewrite the destination. Each MXL port has one directed tag.
+        routed, wanted = [], []
+        nat = v4.replace("NDIP=192.0.2.2", "NDIP=192.0.2.3")
+        for vid, name in enumerate(("lan3", "lan4", "lan5", "lan6", "sfp"), 3076):
+            for family, tuple_, info in (("IPV4_HNAPT", nat, 0x20504200), ("IPV6_5T_ROUTE", v6, 0x22d04200)):
+                for protocol, udp in ((6, 0), (17, 1 << 30)):
+                    slot = 200 + len(routed)
+                    routed.append(f"bytes=501|packets=5|addr=0x0|ppe=1|index={slot}|state=BIND|type={family}|"
+                                  f"prot={protocol}|SIP={tuple_}|smac={left}->dmac={right}|sp_tag=0x0081|"
+                                  f"info1={info | udp:#x}|info2=0x1e00|vlan1={vid}|vlan2=0|dscp=0")
+                    wanted.append(f"1 {slot} {family} {protocol} GDMA2 GDMA3 {name} 10 2000 -")
+        # Give each bad action its own slot so duplicate rejection cannot mask a false positive.
+        faults = [
+            ("ppe=1", "ppe=2"), ("prot=6", "prot=1"), ("IPV4_HNAPT", "IPV4_HNAT"),
+            ("0x0081", "0x8100"), ("3076", "3081"), ("3076", "3076x"), ("vlan2=0", "vlan2=1"),
+            ("0x20504200", "0x20508200"), ("state=BIND", "state=UNBIND"),
+            ("0x1e00", "0x200"), ("0x1e00", "0x3e00"), ("0x1e00", "0x81e00"),
+            (f"SIP={nat}|", ""), (f"smac={left}->dmac={right}|", ""), (right, "01:00:00:00:00:02"),
+            ("dscp=0", "dscp=1"), ("ppe=1", "ppe=1|ppe=1"), ("ppe=1", "ka_dsa_port=4|ppe=1"),
+        ] + [("0x20504200", hex(0x20504200 ^ (1 << bit)))
+             for bit in (8, 12, 14, 15, 17, 18, 21, 22, 23, 28, 30, 31)]
+        invalid = [routed[0].replace("index=200", f"index={i}").replace(old, new)
+                   for i, (old, new) in enumerate(faults, 300)]
+        duplicate = routed[0].replace("index=200", "index=400")
+        reused = routed[0].replace("index=200", "index=401")
+        entries = mixed + routed + invalid + [duplicate]
+        start.write_text("\n".join(entries + [duplicate, reused]) + "\n")
+        entries.append(reused.replace("dp=2", "dp=3"))
+        end.write_text("\n".join(s.replace("501|packets=5", "2501|packets=15").replace("4200|", "4217|")
+                                 for s in reversed(entries)) + "\n")
+        rows = subprocess.check_output([*downloads, "-f", decoder, start, end], text=True).splitlines()
+        assert rows[0] == "ppe slot type prot ingress egress port delta_packets delta_bytes customer_vid", rows
+        assert sorted(rows[1:]) == wanted, rows
         for invalid in ("0", "61", "2.5"):
             p = subprocess.run([*cmd, "-v", f"interval={invalid}", "-f", decoder, start],
                                capture_output=True, text=True)
             assert p.returncode == 2 and not p.stdout
-print("PASS: HNAT decoder, seven DSA inputs and outputs, WAN and cross-switch deltas, reversed flow pairs, PPPoE, WDMA and slot reuse")
+print("PASS: HNAT decoder, seven DSA inputs and outputs, WAN and cross-switch deltas, routed MXL downloads, reversed flow pairs, PPPoE, WDMA and slot reuse")

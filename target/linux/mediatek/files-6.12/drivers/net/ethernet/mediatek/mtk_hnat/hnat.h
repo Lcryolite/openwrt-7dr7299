@@ -1097,6 +1097,9 @@ struct mtk_hnat {
 	u8 wan_dsa_port;
 	bool dual_dsa;
 	bool fdb_notifier;
+	bool dsa_filter_pending; /* RTNL, until the bridge commits or rolls back */
+	bool mxl_blocked;
+	bool mxl_bound; /* Protected by entry_lock */
 	struct ppe_mcast_table *pmcast;
 
 	u32 foe_etry_num;
@@ -1498,6 +1501,10 @@ extern struct mtk_hnat *hnat_priv;
 
 extern struct net_device *g_rx_ppdev;
 extern struct notifier_block hnat_dsa_nb;
+extern struct notifier_block hnat_vlan_nb;
+bool hnat_mxl_device(struct net_device *dev);
+void hnat_mxl_stop(void);
+void hnat_mxl_quiesce(void);
 
 static inline int hnat_entry_output(const struct foe_entry *entry)
 {

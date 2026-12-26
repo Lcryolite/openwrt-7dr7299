@@ -1,0 +1,117 @@
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -205,11 +205,23 @@
+ 
+ #if IS_REACHABLE(CONFIG_BRIDGE)
+ bool br_skb_is_unicast_flood(const struct sk_buff *skb);
++bool br_skb_has_local_vlan(const struct sk_buff *skb);
++bool br_vlan_egress_rcu(const struct sk_buff *skb, const struct net_device *dev);
+ bool br_fdb_learned_on_rcu(const struct net_device *dev, const unsigned char *addr,
+ 			   u16 vid);
+ #else
+ static inline bool br_fdb_learned_on_rcu(const struct net_device *dev,
+ 					  const unsigned char *addr, u16 vid)
++{
++	return false;
++}
++
++static inline bool br_skb_has_local_vlan(const struct sk_buff *skb)
++{
++	return false;
++}
++
++static inline bool br_vlan_egress_rcu(const struct sk_buff *skb, const struct net_device *dev)
+ {
+ 	return false;
+ }
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -625,6 +625,7 @@
+ 	u32 backup_nhid;
+ 	/* Keep past the IP control blocks used by br_netfilter. */
+ 	bool unicast_flood;
++	u16 local_vid; /* Locally originated unicast, before egress tag removal */
+ };
+ 
+ #define BR_INPUT_SKB_CB(__skb)	((struct br_input_skb_cb *)(__skb)->cb)
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -109,6 +109,7 @@
+ 		else
+ 			br_flood(br, skb, BR_PKT_MULTICAST, false, true, vid);
+ 	} else if ((dst = br_fdb_find_rcu(br, dest, vid)) != NULL) {
++		BR_INPUT_SKB_CB(skb)->local_vid = vid;
+ 		br_forward(READ_ONCE(dst->dst), skb, false, true);
+ 	} else {
+ 		br_flood(br, skb, BR_PKT_UNICAST, false, true, vid);
+--- a/net/bridge/br_input.c
++++ b/net/bridge/br_input.c
+@@ -91,6 +91,9 @@
+ 	if (!p)
+ 		goto drop;
+ 
++	/* Defragmentation may have reused the tail of the control block. */
++	BR_INPUT_SKB_CB(skb)->local_vid = 0;
++	BR_INPUT_SKB_CB(skb)->unicast_flood = false;
+ 	br = p->br;
+ 
+ 	if (br_mst_is_enabled(p)) {
+--- a/net/bridge/br_forward.c
++++ b/net/bridge/br_forward.c
+@@ -210,6 +210,56 @@
+ }
+ EXPORT_SYMBOL_GPL(br_skb_is_unicast_flood);
+ 
++/* A packet queued before a filtering change must not fall through to
++ * ordinary DSA offload after the bridge reopens an unfiltered ingress.
++ */
++bool br_skb_has_local_vlan(const struct sk_buff *skb)
++{
++	return !!BR_INPUT_SKB_CB(skb)->local_vid;
++}
++EXPORT_SYMBOL_GPL(br_skb_has_local_vlan);
++
++/* At bridge postrouting the original lookup VID must still match the
++ * forwarding decision, including the presence or absence of a wire tag.
++ */
++bool br_vlan_egress_rcu(const struct sk_buff *skb, const struct net_device *dev)
++{
++#ifdef CONFIG_BRIDGE_VLAN_FILTERING
++	const struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_vlan *v;
++	u16 vid = BR_INPUT_SKB_CB(skb)->local_vid;
++
++	if (!vid || !p || BR_INPUT_SKB_CB(skb)->brdev != p->br->dev ||
++	    !br_vlan_enabled(p->br->dev) || br_mst_is_enabled(p) ||
++	    READ_ONCE(p->br->vlan_proto) != htons(ETH_P_8021Q) ||
++	    !ether_addr_equal(eth_hdr(skb)->h_source, p->br->dev->dev_addr))
++		return false;
++
++	vg = nbp_vlan_group_rcu(p);
++	v = vg ? br_vlan_find(vg, vid) : NULL;
++	if (!v || br_vlan_get_state(v) != BR_STATE_FORWARDING ||
++	    (br_get_pvid(vg) == vid && br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING))
++		return false;
++	if (skb_vlan_tag_present(skb)) {
++		if (skb->vlan_proto != htons(ETH_P_8021Q) || skb_vlan_tag_get(skb) != vid ||
++		    (READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED))
++			return false;
++	} else if (br_get_pvid(vg) != vid ||
++		   !(READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED)) {
++		return false;
++	}
++
++	vg = br_vlan_group_rcu(p->br);
++	v = vg ? br_vlan_find(vg, vid) : NULL;
++	return v && br_vlan_is_brentry(v) && br_vlan_get_state(v) == BR_STATE_FORWARDING &&
++	       br_fdb_learned_on_rcu(dev, eth_hdr(skb)->h_dest, vid);
++#else
++	return false;
++#endif
++}
++EXPORT_SYMBOL_GPL(br_vlan_egress_rcu);
++
+ /* called under rcu_read_lock */
+ void br_flood(struct net_bridge *br, struct sk_buff *skb,
+ 	      enum br_pkt_type pkt_type, bool local_rcv, bool local_orig,

@@ -564,6 +564,9 @@ static void hnat_refresh_conduit(int id, int gmac, enum dsa_tag_protocol proto)
 		return;
 
 	bypass = !hnat_dsa_bridge_ok(dev);
+	/* The low-priority callback can still be followed by a rollback. */
+	if (!bypass && hnat_priv->dsa_filter_pending)
+		return;
 	if (bypass == READ_ONCE(mac->dsa_ppe_bypass))
 		return;
 
@@ -594,6 +597,134 @@ static void hnat_refresh_dsa(void)
 	hnat_refresh_conduit(MTK_GMAC3_ID, NR_GMAC3_PORT, DSA_TAG_PROTO_MXL862_8021Q);
 #endif
 }
+
+/* Follow the MXL tree, including VLAN interfaces on its bridge. Events
+ * on an independent switch or software bridge do not retire downloads.
+ */
+bool hnat_mxl_device(struct net_device *dev)
+{
+	struct net_device *conduit = hnat_priv->eth->netdev[MTK_GMAC3_ID];
+	struct net_device *port;
+	struct list_head *iter;
+
+	ASSERT_RTNL();
+	if (!dev)
+		return false;
+	if (is_vlan_dev(dev))
+		dev = vlan_dev_real_dev(dev);
+	if (dev == hnat_priv->eth->netdev[MTK_GMAC2_ID] || dev == conduit)
+		return true;
+	if (!conduit)
+		return false;
+
+	guard(rcu)();
+	netdev_for_each_upper_dev_rcu(conduit, port, iter)
+		if (dsa_user_dev_check(port) &&
+		    (port == dev || netdev_master_upper_dev_get_rcu(port) == dev))
+			return true;
+	return false;
+}
+
+/* VLAN switchdev notifications precede the bridge commit and may abort
+ * without a matching completion. Defer rearming until the RTNL writer has
+ * finished, including its rollback. Never reopen a shared VLAN ingress.
+ */
+static void hnat_mxl_resume(struct work_struct *work)
+{
+	guard(rtnl)();
+	hnat_priv->dsa_filter_pending = false;
+	hnat_refresh_dsa();
+	if (READ_ONCE(hnat_priv->mxl_blocked)) {
+		hnat_flush_begin();
+		WRITE_ONCE(hnat_priv->mxl_blocked, false);
+		hnat_flush_end();
+	}
+}
+
+static DECLARE_WORK(hnat_mxl_work, hnat_mxl_resume);
+
+void hnat_mxl_quiesce(void)
+{
+	bool bound;
+
+	ASSERT_RTNL();
+	if (!hnat_priv->dual_dsa || READ_ONCE(hnat_priv->mxl_blocked))
+		return;
+
+	/* Serialize with the final commit, including packets that have
+	 * already passed the bridge and FDB eligibility checks.
+	 */
+	scoped_guard(spinlock_bh, &hnat_priv->entry_lock) {
+		WRITE_ONCE(hnat_priv->mxl_blocked, true);
+		bound = hnat_priv->mxl_bound;
+		hnat_priv->mxl_bound = false;
+	}
+	if (bound)
+		foe_clear_gmac_bind_entries(NR_GMAC3_PORT, NULL);
+	schedule_work(&hnat_mxl_work);
+}
+
+void hnat_mxl_stop(void)
+{
+	cancel_work_sync(&hnat_mxl_work);
+}
+
+static int hnat_vlan_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	const struct switchdev_notifier_port_attr_info *info = ptr;
+	const struct switchdev_notifier_port_obj_info *obj = ptr;
+	const struct switchdev_attr *attr;
+	struct net_device *orig;
+	bool filtering = false;
+
+	if (!hnat_priv->dual_dsa)
+		return NOTIFY_DONE;
+	switch (event) {
+	case SWITCHDEV_PORT_OBJ_ADD:
+	case SWITCHDEV_PORT_OBJ_DEL:
+		if (obj->obj->id != SWITCHDEV_OBJ_ID_PORT_VLAN)
+			return NOTIFY_DONE;
+		orig = obj->obj->orig_dev;
+		break;
+	case SWITCHDEV_PORT_ATTR_SET:
+		attr = info->attr;
+		orig = attr->orig_dev;
+		switch (attr->id) {
+		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
+			/* The proposed flag is already visible. Shut down ingress
+			 * before DSA opens any new VLAN, even on a later error.
+			 */
+			filtering = true;
+			hnat_priv->dsa_filter_pending = true;
+			if (attr->u.vlan_filtering)
+				hnat_refresh_dsa();
+			break;
+		case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
+			if (!(attr->u.brport_flags.mask & (BR_LEARNING | BR_ISOLATED | BR_PORT_LOCKED)))
+				return NOTIFY_DONE;
+			break;
+		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
+		case SWITCHDEV_ATTR_ID_PORT_VLAN_STATE:
+		case SWITCHDEV_ATTR_ID_PORT_STP_STATE:
+			break;
+		default:
+			return NOTIFY_DONE;
+		}
+		break;
+	default:
+		return NOTIFY_DONE;
+	}
+	if (hnat_mxl_device(orig) || hnat_mxl_device(switchdev_notifier_info_to_dev(ptr)))
+		hnat_mxl_quiesce();
+	else if (filtering)
+		schedule_work(&hnat_mxl_work);
+	return NOTIFY_DONE;
+}
+
+struct notifier_block hnat_vlan_nb = {
+	.notifier_call = hnat_vlan_event,
+	.priority = INT_MAX,
+};
 
 static bool hnat_board_dsa_user(struct net_device *dev)
 {
@@ -3037,14 +3168,104 @@ static bool hnat_prepare_dsa_bridge(const struct foe_entry *key, struct foe_entr
 	return true;
 }
 
+static unsigned int mtk_hnat_accel_type(struct sk_buff *skb);
+
+/* Filtered switch ingress stays on PDMA. Only the dedicated, unstacked
+ * WAN may supply the key for a routed download. Its result is a single
+ * directed MXL tag with at most one inner customer tag.
+ */
+static bool hnat_mxl_download(struct sk_buff *skb, const struct net_device *out,
+			      const struct net_device *conduit, const struct foe_entry *key,
+			      struct foe_entry *entry)
+{
+#if IS_ENABLED(CONFIG_NET_DSA) && defined(CONFIG_MEDIATEK_NETSYS_V3)
+	struct mtk_eth *eth = hnat_priv->eth;
+	struct net_device *wan = eth->netdev[MTK_GMAC2_ID];
+	struct net_device *upper;
+	struct list_head *iter;
+	const struct dsa_port *dp;
+	const struct ethhdr *hdr = eth_hdr(skb);
+
+	if (!hnat_priv->dual_dsa || !READ_ONCE(hnat_priv->fdb_notifier) ||
+	    READ_ONCE(hnat_priv->mxl_blocked) || READ_ONCE(l4s_toggle) ||
+	    !wan || wan != READ_ONCE(hnat_priv->g_wandev) ||
+	    !conduit || conduit != eth->netdev[MTK_GMAC3_ID] ||
+	    !eth->mac[MTK_GMAC1_ID] || !eth->mac[MTK_GMAC2_ID] || !eth->mac[MTK_GMAC3_ID] ||
+	    !READ_ONCE(eth->mac[MTK_GMAC3_ID]->dsa_ppe_bypass) ||
+	    READ_ONCE(eth->mac[MTK_GMAC1_ID]->ppe_idx) != 0 ||
+	    READ_ONCE(eth->mac[MTK_GMAC2_ID]->ppe_idx) != 1 ||
+	    READ_ONCE(eth->mac[MTK_GMAC3_ID]->ppe_idx) != 2 ||
+	    CFG_PPE_NUM != 3 || skb_hnat_ppe(skb) != 1 ||
+	    skb_hnat_sport(skb) != NR_GMAC2_PORT || key->udib1.sp != NR_GMAC2_PORT ||
+	    !FROM_GE_WAN(skb) || dev_get_by_index_rcu(&init_net, skb->skb_iif) != wan ||
+	    !netif_running(wan) || !netif_carrier_ok(wan) || !netif_device_present(wan) ||
+	    !net_eq(dev_net(out), &init_net))
+		return false;
+	netdev_for_each_upper_dev_rcu(wan, upper, iter)
+		return false;
+
+	if (skb->dev != out || skb_mac_header_len(skb) != ETH_HLEN ||
+	    hdr->h_proto != skb->protocol || !is_valid_ether_addr(hdr->h_dest) ||
+	    skb_hnat_tops(skb) || skb_hnat_cdrt(skb) || skb_hnat_is_decap(skb) ||
+	    skb_hnat_is_decrypt(skb) || skb_sec_path(skb) || !mtk_hnat_accel_type(skb) ||
+	    entry->bfib1.psn || !entry->bfib1.ttl || entry->bfib1.rmt ||
+	    key->udib1.udp != entry->bfib1.udp ||
+	    key->udib1.pkt_type != entry->bfib1.pkt_type)
+		return false;
+
+	/* The bridge leaves tagged egress in skb metadata. Check the actual
+	 * PPE action before hnat_dsa_fill_stag() moves it into vlan2.
+	 */
+	if (skb_vlan_tag_present(skb)) {
+		u16 *vlan1, *vlan2, *tag;
+
+		if (entry->bfib1.vlan_layer != 1 ||
+		    hnat_entry_vlan_fields(entry, &vlan1, &vlan2, &tag) ||
+		    *tag != ETH_P_8021Q || *vlan2 || *vlan1 != skb_vlan_tag_get(skb) ||
+		    !*vlan1 || *vlan1 > VLAN_VID_MASK || vid_is_dsa_8021q(*vlan1))
+			return false;
+	} else if (entry->bfib1.vlan_layer) {
+		return false;
+	}
+
+	if (hdr->h_proto == htons(ETH_P_IP) && IS_IPV4_HNAPT(entry)) {
+		const struct iphdr *iph = ip_hdr(skb);
+
+		if (iph->ihl != 5 || !hnat_dsa_bridge_l4(skb, iph->protocol,
+				skb_network_offset(skb) + sizeof(*iph),
+				ntohs(iph->tot_len) - sizeof(*iph)))
+			return false;
+	} else if (hdr->h_proto == htons(ETH_P_IPV6) && IS_IPV6_5T_ROUTE(entry)) {
+		const struct ipv6hdr *ip6h = ipv6_hdr(skb);
+
+		if (!hnat_dsa_bridge_l4(skb, ip6h->nexthdr,
+				skb_network_offset(skb) + sizeof(*ip6h),
+				ntohs(ip6h->payload_len)))
+			return false;
+	} else {
+		return false;
+	}
+
+	dp = dsa_port_from_netdev((struct net_device *)out);
+	return !IS_ERR(dp) && READ_ONCE(dp->bridge) && dp->cpu_dp->conduit == conduit &&
+	       dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q &&
+	       netif_device_present(out) && netif_running(out) && netif_carrier_ok(out) &&
+	       !br_port_flag_is_set(out, BR_ISOLATED | BR_PORT_LOCKED) &&
+	       br_port_flag_is_set(out, BR_LEARNING) && br_vlan_egress_rcu(skb, out);
+#else
+	return false;
+#endif
+}
+
 static int skb_to_hnat_info(struct sk_buff *skb,
 			    const struct net_device *dev,
 			    struct foe_entry *foe,
 			    struct flow_offload_hw_path *hw_path, u32 generation,
-			    bool dsa_bridge)
+			    bool dsa_bridge, bool bridge_hook)
 {
 	struct net_device *master_dev = (struct net_device *)dev;
 	struct foe_entry entry = { 0 }, key = *foe;
+	bool download = false;
 	struct mtk_mac *mac = NULL;
 	struct iphdr *iph;
 	struct ipv6hdr *ip6h;
@@ -3549,12 +3770,17 @@ hnat_entry_bind:
 
 	if (IS_LAN_GRP(dev) || IS_WAN(dev)) { /* Forward to GMAC Ports */
 		port_id = hnat_dsa_get_port(&master_dev);
-		if (port_id >= 0) {
-			if (hnat_dsa_fill_stag(dev, &entry, h_proto, mape) < 0)
-				return -1;
-		}
-
 		mac = hnat_get_mac(master_dev);
+		if (mac && port_id >= 0 && bridge_hook && br_skb_has_local_vlan(skb))
+			return -1;
+		if (!mac && port_id >= 0 && bridge_hook && !dsa_bridge && !mape && !h_offset &&
+		    hw_path->virt_dev == dev && hw_path->dev == dev &&
+		    hnat_mxl_download(skb, dev, master_dev, &key, &entry)) {
+			download = true;
+			mac = hnat_priv->eth->mac[MTK_GMAC3_ID];
+		}
+		if (port_id >= 0 && hnat_dsa_fill_stag(dev, &entry, h_proto, mape) < 0)
+			return -1;
 		if (!mac || (port_id < 0 && netdev_uses_dsa(master_dev)))
 			return -1;
 		gmac = HNAT_GMAC_FP(mac->id);
@@ -3801,10 +4027,13 @@ hnat_entry_bind:
 	 * we should not modify it right now.
 	 */
 	if (unlikely(!hnat_can_bind(generation) || foe->udib1.state != UNBIND ||
+		     (download && READ_ONCE(hnat_priv->mxl_blocked)) ||
 		     !hnat_flow_entry_match(&key, foe))) {
 		spin_unlock_bh(&hnat_priv->entry_lock);
 		return -1;
 	}
+	if (download)
+		hnat_priv->mxl_bound = true;
 	hnat_foe_entry_commit(foe, &entry, BIND);
 	spin_unlock_bh(&hnat_priv->entry_lock);
 
@@ -4847,7 +5076,7 @@ static unsigned int mtk_hnat_nf_post_routing(
 				break;
 		}
 
-		skb_to_hnat_info(skb, out, entry, &hw_path, generation, dsa_bridge);
+		skb_to_hnat_info(skb, out, entry, &hw_path, generation, dsa_bridge, !fn);
 		break;
 	case UN_HIT:
 		/* All 4 ways of the bucket are occupied, PPE reports the last way */

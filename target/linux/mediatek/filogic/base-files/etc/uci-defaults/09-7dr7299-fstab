@@ -1,0 +1,16 @@
+. /lib/functions.sh
+
+[ "$(board_name)" = "tplink,tl-7dr7299-v1" ] || exit 0
+[ -x /sbin/block ] || exit 0
+[ ! -e /etc/config/fstab ] || exit 0
+
+cat > /etc/config/fstab <<'EOF'
+config global
+	option anon_swap '0'
+	option anon_mount '0'
+	option anon_usb_ext4 '1'
+	option auto_swap '1'
+	option auto_mount '1'
+	option delay_root '5'
+	option check_fs '0'
+EOF

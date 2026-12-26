@@ -1181,12 +1181,14 @@ static void rtl8372n_get_ethtool_stats(struct dsa_switch *ds, int port, uint64_t
 
 	mutex_lock(&priv->mib_lock);
 	for (i = 0; i < priv->num_mib_counters; i++) {
-		u64 mibvalue = 0;
+		u64 mibvalue;
 
 		mib = &priv->mib_counters[i];
 		ret = priv->ops->get_mib_counter(priv, port, mib, &mibvalue);
 		if (ret) {
-			dev_err(priv->dev, "[%s]: Error reading MIB counter %s\n", __func__,
+			/* A failed sample must not look like an idle port. */
+			mibvalue = U64_MAX;
+			dev_err_ratelimited(priv->dev, "[%s]: Error reading MIB counter %s\n", __func__,
 				mib->name);
 		}
 		data[i] = mibvalue;
@@ -1198,8 +1200,7 @@ static void rtl8372n_get_ethtool_stats(struct dsa_switch *ds, int port, uint64_t
 	if (ret)
 		dev_err_ratelimited(priv->dev, "port %d: cannot read learned count (%d)\n",
 				    port, ret);
-	else
-		data[i] = count;
+	data[i] = ret ? U64_MAX : count;
 
 	/* The C2S table is shared by all users. Count only active entries. */
 	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q) {
@@ -1769,34 +1770,46 @@ static int rtl8372n_set_stp_state(struct dsa_switch *ds, int port, u8 state);
 
 /* The 4K table is shared by C-VLANs and service VLANs. Never use a
  * service row as a customer row, even if its current members agree.
- * C-VLAN filtering is global, so a standalone user or an 802.1Q upper
- * must keep its transparent path. Count the exact matches before MDIO.
+ * C-VLAN filtering is global. Only a standalone user that is down can
+ * do without its transparent path. Its two SVIDs are still reserved.
+ * Return the bridge port mask, or zero to keep forwarding in software.
  */
-static bool rtl8372n_mxl_vlan_ready(struct dsa_switch *ds)
+static u16 rtl8372n_mxl_vlan_ready(struct dsa_switch *ds)
 {
 	struct rtl837x_priv *priv = ds->priv;
 	struct rtl8372n *chip = priv->chip_data;
 	struct dsa_port *dp;
-	u16 proto, vid;
+	u16 bridged = 0, proto, vid;
 	int rules = 0;
 
+	/* A failed user setup can leave service rows on an unused port. */
+	if (dsa_user_ports(ds) != chip->tagged_ports)
+		return 0;
 	dsa_switch_for_each_user_port(dp, ds) {
 		vid = dsa_tag_8021q_standalone_vid(dp);
-		if (!dp->bridge || !dp->user || vlan_uses_dev(dp->user) ||
-		    chip->vlan[vid].member || chip->vlan[vid + RTL8372N_RX_PORT_OFFSET].member ||
-		    br_vlan_get_proto(dsa_port_bridge_dev_get(dp), &proto) ||
+		if (!dp->user || !netdev_uses_dsa(dsa_port_to_conduit(dp)) ||
+		    vlan_uses_dev(dp->user) || chip->vlan[vid].member ||
+		    chip->vlan[vid + RTL8372N_RX_PORT_OFFSET].member)
+			return 0;
+		if (!dp->bridge) {
+			if (netif_running(dp->user))
+				return 0;
+			continue;
+		}
+		if (br_vlan_get_proto(dsa_port_bridge_dev_get(dp), &proto) ||
 		    proto != ETH_P_8021Q)
-			return false;
+			return 0;
+		bridged |= BIT(dp->index);
 	}
 
 	for (vid = 1; vid < RTL8372N_VLAN_MAX; vid++) {
-		if (chip->vlan[vid].blocked)
-			return false;
+		if (chip->vlan[vid].blocked || (chip->vlan[vid].member & ~bridged))
+			return 0;
 		rules += hweight16(chip->vlan[vid].member);
 		if (rules > RTL837x_C2SIDXMAX + 1)
-			return false;
+			return 0;
 	}
-	return rules != 0;
+	return rules ? bridged : 0;
 }
 
 static int rtl8372n_mxl_port_vlan(struct rtl837x_priv *priv, int port, bool enable)
@@ -1935,14 +1948,25 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 	u16 cpu = dsa_cpu_ports(ds), cpu_pvid = 0;
 	struct dsa_port *dp;
 	int port, ret;
-	u16 vid;
+	u16 bridged, vid;
 
-	if (chip->mxl_failed || chip->mxl_filtering || !rtl8372n_mxl_vlan_ready(ds))
+	if (chip->mxl_failed)
+		return 0;
+	bridged = rtl8372n_mxl_vlan_ready(ds);
+	/* A down port can join an already filtered bridge before VLAN replay. */
+	if (chip->mxl_filtering) {
+		if (chip->switched == bridged)
+			return 0;
+		ret = rtl8372n_mxl_vlan_stop(ds);
+		if (ret)
+			return ret;
+	}
+	if (!bridged)
 		return 0;
 	dsa_switch_for_each_user_port(dp, ds) {
 		if (!rtl8372n_mxl_cpu_only(dp))
 			return -EIO;
-		if (!cpu_pvid)
+		if (!cpu_pvid && (bridged & BIT(dp->index)))
 			cpu_pvid = dsa_tag_8021q_standalone_vid(dp) + RTL8372N_RX_PORT_OFFSET;
 	}
 	ret = rtl837x_reg_bits_read(priv, RTL8373_VLAN_CTRL_ADDR, GENMASK(2, 0),
@@ -1996,6 +2020,8 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 			return ret;
 	}
 	dsa_switch_for_each_user_port(dp, ds) {
+		if (!(bridged & BIT(dp->index)))
+			continue;
 		ret = rtl8372n_mxl_port_vlan(priv, dp->index, true);
 		if (ret)
 			return ret;
@@ -2008,6 +2034,8 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 		return ret;
 	dsa_switch_for_each_user_port(dp, ds) {
 		port = dp->index;
+		if (!(bridged & BIT(port)))
+			continue;
 		if (dp->learning) {
 			ret = rtl837x_reg_write(priv, RTL8373_L2_LRN_PORT_CONSTRT_CTRL_ADDR(port),
 						 RTL8372N_LUT_ENTRIES);
@@ -2016,11 +2044,11 @@ static int rtl8372n_mxl_vlan_start(struct dsa_switch *ds)
 		}
 		ret = rtl8372n_mxl_write(priv, RTL8373_PORT_ISO_PORT_PMSK_ADDR(port),
 					  RTL8373_PORT_ISO_PORT_PMSK_PMSK_MASK,
-					  cpu | (chip->tagged_ports & ~BIT(port)));
+					  cpu | (bridged & ~BIT(port)));
 		if (ret)
 			return ret;
 	}
-	chip->switched = chip->tagged_ports;
+	chip->switched = bridged;
 	return 0;
 }
 
@@ -2536,6 +2564,9 @@ rtl8372n_port_bridge_leave(struct dsa_switch *ds, int port,
 		if (rtl8372n_flush_ports(priv, BIT(port), true) &&
 		    rtl8372n_flush_ports(priv, BIT(port), true))
 			rtl8372n_mxl_fallback(ds);
+		/* On join rollback DSA clears dp->bridge after this callback. */
+		if (ds->vlan_filtering && !dsa_to_port(ds, port)->bridge)
+			rtl8372n_mxl_vlan_enable(ds);
 		return;
 	}
 
@@ -2574,28 +2605,43 @@ rtl8372n_port_bridge_leave(struct dsa_switch *ds, int port,
 static int rtl8372n_port_enable(struct dsa_switch *ds, int port,
 			       struct phy_device *phy)
 {
-    struct rtl837x_priv *priv = ds->priv;
+	struct rtl837x_priv *priv = ds->priv;
 	int ret;
 
+	/* DSA sets standalone ports forwarding after this callback, including
+	 * SerDes ports which need no PHY power write.
+	 */
+	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q && dsa_is_user_port(ds, port)) {
+		struct rtl8372n *chip = priv->chip_data;
+
+		if (chip->mxl_faults & BIT(port))
+			return -EIO;
+		if (!dsa_to_port(ds, port)->bridge) {
+			ret = rtl8372n_mxl_vlan_quiesce(ds);
+			if (ret)
+				return ret;
+		}
+	}
 	if (IS_SERDES_PORT(port))
 		return 0;
 
-	ret = priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2058);
-	if (ret)
-		return ret;
-
-	return 0;
+	return priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2058);
 }
 
 static void rtl8372n_port_disable(struct dsa_switch *ds, int port)
 {
-    struct rtl837x_priv *priv = ds->priv;
+	struct rtl837x_priv *priv = ds->priv;
 
-	if (IS_SERDES_PORT(port))
-		return;
-
-	if (priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2858))
+	if (!IS_SERDES_PORT(port) &&
+	    priv->ops->phy_write_c45(priv, port, 31, 0xa610, 0x2858)) {
 		dev_err(priv->dev, "Cannot power down PHY on port %d\n", port);
+		return;
+	}
+
+	/* ndo_stop runs after netif_running() clears and DSA blocks ingress. */
+	if (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q && ds->vlan_filtering &&
+	    dsa_is_user_port(ds, port) && !dsa_to_port(ds, port)->bridge)
+		rtl8372n_mxl_vlan_enable(ds);
 }
 
 enum RTL8373_MSTP_STATE
@@ -2655,9 +2701,15 @@ static void rtl8372n_port_stp_state_set(struct dsa_switch *ds, int port, u8 stat
 {
 	struct rtl837x_priv *priv = ds->priv;
 	struct rtl8372n *chip = priv->chip_data;
+	struct dsa_port *dp = dsa_to_port(ds, port);
 	int ret;
 
-	if (chip->mxl_faults & BIT(port))
+	/* DSA requests standalone forwarding on bridge leave even if the
+	 * user is down. Keep idle ports blocked until dsa_port_enable_rt().
+	 */
+	if (chip->mxl_faults & BIT(port) ||
+	    (priv->tag_proto == DSA_TAG_PROTO_MXL862_8021Q && dsa_is_user_port(ds, port) &&
+	     !dp->bridge && dp->user && !netif_running(dp->user)))
 		state = BR_STATE_DISABLED;
 	ret = rtl8372n_set_stp_state(ds, port, state);
 

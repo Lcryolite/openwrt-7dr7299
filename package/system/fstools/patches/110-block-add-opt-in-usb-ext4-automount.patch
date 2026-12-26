@@ -1,0 +1,191 @@
+--- a/block.c
++++ b/block.c
+@@ -15,10 +15,12 @@
+ #define _GNU_SOURCE
+ #include <getopt.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <unistd.h>
+ #include <syslog.h>
+ #include <libgen.h>
+ #include <glob.h>
++#include <fnmatch.h>
+ #include <dirent.h>
+ #include <stdarg.h>
+ #include <string.h>
+@@ -84,14 +86,16 @@
+ 	unsigned int prio;
+ };
+ 
+-static struct vlist_tree mounts;
++static struct vlist_tree mounts, disabled_mounts;
+ static struct blob_buf b;
+ static LIST_HEAD(devices);
+ static int anon_mount, anon_swap, auto_mount, auto_swap, check_fs;
++static bool anon_usb_ext4;
+ static unsigned int delay_root;
+ 
+ enum {
+ 	CFG_ANON_MOUNT,
++	CFG_ANON_USB_EXT4,
+ 	CFG_ANON_SWAP,
+ 	CFG_AUTO_MOUNT,
+ 	CFG_AUTO_SWAP,
+@@ -103,6 +107,7 @@
+ static const struct blobmsg_policy config_policy[__CFG_MAX] = {
+ 	[CFG_ANON_SWAP] = { .name = "anon_swap", .type = BLOBMSG_TYPE_INT32 },
+ 	[CFG_ANON_MOUNT] = { .name = "anon_mount", .type = BLOBMSG_TYPE_INT32 },
++	[CFG_ANON_USB_EXT4] = { .name = "anon_usb_ext4", .type = BLOBMSG_TYPE_INT32 },
+ 	[CFG_AUTO_SWAP] = { .name = "auto_swap", .type = BLOBMSG_TYPE_INT32 },
+ 	[CFG_AUTO_MOUNT] = { .name = "auto_mount", .type = BLOBMSG_TYPE_INT32 },
+ 	[CFG_DELAY_ROOT] = { .name = "delay_root", .type = BLOBMSG_TYPE_INT32 },
+@@ -259,6 +264,7 @@
+ static int mount_add(struct uci_section *s)
+ {
+ 	struct blob_attr *tb[__MOUNT_MAX] = { 0 };
++	struct vlist_tree *tree = &mounts;
+ 	struct mount *m;
+ 
+ 	blob_buf_init(&b, 0);
+@@ -268,14 +274,17 @@
+ 	if (!tb[MOUNT_LABEL] && !tb[MOUNT_UUID] && !tb[MOUNT_DEVICE])
+ 		return -1;
+ 
++	/* A disabled section must also suppress USB automount. Keep it
++	 * separate so active entries and extroot lookup remain unchanged.
++	 */
+ 	if (tb[MOUNT_ENABLE] && !blobmsg_get_u32(tb[MOUNT_ENABLE]))
+-		return -1;
++		tree = &disabled_mounts;
+ 
+ 	m = malloc(sizeof(struct mount));
+ 	m->type = TYPE_MOUNT;
+ 	m->uuid = blobmsg_get_strdup(tb[MOUNT_UUID]);
+ 	m->label = blobmsg_get_strdup(tb[MOUNT_LABEL]);
+-	m->target = blobmsg_get_strdup(tb[MOUNT_TARGET]);
++	m->target = tree == &mounts ? blobmsg_get_strdup(tb[MOUNT_TARGET]) : NULL;
+ 	m->device = blobmsg_get_basename(tb[MOUNT_DEVICE]);
+ 	if (tb[MOUNT_AUTOFS])
+ 		m->autofs = blobmsg_get_u32(tb[MOUNT_AUTOFS]);
+@@ -297,11 +306,11 @@
+ 	}
+ 
+ 	if (m->uuid)
+-		vlist_add(&mounts, &m->node, m->uuid);
++		vlist_add(tree, &m->node, m->uuid);
+ 	else if (m->label)
+-		vlist_add(&mounts, &m->node, m->label);
++		vlist_add(tree, &m->node, m->label);
+ 	else if (m->device)
+-		vlist_add(&mounts, &m->node, m->device);
++		vlist_add(tree, &m->node, m->device);
+ 
+ 	return 0;
+ }
+@@ -355,6 +364,8 @@
+ 
+ 	if ((tb[CFG_ANON_MOUNT]) && blobmsg_get_u32(tb[CFG_ANON_MOUNT]))
+ 		anon_mount = 1;
++	if (tb[CFG_ANON_USB_EXT4] && blobmsg_get_u32(tb[CFG_ANON_USB_EXT4]))
++		anon_usb_ext4 = true;
+ 	if ((tb[CFG_ANON_SWAP]) && blobmsg_get_u32(tb[CFG_ANON_SWAP]))
+ 		anon_swap = 1;
+ 
+@@ -390,12 +401,13 @@
+ 	return NULL;
+ }
+ 
+-static struct mount* find_block(const char *uuid, const char *label, const char *device,
+-				const char *target)
++static struct mount *find_mount(struct vlist_tree *tree, const char *uuid,
++				 const char *label, const char *device,
++				 const char *target)
+ {
+ 	struct mount *m;
+ 
+-	vlist_for_each_element(&mounts, m, node) {
++	vlist_for_each_element(tree, m, node) {
+ 		if (m->type != TYPE_MOUNT)
+ 			continue;
+ 		if (m->uuid && uuid && !strcasecmp(m->uuid, uuid))
+@@ -411,6 +423,12 @@
+ 	return NULL;
+ }
+ 
++static struct mount* find_block(const char *uuid, const char *label, const char *device,
++				const char *target)
++{
++	return find_mount(&mounts, uuid, label, device, target);
++}
++
+ static void mounts_update(struct vlist_tree *tree, struct vlist_node *node_new,
+ 			  struct vlist_node *node_old)
+ {
+@@ -445,6 +463,7 @@
+ 	char path[64];
+ 
+ 	vlist_init(&mounts, avl_strcmp, mounts_update);
++	vlist_init(&disabled_mounts, avl_strcmp, mounts_update);
+ 
+ 	if (cfg) {
+ 		snprintf(path, sizeof(path), "%s/upper/etc/config/fstab", cfg);
+@@ -467,6 +486,7 @@
+ 	}
+ 
+ 	vlist_update(&mounts);
++	vlist_update(&disabled_mounts);
+ 	uci_foreach_element(&pkg->sections, e) {
+ 		struct uci_section *s = uci_to_section(e);
+ 
+@@ -478,6 +498,7 @@
+ 			global_add(s);
+ 	}
+ 	vlist_flush(&mounts);
++	vlist_flush(&disabled_mounts);
+ 
+ 	return 0;
+ }
+@@ -1080,8 +1101,30 @@
+ 	return err;
+ }
+ 
++static bool is_usb_ext4(const char *device, const char *fstype)
++{
++	char sysfs[NAME_MAX + sizeof("/sys/class/block//*/partition")];
++	char path[PATH_MAX];
++	glob_t parts = { 0 };
++	int ret;
++
++	if (strcmp(fstype, "ext4") || strncmp(device, "sd", 2))
++		return false;
++
++	snprintf(sysfs, sizeof(sysfs), "/sys/class/block/%s", device);
++	if (!realpath(sysfs, path) || fnmatch("*/usb[0-9]*/[0-9]*-[0-9]*/*", path, 0))
++		return false;
++
++	/* Ignore stale filesystem signatures on disks with partitions. */
++	snprintf(sysfs, sizeof(sysfs), "/sys/class/block/%s/*/partition", device);
++	ret = glob(sysfs, GLOB_NOSORT, NULL, &parts);
++	globfree(&parts);
++	return ret == GLOB_NOMATCH;
++}
++
+ static int mount_device(struct probe_info *pr, int type)
+ {
++	struct mount usb_ext4 = { .type = TYPE_MOUNT, .flags = MS_NODEV | MS_NOSUID };
+ 	struct mount *m;
+ 	struct stat st;
+ 	char *_target = NULL;
+@@ -1122,6 +1165,12 @@
+ 
+ 	if (type == TYPE_HOTPLUG)
+ 		blockd_notify("hotplug", device, m, pr);
++
++	if (!m && anon_usb_ext4 && is_usb_ext4(device, pr->type)) {
++		if (find_mount(&disabled_mounts, pr->uuid, pr->label, device, NULL))
++			return 0;
++		m = &usb_ext4;
++	}
+ 
+ 	/* Check if device should be mounted & set the target directory */
+ 	if (m) {

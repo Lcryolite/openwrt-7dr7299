@@ -2716,6 +2716,7 @@ static ssize_t hnat_wan_if_write(struct file *file, const char __user *buffer,
 		goto end;
 	}
 
+	hnat_mxl_quiesce();
 	old_dev = hnat_priv->g_wandev;
 	WRITE_ONCE(hnat_priv->g_wandev, dev);
 
@@ -3123,7 +3124,11 @@ static ssize_t hnat_l4s_toggle_write(struct file *file,
 
 	if (buf[0] == '1') {
 		pr_info("l4s is going to be enabled !\n");
-		l4s_toggle = 1;
+		WRITE_ONCE(l4s_toggle, 1);
+		if (hnat_priv->dual_dsa) {
+			guard(rtnl)();
+			hnat_mxl_quiesce();
+		}
 	} else if (buf[0] == '0') {
 		pr_info("l4s is going to be disabled !\n");
 		l4s_toggle = 0;

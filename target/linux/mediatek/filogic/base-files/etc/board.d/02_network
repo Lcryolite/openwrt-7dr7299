@@ -256,6 +256,7 @@ mediatek_setup_interfaces()
 		;;
 	tplink,tl-7dr7299-v1)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"
+		ucidef_set_interface "lan" ipaddr "192.168.6.1"
 		;;
 	tplink,tl-7dr7230-v1|\
 	tplink,tl-7dr7230-v2)

@@ -775,14 +775,21 @@ static void hnat_roam_work_handler(struct work_struct *work)
 	struct hnat_mac_filter filter = {};
 	struct hnat_roam_event *event, *tmp;
 	struct llist_node *head;
+	bool flush;
 
-	/* One walk for all FDB removals queued so far. Later notifications
-	 * queue another pass, without delaying individual roaming events.
-	 */
 	head = llist_del_all(&hnat_roam_pending);
-	if (atomic_xchg(&hnat_roam_flush, 0)) {
+	flush = atomic_xchg(&hnat_roam_flush, 0);
+	if (!head && !flush)
+		return;
+
+	/* The bridge notifies before moving fdb->dst or replacing a learned
+	 * entry under RCU or spin_lock_bh(). Wait for this batch's writers
+	 * before the walk so a new bind cannot learn the old port afterwards.
+	 */
+	synchronize_net();
+	if (flush) {
 		foe_clear_all_bind_entries();
-	} else if (head) {
+	} else {
 		if (!head->next) {
 			filter.single = llist_entry(head, struct hnat_roam_event, pending)->mac;
 		} else {
@@ -1726,8 +1733,38 @@ static void hnat_release_netdev(void)
 		dev_put(xchg(&g_rx_ppdev, NULL));
 }
 
+static int hnat_netdevice_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	/* A bypassed conduit has no ordinary hnat_get_mac() entry. Include
+	 * its directed downloads on loss of carrier, upper or namespace.
+	 */
+	if (hnat_priv->dual_dsa) {
+		switch (event) {
+		case NETDEV_CHANGE:
+			if (netif_carrier_ok(dev))
+				break;
+			fallthrough;
+		case NETDEV_PRECHANGEUPPER:
+		case NETDEV_CHANGEUPPER:
+		case NETDEV_GOING_DOWN:
+		case NETDEV_DOWN:
+		case NETDEV_UNREGISTER:
+		case NETDEV_PRE_CHANGEADDR:
+		case NETDEV_CHANGEADDR:
+		case NETDEV_PRECHANGEMTU:
+		case NETDEV_CHANGEMTU:
+			if (hnat_mxl_device(dev))
+				hnat_mxl_quiesce();
+			break;
+		}
+	}
+	return nf_hnat_netdevice_event(nb, event, ptr);
+}
+
 static struct notifier_block nf_hnat_netdevice_nb __read_mostly = {
-	.notifier_call = nf_hnat_netdevice_event,
+	.notifier_call = hnat_netdevice_event,
 };
 
 static struct notifier_block nf_hnat_netevent_nb __read_mostly = {
@@ -2117,9 +2154,12 @@ static int hnat_probe(struct platform_device *pdev)
 	/* Registration replays existing devices under RTNL. Publish the
 	 * hooks only after the device table and both notifiers are ready.
 	 */
-	err = register_switchdev_blocking_notifier(&hnat_dsa_nb);
+	err = register_switchdev_blocking_notifier(&hnat_vlan_nb);
 	if (err)
 		goto err_out;
+	err = register_switchdev_blocking_notifier(&hnat_dsa_nb);
+	if (err)
+		goto err_vlan;
 	err = register_netdevice_notifier(&nf_hnat_netdevice_nb);
 	if (err)
 		goto err_switchdev;
@@ -2164,6 +2204,9 @@ err_netdev:
 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
 err_switchdev:
 	unregister_switchdev_blocking_notifier(&hnat_dsa_nb);
+err_vlan:
+	unregister_switchdev_blocking_notifier(&hnat_vlan_nb);
+	hnat_mxl_stop();
 err_out:
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_stop(i);
@@ -2185,6 +2228,8 @@ static void hnat_remove(struct platform_device *pdev)
 	hnat_flow_entry_teardown_disable();
 	unregister_switchdev_blocking_notifier(&hnat_dsa_nb);
 	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
+	unregister_switchdev_blocking_notifier(&hnat_vlan_nb);
+	hnat_mxl_stop();
 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
 	hnat_neigh_update_cleanup();
 	ppe_dev_register_hook = NULL;

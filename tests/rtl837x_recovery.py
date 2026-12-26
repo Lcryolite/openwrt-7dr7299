@@ -457,10 +457,9 @@ static void check_failure(struct net_device *rtl, struct net_device *master)
 code = code.replace(
     "static void check_switches(", model + "static void check_switches("
 )
-assert code.count("    for (int m=0;m<2;m++)") == 1
-code = code.replace(
-    "    for (int m=0;m<2;m++)", "    check_failure(rtl,br);\n    for (int m=0;m<2;m++)"
-)
+cross_pairs = "    for (int m=0;m<2;m++) for (int r=0;r<5;r++) {"
+assert code.count(cross_pairs) == 1
+code = code.replace(cross_pairs, "    check_failure(rtl,br);\n" + cross_pairs)
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "recovery"

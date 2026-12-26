@@ -21,6 +21,20 @@ expect() {
   fi
 }
 
+expect_enabled() {
+  local status
+  # DT nodes without a status property are enabled.
+  status=$(fdtget -d okay "$dtb" "$1" status)
+  if [[ $status != okay && $status != ok ]]; then
+    echo "$1 must be enabled, got status '$status'" >&2
+    exit 1
+  fi
+  if (( $# == 2 )); then
+    expect "$1" reg "$2"
+  fi
+}
+
+fdtget -ts "$dtb" / compatible | grep -E '^tplink,tl-7dr7299-v1( |$)'
 factory=$(fdtget "$dtb" /__symbols__ factory)
 wifi=$(fdtget "$dtb" /__symbols__ pcie0)/pcie@0,0/mt7992@0,0
 expect "$factory" label Factory
@@ -55,21 +69,38 @@ expect "$boot" compatible mediatek,wocpu_boot
 [[ $(fdtget -tx "$dtb" "$ccif" reg) == "0 151a5000 0 1000 0 152a5000 0 1000 0 153a5000 0 1000" ]]
 [[ $(fdtget -tx "$dtb" "$boot" reg) == "0 15194000 0 1000 0 15294000 0 1000 0 15394000 0 1000" ]]
 
+expect "$(fdtget "$dtb" /__symbols__ ssusb1)" status okay
 eth=$(fdtget "$dtb" /__symbols__ eth)
-for dev in "$eth" "$eth"/mac@{0,1,2}; do
-  expect "$dev" status okay
+expect "$eth" status okay
+for mac in 0 1 2; do
+  expect "$eth/mac@$mac" status okay
+  expect "$eth/mac@$mac" reg "$mac"
 done
 if fdtget -p "$dtb" "$eth" | grep -Fxq mediatek,wed; then
   echo "Ethernet must leave the WED instances to WARP" >&2
   exit 1
 fi
+expect "$eth/mac@0" phy-mode internal
+expect "$eth/mac@1" phy-mode usxgmii
+expect "$eth/mac@1" managed in-band-status
+expect "$eth/mac@2" phy-mode 10gbase-r
+expect_enabled "$eth/mdio-bus"
+wan_phy=$eth/mdio-bus/ethernet-phy@1
+expect_enabled "$wan_phy" 1
+expect "$eth/mac@1" phy-handle "$(fdtget "$dtb" "$wan_phy" phandle)"
+
 gsw=$(fdtget "$dtb" /__symbols__ switch)
+expect "$gsw" status okay
 expect "$gsw" dsa,member "0 0"
+for port in 0 1; do
+  expect "$gsw/ports/port@$port" reg "$port"
+  expect "$gsw/ports/port@$port" status disabled
+done
+expect_enabled "$gsw/ports/port@6" 6
+expect "$gsw/ports/port@6" phy-mode internal
 expect "$gsw/ports/port@6" ethernet "$(fdtget "$dtb" "$eth/mac@0" phandle)"
 switch=$eth/mdio-bus/switch@1d
-expect "$(fdtget "$dtb" /__symbols__ gsw_port2)" label lan1
-expect "$(fdtget "$dtb" /__symbols__ gsw_port3)" label lan2
-expect "$eth/mac@1" phy-handle "$(fdtget "$dtb" "$eth/mdio-bus/ethernet-phy@1" phandle)"
+expect_enabled "$switch" 29
 expect "$switch" compatible realtek,rtl8372n
 fdtget -tx "$dtb" "$switch" extra-init | awk '
   NF % 3 { exit 1 }
@@ -82,10 +113,43 @@ fdtget -tx "$dtb" "$switch" extra-init | awk '
         masks["400"] != 1 || masks["40000"] != 1) exit 1
   }
 ' || { echo "Unexpected RTL8372N LED polarity masks" >&2; exit 1; }
+expect_enabled "$switch/ports/port@3" 3
+expect "$switch/ports/port@3" phy-mode 10gbase-r
 expect "$switch/ports/port@3" ethernet "$(fdtget "$dtb" "$eth/mac@2" phandle)"
+for link in "$eth"/mac@{0,2} "$gsw/ports/port@6" "$switch/ports/port@3"; do
+  expect "$link/fixed-link" speed 10000
+  fdtget "$dtb" "$link/fixed-link" full-duplex >/dev/null
+done
 tag=${3:-mxl862_8021q}
 expect "$switch/ports/port@3" dsa-tag-protocol "$tag"
 expect "$switch" dsa,member "1 0"
+
+for port in 2 3 4 5 6 7; do
+  if (( port < 4 )); then
+    node=$gsw/ports/port@$port
+    phy=$gsw/mdio/ethernet-phy@$port
+  else
+    node=$switch/ports/port@$port
+    phy=$switch/mdio/phy@$port
+  fi
+  expect_enabled "$node" "$port"
+  expect_enabled "$phy" "$port"
+  expect "$node" label "lan$((port - 1))"
+  expect "$node" phy-mode internal
+  expect "$node" phy-handle "$(fdtget "$dtb" "$phy" phandle)"
+done
+sfp=$(fdtget "$dtb" /__symbols__ sfp0)
+i2c=$(fdtget "$dtb" /__symbols__ i2c1)
+expect_enabled "$switch/ports/port@8" 8
+expect "$switch/ports/port@8" label sfp
+expect "$switch/ports/port@8" phy-mode 10gbase-r
+expect "$switch/ports/port@8" managed in-band-status
+expect "$switch/ports/port@8" sfp "$(fdtget "$dtb" "$sfp" phandle)"
+expect_enabled "$sfp"
+expect "$sfp" compatible sff,sfp
+expect "$sfp" i2c-bus "$(fdtget "$dtb" "$i2c" phandle)"
+expect "$i2c" status okay
+
 hnat=$(fdtget "$dtb" /__symbols__ hnat)
 expect "$hnat" status okay
 expect "$hnat" mtketh-soc "$(fdtget "$dtb" "$eth" phandle)"
@@ -98,25 +162,71 @@ case "$tag" in
   mxl862_8021q) expect "$hnat" mtketh-lan2 sfp ;;
   *) echo "Unexpected DSA protocol $tag" >&2; exit 1 ;;
 esac
-kernel_config=$source_dir/build_dir/target-aarch64_cortex-a53_musl/linux-mediatek_filogic/linux-6.12.123/.config
-for symbol in MEDIATEK_NETSYS_V3 NET_DSA_TAG_MTK "NET_DSA_TAG_${tag^^}" DEBUG_FS; do
+kernel_version=6.12.123
+kernel_config=$source_dir/build_dir/target-aarch64_cortex-a53_musl/linux-mediatek_filogic/linux-$kernel_version/.config
+for symbol in MEDIATEK_NETSYS_V3 BRIDGE_VLAN_FILTERING NET_DSA_TAG_MTK "NET_DSA_TAG_${tag^^}" DEBUG_FS; do
   grep -Fx "CONFIG_$symbol=y" "$kernel_config"
 done
 grep -Fx 'CONFIG_NET_MEDIATEK_HNAT=m' "$kernel_config"
-expect "$switch/ports/port@3/fixed-link" speed 10000
-for port in 4 5 6 7; do
-  expect "$switch/ports/port@$port" label "lan$((port - 1))"
-  expect "$switch/ports/port@$port" phy-handle "$(fdtget "$dtb" "$switch/mdio/phy@$port" phandle)"
-done
-expect "$switch/ports/port@8" label sfp
-expect "$switch/ports/port@8" managed in-band-status
 
 read_image_file() {
   unsquashfs -cat -o "$((header + root_offset))" "$image" "$1"
 }
 
-read_image_file etc/board.d/02_network | grep -A1 -F 'tplink,tl-7dr7299-v1)' |
-  grep -F 'ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"'
+read_image_file etc/board.d/02_network | awk '
+  /^[[:space:]]*(#|$)/ { next }
+  { $1 = $1 }
+  $0 == "mediatek_setup_interfaces()" { setup = 1 }
+  $0 == "}" { setup = 0 }
+  setup && /(^|[|])tplink,tl-7dr7299-v1[|)]/ { branches++ }
+  setup && $0 == "tplink,tl-7dr7299-v1)" { board = (previous == ";;" || previous == "case $board in") }
+  $0 == ";;" { board = 0 }
+  board && /ucidef_set_interface(s_lan_wan|_lan|_wan)?[[:space:]]/ { writes++ }
+  board && $0 == "ucidef_set_interfaces_lan_wan \"lan1 lan2 lan3 lan4 lan5 lan6 sfp\" \"eth1\"" { ports = 1 }
+  board && $0 == "ucidef_set_interface \"lan\" ipaddr \"192.168.6.1\"" { lan = 1 }
+  /(^|[^0-9.])192\.168\.6\.1([^0-9.]|$)/ { addresses++ }
+  { previous = $0 }
+  END { exit !(branches == 1 && writes == 2 && ports && lan && addresses == 1) }
+' || { echo "Expected TL-7DR7299 ports and a board-only LAN address of 192.168.6.1" >&2; exit 1; }
+read_image_file bin/config_generate | grep -F 'lan) ipad=${ipaddr:-"192.168.1.1"} ;;'
+
+commands=(sbin/block usr/sbin/ethtool etc/init.d/fstab)
+listing=$(unsquashfs -ll -o "$((header + root_offset))" "$image" "${commands[@]}" etc/rc.d/S11fstab etc/board.d)
+if grep -Fq 'squashfs-root/etc/board.d/99-lan-ip' <<< "$listing"; then
+  echo "99-lan-ip would override the board LAN address" >&2
+  exit 1
+fi
+for path in "${commands[@]}"; do
+  grep -E "^-..x.* [1-9][0-9]* .* squashfs-root/$path$" <<< "$listing" || {
+    echo "Missing executable /$path" >&2
+    exit 1
+  }
+done
+grep -F 'squashfs-root/etc/rc.d/S11fstab -> ../init.d/fstab' <<< "$listing"
+read_image_file etc/init.d/fstab | cmp - "$source_dir/package/system/fstools/files/fstab.init"
+read_image_file etc/hotplug.d/block/10-mount | cmp - "$source_dir/package/system/fstools/files/mount.hotplug"
+path=etc/uci-defaults/09-7dr7299-fstab
+read_image_file "$path" | cmp - "$source_dir/target/linux/mediatek/filogic/base-files/$path"
+read_image_file "$path" | grep -F "option anon_usb_ext4 '1'"
+
+read_image_file sbin/block | strings | grep -Fx anon_usb_ext4
+read_image_file etc/modules.d/54-usb-xhci-hcd | grep -Fx xhci-hcd
+read_image_file etc/modules.d/54-usb-xhci-mtk | grep -Fx xhci-mtk-hcd
+read_image_file etc/modules.d/usb-storage | grep -Fx usb-storage
+read_image_file etc/modules.d/usb-storage-uas | grep -Fx uas
+read_image_file etc/modules.d/30-fs-ext4 | grep -Fx ext4
+for driver in USB_XHCI_HCD:xhci-hcd USB_XHCI_MTK:xhci-mtk-hcd USB_STORAGE:usb-storage \
+    USB_UAS:uas SCSI:scsi_mod BLK_DEV_SD:sd_mod EXT4_FS:ext4; do
+  symbol=CONFIG_${driver%:*}
+  module=${driver#*:}.ko
+  if grep -Fx "$symbol=y" "$kernel_config"; then
+    read_image_file "lib/modules/$kernel_version/modules.builtin" | grep -Fx "$module"
+  else
+    grep -Fx "$symbol=m" "$kernel_config"
+    read_image_file "lib/modules/$kernel_version/$module" >/dev/null
+  fi
+done
+
 read_image_file etc/config/mtkhnat | awk '
   $1 == "config" { global = ($2 == "global" && $3 == "global") }
   global && $1 == "option" && $2 == "enable" { enabled = $3 }

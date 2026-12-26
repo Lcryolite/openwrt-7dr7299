@@ -33,14 +33,16 @@ for version in 'apk-openssl - 3.0.15-r1' 'busybox - 1.38.0-r8' 'dnsmasq-full - 2
   'libuclient20201210 - 2026.06.07~daad21fa-r2' 'zlib - 1.3.2-r2' \
   'odhcp6c - 2026.06.27~10a52220-r4' 'odhcpd-ipv6only - 2026.12.14~f2d9ebda-r1' \
   'uhttpd - 2026.11.05~93b05e0b-r3' 'wpad-openssl - 2025.08.26~ca266cc2-r11' \
-  'kmod-dsa-rtl837x - 6.12.123.2026.07.30~e306c165-r6' 'ip-bridge - 6.18.0-r2' \
-  'hnat-detect - 1-r6' 'mtwifi-cfg-ucode - 4-r2'; do
+  'kmod-dsa-rtl837x - 6.12.123.2026.07.30~e306c165-r7' 'ip-bridge - 6.18.0-r2' \
+  'block-mount - 2026.05.23~16718b6e-r2' \
+  'hnat-detect - 1-r7' 'mtwifi-cfg-ucode - 4-r2'; do
   grep -Fx "$version" "$manifest" || {
     echo "Missing reviewed package $version" >&2
     exit 1
   }
 done
 for package in fitblk kmod-pppoe ppp-mod-pppoe kmod-phy-rtl8261d kmod-sfp \
+  ethtool-full kmod-scsi-core kmod-usb-xhci-mtk kmod-usb3 kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 \
   kmod-mt_wifi7 kmod-mt_hwifi kmod-mtk_pci kmod-mt7992 kmod-mediatek_hnat mtkhnat_util \
   kmod-mtk_wed kmod-warp mt7988-wo-firmware wifi-profile \
   luci-app-mtwifi-cfg luci-theme-bootstrap firewall4 kmod-dummy kmod-nft-fullcone; do
@@ -49,7 +51,7 @@ for package in fitblk kmod-pppoe ppp-mod-pppoe kmod-phy-rtl8261d kmod-sfp \
     exit 1
   }
 done
-if grep -Ei '^(swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7dr7299-data|mihomo|dockerd|.*(maofan|nikki|oxidns|tailscale|istore|ksmbd|passwall|ipt-fullcone).*) - ' "$manifest"; then
+if grep -Ei '^(automount|ethtool|swconfig|kmod-switch-rtl837x|kmod-mt7996e|kmod-mt7992-firmware|7dr7299-data|mihomo|dockerd|.*(maofan|nikki|oxidns|tailscale|istore|ksmbd|passwall|ipt-fullcone).*) - ' "$manifest"; then
   echo "Unexpected package in clean firmware" >&2
   exit 1
 fi
@@ -61,7 +63,10 @@ mkdir "$out"
 "$source_dir/staging_dir/host/bin/fwtool" -i "$out/metadata.json" "$image"
 jq -e '.version.target == "mediatek/filogic" and
        (.supported_devices | index("tplink,tl-7dr7299-v1") != null)' "$out/metadata.json"
-cp "$image" "$recovery" "$manifest" config.buildinfo "$scripts/hnat-25.12.awk" "$out/"
+cp "$image" "$recovery" "$manifest" config.buildinfo "$scripts/hnat-25.12.awk" \
+  "$scripts/rtl-vlan-sample.sh" "$scripts/rtl-vlan-check.awk" \
+  "$scripts/check-vlan-isolation.py" "$scripts/mxl-vid-plan.py" "$out/"
 cd "$out"
 printf '%s\n' "$tag" > dsa-tag-protocol
-sha256sum *.itb *.manifest config.buildinfo metadata.json dsa-tag-protocol hnat-25.12.awk | tee SHA256SUMS
+sha256sum *.itb *.manifest config.buildinfo metadata.json dsa-tag-protocol hnat-25.12.awk \
+  rtl-vlan-sample.sh rtl-vlan-check.awk check-vlan-isolation.py mxl-vid-plan.py | tee SHA256SUMS

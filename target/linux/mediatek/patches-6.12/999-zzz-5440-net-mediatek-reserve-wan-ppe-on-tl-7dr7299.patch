@@ -1,0 +1,15 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -2776,6 +2776,12 @@
+ 		}
+ 		val = i;
+ 	}
++
++	/* The WAN download key must remain on its own PPE. */
++	if (IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) &&
++	    of_machine_is_compatible("tplink,tl-7dr7299-v1") &&
++	    ((gmac_id == MTK_GMAC2_ID) != (val == 1)))
++		return -EBUSY;
+ 
+ 	/* Serialize the override with DSA bridge and VLAN transitions. */
+ 	if (!rtnl_trylock())

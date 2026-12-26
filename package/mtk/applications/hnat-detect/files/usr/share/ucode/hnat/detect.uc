@@ -148,28 +148,29 @@ let wan_phys = filter(wan_gmacs, sysnet.has_phy);
 let wan_ports = filter(wan_eps, dev => sysnet.is_switch_port_on_gmac(dev, roots));
 let wan_name = wan_phys[0] || wan_ports[0] || wan_gmacs[0] || null;
 
-/* LAN selection:
- * Prefer a switch prefix (or port name), otherwise a GMAC root in the primary source.
- * WAN may share the LAN prefix. No LAN -> keep GMAC settings and continue Rx PPD cleanup.
+/* Build disjoint prefixes across all sources sharing the WAN. Deriving LAN
+ * from just the primary bridge can waste both slots on "lan1" and "lan".
+ * Prefer the widest coverage, keeping switch ports first on ties.
  */
-let lan_name = get_lan_names(lan_eps)[0] || null;
+let lan_names = get_lan_names(all_lan_eps);
+function pick_lan_name(endpoints, skip) {
+	let best = null, covered = 0;
+	for (let name in lan_names) {
+		if (name == skip)
+			continue;
+		let count = length(filter(endpoints, dev => index(dev, name) == 0));
+		if (count > covered) {
+			best = name;
+			covered = count;
+		}
+	}
+	return best;
+}
 
+let lan_name = pick_lan_name(lan_eps);
+let lan2_name = (lan_name && pick_lan_name(all_lan_eps, lan_name)) || '/';
 if (!lan_name)
 	log.warn('skip: cannot resolve LAN endpoint safely');
-
-/* LAN2 selection:
- * - Cover source endpoints not matched by LAN, including DSA ports such as sfp.
- * - Prefer switch prefixes or port names, then GMAC roots. Use "/" when unused.
- */
-let lan2_name = '/';
-if (lan_name) {
-	for (let name in get_lan_names(all_lan_eps)) {
-		if (index(name, lan_name) == 0)
-			continue;
-		lan2_name = name;
-		break;
-	}
-}
 
 /* Uncovered endpoints do not prevent applying settings or cleaning up Rx PPD. */
 if (lan_name) {
