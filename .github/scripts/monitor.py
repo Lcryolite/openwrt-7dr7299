@@ -10,7 +10,6 @@ import subprocess
 import sys
 
 SHA = r"[0-9a-f]{40}"
-STAGE = "scripts/stage-25.12.py"
 PINS = "configs/review-25.12.conf"
 OFFICIAL = "immortalwrt/immortalwrt"
 RELEASE = "openwrt-25.12"
@@ -18,22 +17,22 @@ LEDE = "coolsnowwolf/lede"
 KERNEL = "https://cdn.kernel.org/pub/linux/kernel/v6.x/"
 # Name, repository, branch, pin file and pattern, optional path to compare.
 SOURCES = [
-    ("Linux 6.12", None, None, "scripts/kernel-25.12.sh", r"LINUX_VERSION-6\.12 = \.(\d+)", None),
+    ("Linux 6.12", None, None, "target/linux/generic/kernel-6.12", r"LINUX_VERSION-6\.12 = \.(\d+)", None),
     ("ImmortalWrt packages", OFFICIAL, RELEASE, PINS, f"official=({SHA})", "package"),
     ("ImmortalWrt kernel", OFFICIAL, RELEASE, PINS, f"official=({SHA})", "target/linux"),
-    ("Wi-Fi 7", "chasey-dev/immortalwrt-mt798x-rebase", "25.12-dev-wifi7", STAGE, f'BASE = "({SHA})"', None),
-    ("Board", LEDE, "master", STAGE, f'BOARD = f"{{LEDE}}/({SHA})"', "target/linux/mediatek"),
-    ("Switch", LEDE, "master", STAGE, f'SWITCH = f"{{LEDE}}/({SHA})"', "package/kernel/rtl837x-dsa"),
-    ("PCS", "FROZENJJ/openwrt-7dr7299", "HEAD", STAGE, f'PCS = "FROZENJJ/openwrt-7dr7299/({SHA})"',
+    ("Wi-Fi 7", "chasey-dev/immortalwrt-mt798x-rebase", "25.12-dev-wifi7", PINS, f"sdk=({SHA})", None),
+    ("Board", LEDE, "master", PINS, f"board=({SHA})", "target/linux/mediatek"),
+    ("Switch", LEDE, "master", PINS, f"switch=({SHA})", "package/kernel/rtl837x-dsa"),
+    ("PCS", "FROZENJJ/openwrt-7dr7299", "HEAD", PINS, f"pcs=({SHA})",
      "patches/6.12/rtl837x-phylink-get-state.patch"),
     ("RTL837x", "airjinkela/rtl837x-dsa-driver", "HEAD", PINS, f"rtl837x=({SHA})", None),
     ("RTL8261D", "RuijieNetworksCommunity/rtl8261-phy-driver", "HEAD",
-     "immortalwrt/package/kernel/rtl8261d/Makefile", f"PKG_SOURCE_VERSION:=({SHA})", None),
+     PINS, f"rtl8261d=({SHA})", None),
 ]
-for feed in ("luci", "packages"):
-    SOURCES.append(("LuCI" if feed == "luci" else "Packages", f"immortalwrt/{feed}", RELEASE,
-                    "configs/feeds-25.12.conf",
-                    rf"src-git {feed} https://github\.com/immortalwrt/{feed}\.git\^({SHA})", None))
+for feed in ("luci", "packages", "routing", "telephony", "video"):
+    owner = "immortalwrt" if feed in ("luci", "packages") else "openwrt"
+    SOURCES.append(("LuCI" if feed == "luci" else feed.title(), f"{owner}/{feed}", RELEASE,
+                    PINS, f"{feed}=({SHA})", None))
 
 
 def pin(file, pattern):
